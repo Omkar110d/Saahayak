@@ -15,15 +15,15 @@ from dotenv import load_dotenv
 from langfuse import get_client, observe
 from sqlalchemy.orm import Session
 
-from app.agents.actions import execute_grievance_actions
-from app.agents.duplicate_detector import cluster_duplicate
-from app.agents.memory_rag import (
-    encode_text,
-    retrieve_similar_cases,
-    synthesize_case_evidence,
+from app.agents import (
+    action_executor_agent,
+    case_memory_agent,
+    duplicate_detector_agent,
+    intake_agent,
+    policy_gate_agent,
+    predictive_agent,
 )
-from app.agents.policy_gate import evaluate_policy_gate
-from app.agents.predictive import evaluate_sla_risk
+from app.agents.memory_rag import encode_text
 from app.database import BASE_DIR, AgentTrace, CategoryMaster, Grievance
 
 load_dotenv(BASE_DIR / ".env", override=True)
@@ -114,8 +114,8 @@ def _timed_step():
 
 
 @_safe_observe(name="rag_memory_retrieval", as_type="retriever")
-def _step_rag_retrieval(query_text: str, category_id: str | None, k: int = 3) -> list[dict[str, Any]]:
-    return retrieve_similar_cases(query_text=query_text, category_id=category_id, k=k)
+def _step_rag_retrieval(query_text: str, category_id: str | None, k: int = 3) -> dict[str, Any]:
+    return case_memory_agent.run(query_text=query_text, category_id=category_id, k=k)
 
 
 @_safe_observe(name="duplicate_clustering", as_type="span")
@@ -128,7 +128,7 @@ def _step_duplicate_clustering(
     summary: str,
 ) -> dict[str, Any]:
     embedding = encode_text(query_text)
-    return cluster_duplicate(
+    return duplicate_detector_agent.run(
         db=db,
         embedding=embedding,
         taluka=taluka,
@@ -145,7 +145,7 @@ def _step_policy_gate(
     confidence: float,
     similar_cases: list[dict[str, Any]],
 ):
-    return evaluate_policy_gate(
+    return policy_gate_agent.run(
         db=db,
         category_id=category_id,
         confidence=confidence,
@@ -162,7 +162,7 @@ def _step_predictive_sla(
     created_at: datetime,
     is_resolved: bool,
 ) -> dict[str, Any]:
-    return evaluate_sla_risk(
+    return predictive_agent.run(
         db=db,
         category_id=category_id,
         taluka=taluka,
@@ -182,7 +182,7 @@ def _step_execute_actions(
     similar_cases: list[dict[str, Any]],
     model_name: str,
 ) -> dict[str, Any]:
-    return execute_grievance_actions(
+    return action_executor_agent.run(
         db=db,
         grievance=grievance,
         policy_decision=policy_decision,
@@ -191,6 +191,56 @@ def _step_execute_actions(
         similar_cases=similar_cases,
         model_name=model_name,
     )
+
+
+@_safe_observe(name="conversational_intake", as_type="agent")
+def run_intake_agent(
+    db: Session,
+    raw_input: str,
+    audio_base64: str | None = None,
+    audio_mime_type: str | None = None,
+) -> dict[str, Any]:
+    """Execute Agent 01 (Conversational Intake) with Langfuse + SQLite tracing."""
+    lf_trace_id, langfuse_url = _current_langfuse_info()
+    trace_id = lf_trace_id or f"TRC-{uuid.uuid4().hex[:12].upper()}"
+
+    with _timed_step() as t0:
+        draft = intake_agent.run(
+            db=db,
+            raw_input=raw_input,
+            audio_base64=audio_base64,
+            audio_mime_type=audio_mime_type,
+        )
+
+    _record_span(
+        db,
+        trace_id,
+        None,
+        langfuse_url,
+        step_name="conversational_intake",
+        agent_name=intake_agent.display_name,
+        input_data={
+            "raw_input_preview": (raw_input or "")[:200],
+            "has_audio": bool(audio_base64),
+        },
+        output_data={
+            "category_id": draft.get("category_id"),
+            "taluka": draft.get("taluka"),
+            "language": draft.get("language"),
+            "urgency": draft.get("urgency"),
+            "confidence": draft.get("confidence"),
+            "missing_details": draft.get("missing_details"),
+            "model_used": draft.get("model_used"),
+        },
+        duration_ms=t0["ms"],
+    )
+    db.commit()
+
+    return {
+        "draft": draft,
+        "trace_id": trace_id,
+        "langfuse_url": langfuse_url,
+    }
 
 
 @_safe_observe(name="grievance_agentic_pipeline", as_type="agent")
@@ -222,15 +272,16 @@ def run_grievance_pipeline(
 
     # 1. RAG Case Memory (Agent 03)
     with _timed_step() as t1:
-        similar_cases = _step_rag_retrieval(query_text=query_text, category_id=category_id, k=3)
-        evidence_rationale = synthesize_case_evidence(similar_cases)
+        rag_result = _step_rag_retrieval(query_text=query_text, category_id=category_id, k=3)
+        similar_cases = rag_result["similar_cases"]
+        evidence_rationale = rag_result["evidence_rationale"]
     _record_span(
         db,
         trace_id,
         ticket_id,
         langfuse_url,
         step_name="rag_retrieval",
-        agent_name="Agent 03: Case Memory (RAG)",
+        agent_name=case_memory_agent.display_name,
         input_data={"query_text": query_text, "category_id": category_id, "k": 3},
         output_data={
             "match_count": len(similar_cases),
@@ -240,7 +291,7 @@ def run_grievance_pipeline(
         duration_ms=t1["ms"],
     )
 
-    # 2. Duplicate Clustering
+    # 2. Duplicate Clustering (Agent 04)
     with _timed_step() as t2:
         cluster_info = _step_duplicate_clustering(
             db=db,
@@ -256,13 +307,13 @@ def run_grievance_pipeline(
         ticket_id,
         langfuse_url,
         step_name="duplicate_clustering",
-        agent_name="Duplicate Detection Agent",
+        agent_name=duplicate_detector_agent.display_name,
         input_data={"taluka": taluka, "category_id": category_id, "urgency": urgency},
         output_data=cluster_info,
         duration_ms=t2["ms"],
     )
 
-    # 3. Policy Gate
+    # 3. Policy Gate (Agent 02)
     with _timed_step() as t3:
         policy_decision = _step_policy_gate(
             db=db,
@@ -276,7 +327,7 @@ def run_grievance_pipeline(
         ticket_id,
         langfuse_url,
         step_name="policy_gate",
-        agent_name="Policy & Risk Gate Agent",
+        agent_name=policy_gate_agent.display_name,
         input_data={
             "category_id": category_id,
             "confidence": confidence,
@@ -286,7 +337,7 @@ def run_grievance_pipeline(
         duration_ms=t3["ms"],
     )
 
-    # 4. Predictive SLA
+    # 4. Predictive SLA (Agent 05)
     is_auto_resolved = policy_decision.decision == "AUTO_RESOLVE" and policy_decision.allow_auto_close
     cat_row = (
         db.query(CategoryMaster)
@@ -310,7 +361,7 @@ def run_grievance_pipeline(
         ticket_id,
         langfuse_url,
         step_name="predictive_sla",
-        agent_name="Predictive SLA Agent",
+        agent_name=predictive_agent.display_name,
         input_data={"category_id": category_id, "taluka": taluka, "sla_days": sla_days},
         output_data=sla_prediction,
         duration_ms=t4["ms"],
@@ -335,7 +386,7 @@ def run_grievance_pipeline(
     db.add(grievance)
     db.flush()
 
-    # 5. Action Executor
+    # 5. Action Executor (Agent 06)
     with _timed_step() as t5:
         action_result = _step_execute_actions(
             db=db,
@@ -352,7 +403,7 @@ def run_grievance_pipeline(
         ticket_id,
         langfuse_url,
         step_name="action_executor",
-        agent_name="Action & Notification Agent",
+        agent_name=action_executor_agent.display_name,
         input_data={"ticket_id": ticket_id, "policy_decision": policy_decision.decision},
         output_data=action_result,
         duration_ms=t5["ms"],

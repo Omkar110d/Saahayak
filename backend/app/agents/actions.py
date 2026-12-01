@@ -11,6 +11,7 @@ from typing import Any
 
 from sqlalchemy.orm import Session
 
+from app.agents.base import AgentSpec, BaseAgent
 from app.agents.policy_gate import PolicyDecision
 from app.database import BASE_DIR, AuditLog, CategoryMaster, Department, Grievance, WebhookReceipt
 
@@ -328,3 +329,43 @@ def record_status_transition(
     db.commit()
     db.refresh(grievance)
     return grievance
+
+
+class ActionExecutorAgent(BaseAgent):
+    """Agent 06: Autonomous Backend Execution & Channel Notifications."""
+
+    spec = AgentSpec(
+        agent_id="06",
+        code_name="actions",
+        display_name="Agent 06: Real-world Action (Tool Use)",
+        capability="Autonomous Backend Execution",
+        tagline="AGENTIC TOOLS",
+        description=(
+            "Applies SQLite status & assignee mutations, logs immutable AI_SYSTEM audit trails, "
+            "sends emails via Nodemailer, simulates WhatsApp updates, and dispatches webhooks."
+        ),
+        tools=("sqlite_ticket_mutator", "audit_logger", "nodemailer_worker", "whatsapp_notifier", "webhook_dispatcher"),
+    )
+
+    def run(
+        self,
+        db: Session,
+        grievance: Grievance,
+        policy_decision: PolicyDecision,
+        sla_prediction: dict[str, Any],
+        cluster_info: dict[str, Any],
+        similar_cases: list[dict[str, Any]],
+        model_name: str,
+    ) -> dict[str, Any]:
+        return execute_grievance_actions(
+            db=db,
+            grievance=grievance,
+            policy_decision=policy_decision,
+            sla_prediction=sla_prediction,
+            cluster_info=cluster_info,
+            similar_cases=similar_cases,
+            model_name=model_name,
+        )
+
+
+action_executor_agent = ActionExecutorAgent()

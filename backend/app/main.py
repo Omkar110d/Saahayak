@@ -22,8 +22,9 @@ BACKEND_DIR = Path(__file__).resolve().parent.parent
 if str(BACKEND_DIR) not in sys.path:
     sys.path.insert(0, str(BACKEND_DIR))
 
+from app.agents import get_agent_catalog  # noqa: E402
 from app.agents.actions import record_status_transition  # noqa: E402
-from app.agents.intake import TALUKA_LIST, extract_intake_draft  # noqa: E402
+from app.agents.intake import TALUKA_LIST  # noqa: E402
 from app.agents.predictive import (  # noqa: E402
     detect_recurring_hotspots,
     evaluate_sla_risk,
@@ -42,7 +43,7 @@ from app.database import (  # noqa: E402
     get_db,
     init_db,
 )
-from app.graph import run_grievance_pipeline  # noqa: E402
+from app.graph import run_grievance_pipeline, run_intake_agent  # noqa: E402
 
 REDACTED_VALUE = "[REDACTED - IDENTITY PROTECTED]"
 CLOSED_STATUSES = {"Resolved", "Closed", "AUTO_RESOLVED", "CLOSED"}
@@ -315,15 +316,17 @@ def get_metadata(db: Session = Depends(get_db)) -> dict[str, Any]:
 def create_intake_draft(
     payload: IntakeDraftRequest, db: Session = Depends(get_db)
 ) -> dict[str, Any]:
-    """Extract a structured grievance draft for citizen confirmation without saving a ticket."""
-    draft = extract_intake_draft(
+    """Run Agent 01 (Conversational Intake) and return structured draft + trace ID for citizen confirmation."""
+    intake_result = run_intake_agent(
         db=db,
         raw_input=payload.raw_input,
         audio_base64=payload.audio_base64,
         audio_mime_type=payload.audio_mime_type,
     )
     return {
-        "draft": draft,
+        "draft": intake_result["draft"],
+        "trace_id": intake_result["trace_id"],
+        "langfuse_url": intake_result["langfuse_url"],
         "requires_citizen_confirmation": True,
     }
 
@@ -584,6 +587,43 @@ def run_predictive_sla_scan(db: Session = Depends(get_db)) -> dict[str, Any]:
     }
 
 
+def _serialize_agent_catalog(db: Session) -> list[dict[str, Any]]:
+    """Enrich the 6 registered agents with live execution counts and average latency."""
+    catalog = get_agent_catalog()
+    step_map = {
+        "intake": "conversational_intake",
+        "policy_gate": "policy_gate",
+        "memory_rag": "rag_retrieval",
+        "duplicate_detector": "duplicate_clustering",
+        "predictive": "predictive_sla",
+        "actions": "action_executor",
+    }
+    all_traces = db.query(AgentTrace).order_by(AgentTrace.id.desc()).all()
+    for item in catalog:
+        step = step_map.get(item["code_name"])
+        matching = [
+            t
+            for t in all_traces
+            if t.step_name == step or t.agent_name == item["display_name"]
+        ]
+        durations = [t.duration_ms for t in matching if t.duration_ms is not None]
+        item["executions"] = len(matching)
+        item["avg_duration_ms"] = round(sum(durations) / len(durations), 2) if durations else 0.0
+        item["last_run_at"] = matching[0].timestamp.isoformat() if matching and matching[0].timestamp else None
+        item["last_status"] = matching[0].status if matching else "READY"
+    return catalog
+
+
+@app.get("/api/agents")
+def list_agents(db: Session = Depends(get_db)) -> dict[str, Any]:
+    """List all 6 autonomous HackFusion agents, capabilities, tools, and live execution metrics."""
+    agents = _serialize_agent_catalog(db)
+    return {
+        "count": len(agents),
+        "agents": agents,
+    }
+
+
 @app.get("/api/observability/traces")
 def get_observability_traces(
     ticket_id: str | None = Query(default=None),
@@ -671,4 +711,5 @@ def get_observability_traces(
             }
             for c in clusters
         ],
+        "agents": _serialize_agent_catalog(db),
     }

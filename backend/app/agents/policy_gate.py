@@ -7,6 +7,7 @@ from typing import Any
 
 from sqlalchemy.orm import Session
 
+from app.agents.base import AgentSpec, BaseAgent
 from app.database import CategoryMaster
 
 CONFIDENCE_THRESHOLD = 0.85
@@ -204,3 +205,37 @@ def evaluate_policy_gate(
         reason=route_reason,
         policy_note=cat.policy_note,
     )
+
+
+class PolicyGateAgent(BaseAgent):
+    """Agent 02: Grievance Category Master Gatekeeper."""
+
+    spec = AgentSpec(
+        agent_id="02",
+        code_name="policy_gate",
+        display_name="Agent 02: Safety & Policy Enforcement",
+        capability="Grievance Category Master Gatekeeper",
+        tagline="SOURCE OF TRUTH",
+        description=(
+            "Strictly enforces CategoryMaster flags (sensitive, identity_hiding, "
+            "auto_resolution_allowed) and confidence >= 0.85 gating; sensitive cases never auto-close."
+        ),
+        tools=("category_master_lookup", "confidence_threshold_gate", "pii_redaction_policy"),
+    )
+
+    def run(
+        self,
+        db: Session,
+        category_id: str | None,
+        confidence: float,
+        similar_cases: list[dict[str, Any]] | None = None,
+    ) -> PolicyDecision:
+        return evaluate_policy_gate(
+            db=db,
+            category_id=category_id,
+            confidence=confidence,
+            similar_cases=similar_cases,
+        )
+
+
+policy_gate_agent = PolicyGateAgent()

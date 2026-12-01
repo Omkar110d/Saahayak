@@ -9,6 +9,7 @@ from typing import Any
 import numpy as np
 from sqlalchemy.orm import Session
 
+from app.agents.base import AgentSpec, BaseAgent
 from app.database import Grievance, IncidentCluster
 
 DUPLICATE_SIMILARITY_THRESHOLD = 0.82
@@ -166,3 +167,41 @@ def cluster_duplicate(
         "holistic_priority_score": priority_score,
         "root_summary": cluster.root_summary,
     }
+
+
+class DuplicateDetectorAgent(BaseAgent):
+    """Agent 04: Multi-factor Semantic, Temporal & Geo Duplicate Clustering."""
+
+    spec = AgentSpec(
+        agent_id="04",
+        code_name="duplicate_detector",
+        display_name="Agent 04: Duplicate Detection & Grouping",
+        capability="Semantic, Temporal & Geo Clustering",
+        tagline="NO SILENT DROPS",
+        description=(
+            "Clusters related grievances (cosine >= 0.82, matching taluka & category, 72h window) "
+            "into root IncidentClusters while preserving every citizen's unique ticket_id."
+        ),
+        tools=("semantic_cosine_matcher", "geo_taluka_filter", "temporal_window_clusterer"),
+    )
+
+    def run(
+        self,
+        db: Session,
+        embedding: np.ndarray | list[float],
+        taluka: str | None,
+        category_id: str | None,
+        urgency: str,
+        summary: str | None = None,
+    ) -> dict[str, Any]:
+        return cluster_duplicate(
+            db=db,
+            embedding=embedding,
+            taluka=taluka,
+            category_id=category_id,
+            urgency=urgency,
+            summary=summary,
+        )
+
+
+duplicate_detector_agent = DuplicateDetectorAgent()

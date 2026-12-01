@@ -14,6 +14,7 @@ from google.genai import types
 from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 
+from app.agents.base import AgentSpec, BaseAgent
 from app.database import BASE_DIR, CategoryMaster
 
 load_dotenv(BASE_DIR / ".env", override=True)
@@ -728,3 +729,37 @@ def extract_intake_draft(
         "identity_hiding": bool(cat_row.identity_hiding) if cat_row else False,
         "model_used": model_used,
     }
+
+
+class ConversationalIntakeAgent(BaseAgent):
+    """Agent 01: Multimodal & Multilingual Conversational Intake."""
+
+    spec = AgentSpec(
+        agent_id="01",
+        code_name="intake",
+        display_name="Agent 01: Conversational Intake",
+        capability="Multimodal & Multilingual Interface",
+        tagline="VOICE + TEXT",
+        description=(
+            "Converts Marathi, Hindi, Hinglish, and English voice or text complaints into a "
+            "structured IntakeDraft with missing-detail prompts before citizen confirmation."
+        ),
+        tools=("gemini_multimodal", "deterministic_marathi_hindi_parser", "citizen_confirmation_gate"),
+    )
+
+    def run(
+        self,
+        db: Session,
+        raw_input: str,
+        audio_base64: str | None = None,
+        audio_mime_type: str | None = None,
+    ) -> dict[str, Any]:
+        return extract_intake_draft(
+            db=db,
+            raw_input=raw_input,
+            audio_base64=audio_base64,
+            audio_mime_type=audio_mime_type,
+        )
+
+
+intake_agent = ConversationalIntakeAgent()

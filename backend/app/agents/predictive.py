@@ -8,6 +8,7 @@ from typing import Any
 import numpy as np
 from sqlalchemy.orm import Session
 
+from app.agents.base import AgentSpec, BaseAgent
 from app.database import CategoryMaster, Department, Grievance, HistoricalGrievance, IncidentCluster
 
 SLA_WARNING_FRACTION = 0.75
@@ -224,3 +225,47 @@ def get_supervisor_bottlenecks(db: Session) -> list[dict[str, Any]]:
         reverse=True,
     )
     return insights
+
+
+class PredictiveIntelligenceAgent(BaseAgent):
+    """Agent 05: Proactive SLA Breach Escalation & Bottleneck Detector."""
+
+    spec = AgentSpec(
+        agent_id="05",
+        code_name="predictive",
+        display_name="Agent 05: Predictive Intelligence",
+        capability="Proactive SLA Breach Escalation",
+        tagline="PROACTIVE AI",
+        description=(
+            "Analyzes historical p80 resolution durations vs configured SLAs, raises pre-emptive "
+            "breach escalation alerts, detects recurring hotspots, and surfaces supervisor bottlenecks."
+        ),
+        tools=("historical_p80_estimator", "sla_breach_predictor", "hotspot_and_bottleneck_scanner"),
+    )
+
+    def run(
+        self,
+        db: Session,
+        category_id: str | None,
+        taluka: str | None,
+        sla_days: int,
+        created_at: datetime,
+        is_resolved: bool = False,
+    ) -> dict[str, Any]:
+        return evaluate_sla_risk(
+            db=db,
+            category_id=category_id,
+            taluka=taluka,
+            sla_days=sla_days,
+            created_at=created_at,
+            is_resolved=is_resolved,
+        )
+
+    def scan_system(self, db: Session) -> dict[str, Any]:
+        return {
+            "recurring_hotspots": detect_recurring_hotspots(db),
+            "bottlenecks": get_supervisor_bottlenecks(db),
+        }
+
+
+predictive_agent = PredictiveIntelligenceAgent()

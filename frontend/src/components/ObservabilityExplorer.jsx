@@ -1,9 +1,10 @@
 import React, { useState } from "react";
-import { Activity, ExternalLink, Layers, ShieldCheck, Webhook } from "lucide-react";
+import { Activity, Bot, ExternalLink, Layers, ShieldCheck, Webhook } from "lucide-react";
 
 export default function ObservabilityExplorer({ observability }) {
-  const [tab, setTab] = useState("traces");
+  const [tab, setTab] = useState("agents");
 
+  const agents = observability?.agents || [];
   const traces = observability?.traces || [];
   const audits = observability?.audit_logs || [];
   const webhooks = observability?.webhook_receipts || [];
@@ -18,12 +19,13 @@ export default function ObservabilityExplorer({ observability }) {
               Observability &amp; Trace Explorer
             </h2>
             <p className="text-xs text-slate-500">
-              Inspect step-by-step agent traces, immutable AI_SYSTEM audit records, simulated webhooks, and incident clusters
+              Inspect the 6 autonomous agents, step-by-step traces, immutable AI_SYSTEM audit records, webhooks, and incident clusters
             </p>
           </div>
 
           <div className="flex flex-wrap gap-2">
             {[
+              { id: "agents", label: `6 Agents (${agents.length || 6})`, icon: Bot },
               { id: "traces", label: `Agent Traces (${traces.length})`, icon: Activity },
               { id: "audits", label: `Audit Logs (${audits.length})`, icon: ShieldCheck },
               { id: "webhooks", label: `Webhook Receipts (${webhooks.length})`, icon: Webhook },
@@ -48,6 +50,53 @@ export default function ObservabilityExplorer({ observability }) {
             })}
           </div>
         </div>
+
+        {tab === "agents" && (
+          <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-3">
+            {agents.length === 0 ? (
+              <EmptyState text="Refresh traces to inspect the 6 registered agents." />
+            ) : (
+              agents.map((ag) => (
+                <div
+                  key={ag.agent_id}
+                  className="border border-slate-200 rounded-xl p-4 bg-slate-50/60 space-y-2 text-xs"
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="px-2 py-0.5 rounded bg-indigo-100 text-indigo-800 font-bold tracking-wide">
+                      {ag.agent_id} • {ag.tagline}
+                    </span>
+                    <span className="px-2 py-0.5 rounded-full bg-emerald-100 text-emerald-800 font-semibold">
+                      {ag.last_status || "READY"}
+                    </span>
+                  </div>
+                  <div>
+                    <h3 className="text-sm font-semibold text-slate-900">
+                      {ag.display_name}
+                    </h3>
+                    <p className="text-[11px] font-medium text-indigo-700">
+                      {ag.capability}
+                    </p>
+                  </div>
+                  <p className="text-slate-600 leading-relaxed">{ag.description}</p>
+                  <div className="flex flex-wrap gap-1 pt-1">
+                    {(ag.tools || []).map((tool) => (
+                      <span
+                        key={tool}
+                        className="px-1.5 py-0.5 rounded bg-white border border-slate-200 font-mono text-[10px] text-slate-600"
+                      >
+                        {tool}
+                      </span>
+                    ))}
+                  </div>
+                  <div className="pt-2 border-t border-slate-200 flex items-center justify-between text-[11px] text-slate-500">
+                    <span>Runs: {ag.executions ?? 0}</span>
+                    <span>Avg latency: {ag.avg_duration_ms ?? 0} ms</span>
+                  </div>
+                </div>
+              ))
+            )}
+          </div>
+        )}
 
         {tab === "traces" && (
           <div className="space-y-3">

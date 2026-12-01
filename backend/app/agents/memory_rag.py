@@ -9,6 +9,7 @@ import faiss
 import numpy as np
 from sentence_transformers import SentenceTransformer
 
+from app.agents.base import AgentSpec, BaseAgent
 from app.database import DATA_DIR
 
 EMBEDDING_MODEL_NAME = "paraphrase-multilingual-MiniLM-L12-v2"
@@ -112,6 +113,39 @@ def synthesize_case_evidence(similar_cases: list[dict[str, Any]]) -> str:
     if top.get("resolution_text"):
         parts.append(f"Top precedent action: {top.get('resolution_text')}")
     return " ".join(parts)
+
+
+class CaseMemoryRAGAgent(BaseAgent):
+    """Agent 03: Vector Store Semantic Retrieval & Evidence Synthesis."""
+
+    spec = AgentSpec(
+        agent_id="03",
+        code_name="memory_rag",
+        display_name="Agent 03: Case Memory (RAG)",
+        capability="Vector Store Semantic Retrieval",
+        tagline="EVIDENCE-BASED",
+        description=(
+            "Embeds inbound grievances via MiniLM-L12-v2, retrieves top-k precedents from FAISS "
+            "history.index, and synthesizes an explainable evidence rationale."
+        ),
+        tools=("sentence_transformer_encoder", "faiss_vector_search", "evidence_synthesizer"),
+    )
+
+    def run(
+        self,
+        query_text: str,
+        category_id: str | None = None,
+        k: int = 3,
+    ) -> dict[str, Any]:
+        similar_cases = retrieve_similar_cases(query_text=query_text, category_id=category_id, k=k)
+        evidence_rationale = synthesize_case_evidence(similar_cases)
+        return {
+            "similar_cases": similar_cases,
+            "evidence_rationale": evidence_rationale,
+        }
+
+
+case_memory_agent = CaseMemoryRAGAgent()
 
 
 # Backward-compatible re-export for existing callers importing from memory_rag
