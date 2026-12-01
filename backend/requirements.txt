@@ -1,0 +1,11 @@
+fastapi
+uvicorn
+sqlalchemy
+pydantic
+pandas
+faiss-cpu
+sentence-transformers
+google-genai
+langfuse
+python-dotenv
+python-multipart
