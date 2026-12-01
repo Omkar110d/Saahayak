@@ -3,13 +3,41 @@
 from __future__ import annotations
 
 import json
+import subprocess
 from datetime import datetime, timezone
 from typing import Any
 
 from sqlalchemy.orm import Session
 
 from app.agents.policy_gate import PolicyDecision
-from app.database import AuditLog, CategoryMaster, Department, Grievance, WebhookReceipt
+from app.database import BASE_DIR, AuditLog, CategoryMaster, Department, Grievance, WebhookReceipt
+
+MAILER_SCRIPT = BASE_DIR.parent / "mailer" / "send_email.mjs"
+
+
+def _dispatch_nodemailer(to: str, subject: str, text: str) -> dict[str, Any]:
+    """Send or simulate an email via Node.js Nodemailer worker."""
+    if not MAILER_SCRIPT.exists():
+        return {"ok": False, "provider": "nodemailer", "simulated": True, "error": "mailer script missing"}
+    try:
+        proc = subprocess.run(
+            ["node", str(MAILER_SCRIPT)],
+            input=json.dumps({"to": to, "subject": subject, "text": text}),
+            cwd=str(BASE_DIR.parent),
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        if proc.returncode == 0 and proc.stdout.strip():
+            return json.loads(proc.stdout.strip().splitlines()[-1])
+        return {
+            "ok": False,
+            "provider": "nodemailer",
+            "simulated": True,
+            "error": proc.stderr.strip() or f"exit {proc.returncode}",
+        }
+    except Exception as exc:
+        return {"ok": False, "provider": "nodemailer", "simulated": True, "error": str(exc)}
 
 
 def _utcnow() -> datetime:
@@ -138,13 +166,32 @@ def execute_grievance_actions(
         "sla_deadline": grievance.sla_deadline,
         "escalation_alert_sent": grievance.escalation_alert_sent,
     }
+    email_subject = f"[{grievance.urgency or 'MEDIUM'}] Grievance {grievance.ticket_id} - {status}"
+    email_text = (
+        f"Ticket ID: {grievance.ticket_id}\n"
+        f"Incident Cluster: {grievance.incident_id}\n"
+        f"Department: {dept.department_name if dept else dept_id}\n"
+        f"Assignee: {assignee}\n"
+        f"Status: {status}\n"
+        f"Taluka / Location: {grievance.taluka or 'N/A'} / {grievance.location or 'N/A'}\n"
+        f"Summary: {grievance.description or grievance.raw_input}\n"
+        f"Policy Note: {policy_decision.reason}\n"
+    )
+    nodemailer_dept_res = _dispatch_nodemailer(
+        to=dept_email, subject=email_subject, text=email_text
+    )
+
     email_payload = {
-        "simulated": True,
+        "simulated": bool(nodemailer_dept_res.get("simulated", True)),
+        "provider": "nodemailer",
+        "transport": nodemailer_dept_res.get("transport", "jsonTransport"),
+        "message_id": nodemailer_dept_res.get("messageId"),
         "to": dept_email,
-        "subject": f"[{grievance.urgency or 'MEDIUM'}] Grievance {grievance.ticket_id} - {status}",
+        "subject": email_subject,
         "department_id": dept_id,
         "assignee": assignee,
         "summary": grievance.description or grievance.raw_input,
+        "nodemailer_result": nodemailer_dept_res,
     }
     whatsapp_payload = {
         "simulated": True,
@@ -183,6 +230,35 @@ def execute_grievance_actions(
     ]
     for receipt in receipts:
         db.add(receipt)
+
+    # Also send citizen acknowledgment via Nodemailer if non-masked email provided
+    citizen_contact_val = (grievance.citizen_contact or "").strip()
+    if not policy_decision.identity_hiding and "@" in citizen_contact_val:
+        citizen_subject = f"Saahayak Ticket {grievance.ticket_id} - {status}"
+        citizen_body = whatsapp_payload["message"]
+        citizen_mail_res = _dispatch_nodemailer(
+            to=citizen_contact_val, subject=citizen_subject, text=citizen_body
+        )
+        db.add(
+            WebhookReceipt(
+                ticket_id=grievance.ticket_id,
+                webhook_id=citizen_contact_val,
+                channel="NODEMAILER_SMTP" if not citizen_mail_res.get("simulated", True) else "MOCK_EMAIL",
+                payload=json.dumps(
+                    {
+                        "simulated": bool(citizen_mail_res.get("simulated", True)),
+                        "provider": "nodemailer",
+                        "transport": citizen_mail_res.get("transport", "jsonTransport"),
+                        "message_id": citizen_mail_res.get("messageId"),
+                        "to": citizen_contact_val,
+                        "subject": citizen_subject,
+                        "nodemailer_result": citizen_mail_res,
+                    },
+                    ensure_ascii=False,
+                ),
+                timestamp=now,
+            )
+        )
 
     db.commit()
     db.refresh(grievance)
