@@ -8,7 +8,7 @@ from typing import Any
 import numpy as np
 from sqlalchemy.orm import Session
 
-from app.database import CategoryMaster, HistoricalGrievance, IncidentCluster
+from app.database import CategoryMaster, Department, Grievance, HistoricalGrievance, IncidentCluster
 
 SLA_WARNING_FRACTION = 0.75
 MIN_SAMPLE_SIZE = 3
@@ -188,3 +188,39 @@ def detect_recurring_hotspots(db: Session) -> list[dict[str, Any]]:
                 }
             )
     return hotspots
+
+
+def get_supervisor_bottlenecks(db: Session) -> list[dict[str, Any]]:
+    """Surface department-level SLA and review backlog bottleneck insights to supervisors."""
+    open_tickets = (
+        db.query(Grievance)
+        .filter(~Grievance.status.in_(["Resolved", "Closed", "AUTO_RESOLVED", "CLOSED"]))
+        .all()
+    )
+    dept_map = {d.department_id: d.department_name for d in db.query(Department).all()}
+    grouped: dict[str, dict[str, Any]] = {}
+
+    for t in open_tickets:
+        did = t.department_id or "D020"
+        bucket = grouped.setdefault(
+            did,
+            {
+                "department_id": did,
+                "department_name": dept_map.get(did, did),
+                "active_tickets": 0,
+                "at_risk_tickets": 0,
+                "human_review_backlog": 0,
+            },
+        )
+        bucket["active_tickets"] += 1
+        if t.escalation_alert_sent:
+            bucket["at_risk_tickets"] += 1
+        if t.status in {"Human Review Required", "DISPUTED_REOPENED"}:
+            bucket["human_review_backlog"] += 1
+
+    insights = sorted(
+        grouped.values(),
+        key=lambda x: (x["at_risk_tickets"], x["human_review_backlog"], x["active_tickets"]),
+        reverse=True,
+    )
+    return insights

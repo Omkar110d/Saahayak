@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import json
+import os
 import subprocess
+import urllib.request
 from datetime import datetime, timezone
 from typing import Any
 
@@ -38,6 +40,24 @@ def _dispatch_nodemailer(to: str, subject: str, text: str) -> dict[str, Any]:
         }
     except Exception as exc:
         return {"ok": False, "provider": "nodemailer", "simulated": True, "error": str(exc)}
+
+
+def _dispatch_webhook(payload: dict[str, Any]) -> dict[str, Any]:
+    """Dispatch webhook to optional n8n/Zapier URL if configured, else remain simulated."""
+    target_url = (os.getenv("WEBHOOK_TARGET_URL") or "").strip()
+    if not target_url or target_url.startswith("your_") or ".invalid" in target_url:
+        return {"simulated": True, "target": "mock_webhook_store", "status": "recorded"}
+    try:
+        req = urllib.request.Request(
+            target_url,
+            data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=5) as resp:
+            return {"simulated": False, "target": target_url, "status": resp.status}
+    except Exception as exc:
+        return {"simulated": True, "target": target_url, "error": str(exc)}
 
 
 def _utcnow() -> datetime:
@@ -166,6 +186,9 @@ def execute_grievance_actions(
         "sla_deadline": grievance.sla_deadline,
         "escalation_alert_sent": grievance.escalation_alert_sent,
     }
+    webhook_dispatch = _dispatch_webhook(webhook_payload)
+    webhook_payload["simulated"] = webhook_dispatch.get("simulated", True)
+    webhook_payload["dispatch"] = webhook_dispatch
     email_subject = f"[{grievance.urgency or 'MEDIUM'}] Grievance {grievance.ticket_id} - {status}"
     email_text = (
         f"Ticket ID: {grievance.ticket_id}\n"

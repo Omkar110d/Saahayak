@@ -16,10 +16,11 @@ from langfuse import get_client, observe
 from sqlalchemy.orm import Session
 
 from app.agents.actions import execute_grievance_actions
+from app.agents.duplicate_detector import cluster_duplicate
 from app.agents.memory_rag import (
-    cluster_duplicate,
     encode_text,
     retrieve_similar_cases,
+    synthesize_case_evidence,
 )
 from app.agents.policy_gate import evaluate_policy_gate
 from app.agents.predictive import evaluate_sla_risk
@@ -64,7 +65,11 @@ def _current_langfuse_info() -> tuple[str | None, str | None]:
     try:
         client = get_client()
         trace_id = client.get_current_trace_id()
-        host = (os.getenv("LANGFUSE_HOST") or "https://cloud.langfuse.com").rstrip("/")
+        host = (
+            os.getenv("LANGFUSE_BASE_URL")
+            or os.getenv("LANGFUSE_HOST")
+            or "https://cloud.langfuse.com"
+        ).rstrip("/")
         url = f"{host}/trace/{trace_id}" if trace_id else None
         return trace_id, url
     except Exception:
@@ -215,18 +220,23 @@ def run_grievance_pipeline(
 
     query_text = (description or raw_input).strip()
 
-    # 1. RAG Case Memory
+    # 1. RAG Case Memory (Agent 03)
     with _timed_step() as t1:
         similar_cases = _step_rag_retrieval(query_text=query_text, category_id=category_id, k=3)
+        evidence_rationale = synthesize_case_evidence(similar_cases)
     _record_span(
         db,
         trace_id,
         ticket_id,
         langfuse_url,
         step_name="rag_retrieval",
-        agent_name="RAG / Case Memory Agent",
+        agent_name="Agent 03: Case Memory (RAG)",
         input_data={"query_text": query_text, "category_id": category_id, "k": 3},
-        output_data={"match_count": len(similar_cases), "top_matches": similar_cases},
+        output_data={
+            "match_count": len(similar_cases),
+            "evidence_rationale": evidence_rationale,
+            "top_matches": similar_cases,
+        },
         duration_ms=t1["ms"],
     )
 
@@ -353,6 +363,7 @@ def run_grievance_pipeline(
         "ticket": grievance,
         "trace_id": trace_id,
         "langfuse_url": langfuse_url,
+        "evidence_rationale": evidence_rationale,
         "similar_cases": similar_cases,
         "cluster_info": cluster_info,
         "policy_decision": policy_decision.to_dict(),

@@ -24,7 +24,11 @@ if str(BACKEND_DIR) not in sys.path:
 
 from app.agents.actions import record_status_transition  # noqa: E402
 from app.agents.intake import TALUKA_LIST, extract_intake_draft  # noqa: E402
-from app.agents.predictive import detect_recurring_hotspots, evaluate_sla_risk  # noqa: E402
+from app.agents.predictive import (  # noqa: E402
+    detect_recurring_hotspots,
+    evaluate_sla_risk,
+    get_supervisor_bottlenecks,
+)
 from app.database import (  # noqa: E402
     AgentTrace,
     AuditLog,
@@ -363,6 +367,7 @@ def confirm_grievance(
         "ticket": _serialize_grievance(result["ticket"], cat_map, dept_map, cluster_map),
         "trace_id": result["trace_id"],
         "langfuse_url": result["langfuse_url"],
+        "evidence_rationale": result.get("evidence_rationale"),
         "policy_decision": result["policy_decision"],
         "cluster_info": result["cluster_info"],
         "sla_prediction": result["sla_prediction"],
@@ -568,12 +573,14 @@ def run_predictive_sla_scan(db: Session = Depends(get_db)) -> dict[str, Any]:
 
     db.commit()
     recurring_hotspots = detect_recurring_hotspots(db)
+    bottlenecks = get_supervisor_bottlenecks(db)
     return {
         "scanned_count": len(active_tickets),
         "at_risk_count": len(alerts),
         "newly_escalated_tickets": newly_escalated,
         "alerts": alerts,
         "recurring_hotspots": recurring_hotspots,
+        "bottlenecks": bottlenecks,
     }
 
 
