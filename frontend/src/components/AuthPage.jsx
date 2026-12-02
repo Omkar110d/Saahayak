@@ -6,7 +6,6 @@ import {
   MapPin,
   Phone,
   ShieldCheck,
-  Sparkles,
   User,
 } from "lucide-react";
 import { api } from "../api";
@@ -44,19 +43,6 @@ export default function AuthPage({
               taluka,
             })
           : await api.login({ email, password });
-      onAuthenticated(res.user, res.token);
-    } catch (err) {
-      setError(err.message);
-    } finally {
-      setLoading(false);
-    }
-  };
-
-  const handleDemo = async (demoRole) => {
-    setError("");
-    setLoading(true);
-    try {
-      const res = await api.demoLogin(demoRole);
       onAuthenticated(res.user, res.token);
     } catch (err) {
       setError(err.message);
@@ -167,7 +153,7 @@ export default function AuthPage({
                       required
                       value={name}
                       onChange={(e) => setName(e.target.value)}
-                      placeholder="e.g., Aarav Patil"
+                      placeholder="Enter your full name"
                       className="w-full bg-slate-950 border border-slate-800 rounded-xl pl-9 pr-3 py-2 text-sm text-white placeholder:text-slate-600 focus:outline-none focus:ring-2 focus:ring-indigo-500"
                     />
                   </div>
@@ -226,7 +212,7 @@ export default function AuthPage({
                   required
                   value={email}
                   onChange={(e) => setEmail(e.target.value)}
-                  placeholder="you@example.com"
+                  placeholder="Enter your email address"
                   className="w-full bg-slate-950 border border-slate-800 rounded-xl pl-9 pr-3 py-2 text-sm text-white placeholder:text-slate-600 focus:outline-none focus:ring-2 focus:ring-indigo-500"
                 />
               </div>
@@ -262,33 +248,6 @@ export default function AuthPage({
                 : "Create Account & Continue"}
             </button>
           </form>
-
-          {/* Instant Demo Access */}
-          <div className="pt-4 border-t border-slate-800 space-y-2.5">
-            <div className="text-[11px] uppercase tracking-wider text-slate-500 text-center font-semibold">
-              Instant Hackathon Demo Access
-            </div>
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
-              <button
-                type="button"
-                disabled={loading}
-                onClick={() => handleDemo("citizen")}
-                className="inline-flex items-center justify-center gap-1.5 py-2 px-3 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-700 text-xs font-semibold text-emerald-300 transition"
-              >
-                <Sparkles className="w-3.5 h-3.5" />
-                Demo Citizen
-              </button>
-              <button
-                type="button"
-                disabled={loading}
-                onClick={() => handleDemo("officer")}
-                className="inline-flex items-center justify-center gap-1.5 py-2 px-3 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-700 text-xs font-semibold text-amber-300 transition"
-              >
-                <Lock className="w-3.5 h-3.5" />
-                Demo Officer
-              </button>
-            </div>
-          </div>
         </div>
       </div>
     </div>

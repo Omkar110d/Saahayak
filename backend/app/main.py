@@ -24,7 +24,12 @@ if str(BACKEND_DIR) not in sys.path:
 
 from app.agents import get_agent_catalog  # noqa: E402
 from app.agents.actions import record_status_transition  # noqa: E402
-from app.agents.intake import TALUKA_LIST  # noqa: E402
+from app.agents.intake import (  # noqa: E402
+    IMAGE_REQUIRED_CATEGORIES,
+    TALUKA_LIST,
+    category_requires_image,
+    verify_grievance_image,
+)
 from app.agents.predictive import (  # noqa: E402
     detect_recurring_hotspots,
     evaluate_sla_risk,
@@ -77,13 +82,28 @@ class AttachmentMeta(BaseModel):
     note: str | None = None
 
 
+class ChatTurn(BaseModel):
+    role: str
+    text: str
+
+
 class IntakeDraftRequest(BaseModel):
     raw_input: str = Field(..., min_length=1)
     citizen_name: str | None = None
     citizen_contact: str | None = None
     audio_base64: str | None = None
     audio_mime_type: str | None = None
+    image_base64: str | None = None
+    image_mime_type: str | None = None
     attachments: list[AttachmentMeta] = Field(default_factory=list)
+    conversation_history: list[ChatTurn] = Field(default_factory=list)
+
+
+class ImageVerifyRequest(BaseModel):
+    category_id: str
+    description: str = ""
+    image_base64: str
+    image_mime_type: str | None = None
 
 
 class GrievanceConfirmRequest(BaseModel):
@@ -99,6 +119,8 @@ class GrievanceConfirmRequest(BaseModel):
     sentiment: str = "CONCERNED"
     confidence: float = Field(default=0.85, ge=0.0, le=1.0)
     model_used: str = "deterministic-offline-fallback"
+    image_base64: str | None = None
+    image_mime_type: str | None = None
     attachments: list[AttachmentMeta] = Field(default_factory=list)
 
 
@@ -283,6 +305,8 @@ def get_metadata(db: Session = Depends(get_db)) -> dict[str, Any]:
     departments = db.query(Department).order_by(Department.department_id).all()
     return {
         "talukas": TALUKA_LIST,
+        "image_required_categories": sorted(IMAGE_REQUIRED_CATEGORIES.keys()),
+        "image_verification_criteria": IMAGE_REQUIRED_CATEGORIES,
         "categories": [
             {
                 "category_id": c.category_id,
@@ -322,20 +346,55 @@ def create_intake_draft(
         raw_input=payload.raw_input,
         audio_base64=payload.audio_base64,
         audio_mime_type=payload.audio_mime_type,
+        conversation_history=[t.model_dump() for t in payload.conversation_history],
+        image_base64=payload.image_base64,
+        image_mime_type=payload.image_mime_type,
     )
     return {
         "draft": intake_result["draft"],
         "trace_id": intake_result["trace_id"],
         "langfuse_url": intake_result["langfuse_url"],
-        "requires_citizen_confirmation": True,
+        "requires_citizen_confirmation": bool(
+            intake_result["draft"].get("is_complaint", True)
+        ),
     }
+
+
+@app.post("/api/intake/verify-image")
+def verify_intake_image(
+    payload: ImageVerifyRequest, db: Session = Depends(get_db)
+) -> dict[str, Any]:
+    """Verify that an uploaded photo is real and visually matches the reported civic issue."""
+    return verify_grievance_image(
+        db=db,
+        category_id=payload.category_id,
+        description=payload.description,
+        image_base64=payload.image_base64,
+        image_mime_type=payload.image_mime_type,
+    )
 
 
 @app.post("/api/grievances/confirm")
 def confirm_grievance(
     payload: GrievanceConfirmRequest, db: Session = Depends(get_db)
 ) -> dict[str, Any]:
-    """Execute the full agent pipeline after citizen confirmation and return created ticket + trace ID."""
+    """Execute the full agent pipeline after citizen confirmation and mandatory photo verification."""
+    img_verification: dict[str, Any] | None = None
+    if category_requires_image(payload.category_id) or payload.image_base64:
+        img_verification = verify_grievance_image(
+            db=db,
+            category_id=payload.category_id,
+            description=payload.description or payload.raw_input,
+            image_base64=payload.image_base64,
+            image_mime_type=payload.image_mime_type,
+        )
+        if category_requires_image(payload.category_id) and not img_verification["verified"]:
+            raise HTTPException(
+                status_code=400,
+                detail=img_verification["reason"]
+                or "Real image verification is required before this grievance can be confirmed or accepted.",
+            )
+
     ticket_id = f"GRV-LIVE-{datetime.now(timezone.utc).strftime('%Y%m%d')}-{uuid.uuid4().hex[:6].upper()}"
 
     result = run_grievance_pipeline(
@@ -355,9 +414,23 @@ def confirm_grievance(
         model_used=payload.model_used,
     )
 
-    if payload.attachments:
+    attachment_records = [a.model_dump() for a in payload.attachments]
+    if img_verification is not None:
+        attachment_records.append(
+            {
+                "name": "photo_verification",
+                "type": "image/verification",
+                "size": 0,
+                "note": (
+                    f"{'VERIFIED' if img_verification['verified'] else 'UNVERIFIED'}: "
+                    f"{img_verification['detected_subject']} ({img_verification['confidence']:.0%})"
+                ),
+            }
+        )
+
+    if attachment_records:
         result["ticket"].attachments_json = json.dumps(
-            [a.model_dump() for a in payload.attachments], ensure_ascii=False
+            attachment_records, ensure_ascii=False
         )
         db.commit()
         db.refresh(result["ticket"])

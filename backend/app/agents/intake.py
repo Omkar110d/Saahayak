@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import io
 import json
 import os
 import re
@@ -11,15 +12,27 @@ from typing import Any
 from dotenv import load_dotenv
 from google import genai
 from google.genai import types
+from PIL import Image, ImageStat, UnidentifiedImageError
 from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 
 from app.agents.base import AgentSpec, BaseAgent
-from app.database import BASE_DIR, CategoryMaster
+from app.database import BASE_DIR, CategoryMaster, Department, Grievance, IncidentCluster
 
 load_dotenv(BASE_DIR / ".env", override=True)
 
-GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-3.8-flash")
+GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite")
+GEMINI_FALLBACK_MODELS = [
+    m
+    for m in dict.fromkeys(
+        [
+            GEMINI_MODEL,
+            "gemini-3.5-flash-lite",
+            "gemini-3.8-flash",
+        ]
+    )
+    if m
+]
 
 TALUKA_LIST = [
     "Nanded",
@@ -244,6 +257,8 @@ CATEGORY_KEYWORD_RULES: list[tuple[str, str, list[str]]] = [
         [
             "water supply",
             "no water",
+            "water not coming",
+            "drinking water",
             "irregular water",
             "low water pressure",
             "pani nahi",
@@ -271,7 +286,9 @@ CATEGORY_KEYWORD_RULES: list[tuple[str, str, list[str]]] = [
             "नाला",
             "नाली",
             "गटर",
+            "गटार",
             "तुंबलेली",
+            "तुंबले",
         ],
     ),
     (
@@ -483,6 +500,14 @@ CATEGORY_KEYWORD_RULES: list[tuple[str, str, list[str]]] = [
 class IntakeDraft(BaseModel):
     """Strict structured draft returned by Intake Agent for citizen confirmation."""
 
+    is_complaint: bool = Field(
+        default=True,
+        description="True if input describes a civic complaint or issue; False for greetings or non-complaint small-talk.",
+    )
+    assistant_reply: str = Field(
+        default="",
+        description="Conversational reply in the citizen's language when greeting or asking for details.",
+    )
     language: str = Field(description="Detected language code: en, hi, mr, or hinglish")
     category_id: str = Field(description="Matched category_id from CategoryMaster (C001-C030)")
     description: str = Field(description="Concise normalized summary of the citizen complaint")
@@ -495,6 +520,273 @@ class IntakeDraft(BaseModel):
         default_factory=list,
         description="Clarifying questions if location, taluka, or details are vague",
     )
+
+
+_GREETING_EXACT_RE = re.compile(
+    r"^(?:"
+    r"hi+|hello+|hey+|helo+|hlo+|yo+|hola|"
+    r"namaste|namaskar|namaskaram|pranam|"
+    r"good\s*(?:morning|afternoon|evening|night|day)|"
+    r"gm|gn|"
+    r"how\s+are\s+you(?:\s+doing)?|who\s+are\s+you|"
+    r"what\s+can\s+you\s+do|help(?:\s+me)?|"
+    r"thanks?(?:\s+you)?|ty|thank\s+you(?:\s+so\s+much)?|"
+    r"ok+|okay+|alright|fine|cool|test(?:ing)?|"
+    r"kase\s+ahat|kaise\s+ho|kya\s+haal(?:\s+hai)?|dhanyawad|shukriya|"
+    r"नमस्ते|नमस्कार|हॅलो|हेलो|कसे\s+आहात|कैसे\s+हो|धन्यवाद|मदद"
+    r")[\s!?.🙏]*$",
+    re.IGNORECASE,
+)
+
+
+def _greeting_reply_for_language(language: str) -> str:
+    if language == "mr":
+        return (
+            "नमस्कार! मी सहाय्यक (Saahayak) — तुमचा नागरी तक्रार सहाय्यक आहे. "
+            "कृपया तुमची समस्या (उदा. रस्ता खड्डे, पाणीपुरवठा, वीज, कचरा किंवा सुरक्षा) "
+            "आणि तुमचे गाव/तालुका सांगा, म्हणजे मी तक्रार नोंदवून घेईन."
+        )
+    if language == "hi":
+        return (
+            "नमस्ते! मैं सहायक (Saahayak) — आपका नागरिक शिकायत सहायक हूँ। "
+            "कृपया अपनी समस्या (जैसे सड़क गड्ढे, पानी की सप्लाई, बिजली, कचरा या सुरक्षा) "
+            "और अपना क्षेत्र/तालुका बताएं, ताकि मैं आपकी शिकायत दर्ज कर सकूँ।"
+        )
+    return (
+        "Hello! I'm Saahayak, your AI Civic Grievance Assistant. "
+        "Please describe the civic issue you're facing (such as pothole, water supply, streetlight, "
+        "drainage, or safety concern) along with your locality and taluka so I can prepare a structured ticket for you."
+    )
+
+
+def _keyword_matches(kw: str, text: str, lowered: str) -> bool:
+    # Guard short non-ASCII tokens (e.g. "पूर" meaning flood) against matching inside town suffixes ("अर्धापूर")
+    if not kw.isascii() and " " not in kw and len(kw) <= 4:
+        return bool(re.search(rf"(?:^|[\s,।.!?]){re.escape(kw)}(?:$|[\s,।.!?])", text))
+    return kw in lowered
+
+
+def _build_non_complaint_response(draft: IntakeDraft, model_used: str) -> dict[str, Any]:
+    return {
+        **draft.model_dump(),
+        "category": "Conversational Assistant",
+        "subcategory": "Q&A / Guidance",
+        "responsible_department_id": "",
+        "responsible_department": "",
+        "sla_days": 0,
+        "sensitive": False,
+        "identity_hiding": False,
+        "model_used": model_used,
+    }
+
+
+def _lookup_ticket_or_cluster_context(db: Session, text: str) -> str:
+    """Look up any GRV-... ticket ID or INC-... cluster ID mentioned by the citizen."""
+    ticket_matches = re.findall(r"GRV-[A-Z0-9-]+", text.upper())
+    cluster_matches = re.findall(r"INC-[A-Z0-9-]+", text.upper())
+    notes: list[str] = []
+
+    for tid in dict.fromkeys(ticket_matches[:3]):
+        ticket = db.query(Grievance).filter(Grievance.ticket_id == tid).first()
+        if not ticket:
+            notes.append(f"Ticket {tid}: Not found in database.")
+            continue
+        cat = db.query(CategoryMaster).filter(CategoryMaster.category_id == ticket.category_id).first()
+        dept = db.query(Department).filter(Department.department_id == ticket.department_id).first()
+        dept_name = dept.department_name if dept else (ticket.department_id or "Assigned Department")
+        cat_label = f"{cat.category} - {cat.subcategory}" if cat else (ticket.category_id or "General")
+        notes.append(
+            f"Ticket {ticket.ticket_id}: status='{ticket.status}', category='{cat_label}', "
+            f"department='{dept_name}', taluka='{ticket.taluka or 'N/A'}', "
+            f"incident_cluster='{ticket.incident_id or 'N/A'}', "
+            f"sla_deadline='{ticket.sla_deadline or 'N/A'}'"
+            + (f", resolution='{ticket.resolution_text}'" if ticket.resolution_text else "")
+        )
+
+    for iid in dict.fromkeys(cluster_matches[:3]):
+        cluster = db.query(IncidentCluster).filter(IncidentCluster.incident_id == iid).first()
+        if not cluster:
+            notes.append(f"Incident cluster {iid}: Not found in database.")
+            continue
+        notes.append(
+            f"Incident {cluster.incident_id}: status='{cluster.status}', linked_tickets={cluster.ticket_count}, "
+            f"taluka='{cluster.taluka or 'N/A'}', priority={cluster.holistic_priority_score}, "
+            f"summary='{cluster.root_summary}'"
+        )
+
+    return "\n".join(notes)
+
+
+def _answer_question_offline(
+    db: Session, text: str, categories: list[CategoryMaster]
+) -> IntakeDraft | None:
+    """Answer citizen questions deterministically using database records when offline."""
+    cleaned = (text or "").strip()
+    if not cleaned:
+        return None
+    lowered = cleaned.lower()
+    lang = _detect_language(cleaned)
+
+    # Direct ticket / incident status lookup always answers regardless of wording
+    if re.search(r"\b(?:GRV|INC)-[A-Z0-9-]+\b", cleaned, re.IGNORECASE):
+        lookup = _lookup_ticket_or_cluster_context(db, cleaned)
+        reply = (
+            lookup
+            if lookup
+            else "I could not find that Ticket ID or Incident ID. Please double-check the reference number (e.g., GRV-LIVE-...)."
+        )
+        return IntakeDraft(
+            is_complaint=False,
+            assistant_reply=reply,
+            language=lang,
+            category_id="C028",
+            description="",
+            location="",
+            taluka="",
+            urgency="LOW",
+            sentiment="NEUTRAL",
+            confidence=0.95,
+            missing_details=[],
+        )
+
+    question_markers = (
+        "?",
+        "how ",
+        "what ",
+        "which ",
+        "when ",
+        "where ",
+        "who ",
+        "can i",
+        "can you",
+        "do you",
+        "does ",
+        "is my",
+        "are there",
+        "tell me",
+        "explain",
+        "kaise",
+        "kya ",
+        "kahan",
+        "kitne",
+        "कैसे",
+        "क्या",
+        "कहाँ",
+        "कितने",
+        "कोण",
+        "कसे",
+        "काय",
+        "किती",
+    )
+    is_question = any(m in lowered for m in question_markers)
+    if not is_question:
+        return None
+
+    # First check explicit meta-topics about Saahayak, SLAs, departments, privacy, languages, or tracking
+    if any(w in lowered for w in ("taluka", "area", "district", "coverage", "taluke", "तालुका", "तालुके")):
+        reply = (
+            f"Saahayak covers all {len(TALUKA_LIST)} talukas in Nanded district: "
+            + ", ".join(TALUKA_LIST)
+            + "."
+        )
+    elif any(w in lowered for w in ("language", "marathi", "hindi", "english", "hinglish", "voice", "speak", "भाषा")):
+        reply = (
+            "You can write or speak in Marathi (मराठी), Hindi (हिंदी), Hinglish, or English. "
+            "Voice input works via the microphone button or attached audio clips."
+        )
+    elif any(w in lowered for w in ("anonymous", "identity", "privacy", "safe", "confidential", "protect", "गोपनीय", "पहचान", "ओळख")):
+        reply = (
+            "Sensitive grievances (such as women safety, child protection, bribery/corruption, "
+            "or private medical issues) enforce identity protection automatically: personal details "
+            "are redacted (`[REDACTED - IDENTITY PROTECTED]`), and sensitive cases always go to human review — never auto-closed."
+        )
+    elif any(w in lowered for w in ("track", "status", "dispute", "reopen", "ticket", "ट्रैक", "स्टेटस", "तक्रार स्टेटस")):
+        reply = (
+            "You can view every submitted ticket in the Citizen Ticket Tracker sidebar (search by GRV-... ID, "
+            "INC-... cluster, or taluka), or paste a Ticket ID (e.g., GRV-LIVE-...) right here in chat for its live status. "
+            "If you disagree with a resolution, you can also dispute and reopen the ticket."
+        )
+    elif any(
+        w in lowered
+        for w in (
+            "sla",
+            "how many days",
+            "how long",
+            "deadline",
+            "department",
+            "categor",
+            "handle",
+            "विभाग",
+            "कितने दिन",
+            "किती दिवस",
+        )
+    ):
+        # Check if asking about a specific category keyword
+        matched_cat = None
+        for cat_id, _urg, keywords in CATEGORY_KEYWORD_RULES:
+            if any(_keyword_matches(kw, cleaned, lowered) for kw in keywords):
+                matched_cat = next((c for c in categories if c.category_id == cat_id), None)
+                if matched_cat:
+                    break
+        if matched_cat:
+            reply = (
+                f"{matched_cat.category_id} ({matched_cat.category} — {matched_cat.subcategory}) is handled by "
+                f"{matched_cat.responsible_department} with a configured SLA of {matched_cat.sla_days} day(s)"
+                + (" [Sensitive: mandatory human review]." if matched_cat.sensitive else ".")
+            )
+        else:
+            dept_count = db.query(Department).count()
+            sample_cats = ", ".join(f"{c.category} ({c.sla_days}d)" for c in categories[:6])
+            reply = (
+                f"Saahayak routes complaints across {len(categories)} grievance categories and {dept_count} Nanded district departments "
+                f"(for example: {sample_cats}, plus health, police liaison, electricity, and sanitation). "
+                "Ask about a specific issue or share your complaint to file a ticket."
+            )
+    else:
+        # Could be a complaint phrased as a question (e.g. "Why is water not coming in Ardhapur?")
+        for _cat_id, _urg, keywords in CATEGORY_KEYWORD_RULES:
+            if any(_keyword_matches(kw, cleaned, lowered) for kw in keywords):
+                return None
+        reply = (
+            "I can answer questions about categories, SLAs, Nanded talukas, identity protection, "
+            "or live ticket status (paste a GRV-... ID), or help you file a new civic grievance—just describe the issue and your taluka."
+        )
+
+    return IntakeDraft(
+        is_complaint=False,
+        assistant_reply=reply,
+        language=lang,
+        category_id="C028",
+        description="",
+        location="",
+        taluka="",
+        urgency="LOW",
+        sentiment="NEUTRAL",
+        confidence=0.9,
+        missing_details=[],
+    )
+
+
+def _detect_greeting_draft(text: str) -> IntakeDraft | None:
+    cleaned = (text or "").strip()
+    if not cleaned:
+        return None
+    if _GREETING_EXACT_RE.match(cleaned):
+        lang = _detect_language(cleaned)
+        return IntakeDraft(
+            is_complaint=False,
+            assistant_reply=_greeting_reply_for_language(lang),
+            language=lang,
+            category_id="C028",
+            description="",
+            location="",
+            taluka="",
+            urgency="MEDIUM",
+            sentiment="NEUTRAL",
+            confidence=0.0,
+            missing_details=[],
+        )
+    return None
 
 
 def _detect_language(text: str) -> str:
@@ -544,6 +836,28 @@ def _detect_language(text: str) -> str:
     return "en"
 
 
+DEVANAGARI_TALUKA_MAP = {
+    "नांदेड": "Nanded",
+    "अर्धापूर": "Ardhapur",
+    "अर्धापुर": "Ardhapur",
+    "मुदखेड": "Mudkhed",
+    "भोकर": "Bhokar",
+    "बिलोली": "Biloli",
+    "देगलूर": "Degloor",
+    "कंधार": "Kandhar",
+    "लोहा": "Loha",
+    "नायगाव": "Naigaon",
+    "हदगाव": "Hadgaon",
+    "किनवट": "Kinwat",
+    "माहूर": "Mahur",
+    "माहुर": "Mahur",
+    "धर्माबाद": "Dharmabad",
+    "उमरी": "Umri",
+    "हिमायतनगर": "Himayatnagar",
+    "मुखेड": "Mukhed",
+}
+
+
 def _extract_location_and_taluka(text: str) -> tuple[str, str]:
     lowered = text.lower()
     for loc_key, taluka_val in LOCALITY_TO_TALUKA.items():
@@ -554,7 +868,245 @@ def _extract_location_and_taluka(text: str) -> tuple[str, str]:
     for tal in TALUKA_LIST:
         if re.search(rf"\b{re.escape(tal.lower())}\b", lowered):
             return "", tal
+
+    for dev_tal, taluka_val in DEVANAGARI_TALUKA_MAP.items():
+        if dev_tal in text:
+            return "", taluka_val
     return "", ""
+
+
+IMAGE_REQUIRED_CATEGORIES: dict[str, str] = {
+    "C001": "damaged road, asphalt cracks, potholes, or broken street surface",
+    "C002": "broken footpath, damaged sidewalk, cracked pavement, or blocked walkway",
+    "C003": "leaking or burst water pipeline, water gushing, or damaged pipe joint",
+    "C005": "dirty, muddy, discolored, or contaminated drinking water",
+    "C007": "piled garbage, open waste dumping, overflowing trash bin, or litter",
+    "C008": "blocked drain, overflowing gutter, clogged nala, or stagnant sewage",
+    "C009": "broken, unlit, tilted, or damaged street light pole or lamp",
+    "C012": "unsanitary public toilet, dirty public facility, or hazardous sanitation condition",
+    "C016": "damaged public park, broken benches/equipment, or poorly maintained public space",
+    "C020": "damaged government school building, broken classroom wall/roof/desk, or school facility issue",
+    "C021": "damaged bus stop shelter, broken platform/seating, or transport facility issue",
+    "C023": "damaged irrigation canal, broken bund/gate, or silted canal blockage",
+    "C027": "flooded street/area, waterlogging, fallen tree/pole, or storm infrastructure damage",
+}
+
+
+def category_requires_image(category_id: str | None) -> bool:
+    """Return True when physical photo evidence is mandatory before accepting the ticket."""
+    return (category_id or "").strip() in IMAGE_REQUIRED_CATEGORIES
+
+
+def expected_visual_evidence_for(category_id: str | None) -> str:
+    return IMAGE_REQUIRED_CATEGORIES.get((category_id or "").strip(), "")
+
+
+class ImageVerificationResult(BaseModel):
+    """Structured Gemini Vision verification output for uploaded citizen photos."""
+
+    is_real_photo: bool = Field(
+        description="True only if authentic real-world photograph (not blank, cartoon, meme, AI art, or app screenshot)."
+    )
+    matches_complaint: bool = Field(
+        description="True only if the photo visually depicts the claimed civic issue (e.g. bad road/potholes for road complaints)."
+    )
+    detected_subject: str = Field(
+        description="Concise factual description of what is visible in the uploaded image."
+    )
+    confidence: float = Field(ge=0.0, le=1.0)
+    reason: str = Field(
+        description="Clear citizen-facing explanation of why the photo passed or failed verification."
+    )
+
+
+def verify_grievance_image(
+    db: Session,
+    category_id: str | None,
+    description: str,
+    image_base64: str | None,
+    image_mime_type: str | None = None,
+) -> dict[str, Any]:
+    """
+    Validate image integrity with Pillow and verify real-world authenticity + semantic
+    match to the citizen's stated issue via Gemini Vision.
+    """
+    cat_id = (category_id or "").strip()
+    required = category_requires_image(cat_id)
+    expected_scene = expected_visual_evidence_for(cat_id)
+
+    if not image_base64 or not str(image_base64).strip():
+        return {
+            "required": required,
+            "verified": not required,
+            "is_real_photo": False,
+            "matches_complaint": False,
+            "detected_subject": "No image provided",
+            "confidence": 0.0,
+            "expected_evidence": expected_scene,
+            "reason": (
+                f"Real photo evidence showing {expected_scene} is required before submitting this issue."
+                if required
+                else "No image attached (optional for this category)."
+            ),
+            "model_used": "none",
+        }
+
+    b64_payload = str(image_base64).strip()
+    if "," in b64_payload and b64_payload.lower().startswith("data:"):
+        b64_payload = b64_payload.split(",", 1)[1]
+
+    try:
+        img_bytes = base64.b64decode(b64_payload, validate=True)
+    except Exception:
+        return {
+            "required": required,
+            "verified": False,
+            "is_real_photo": False,
+            "matches_complaint": False,
+            "detected_subject": "Malformed base64 image",
+            "confidence": 0.0,
+            "expected_evidence": expected_scene,
+            "reason": "Uploaded image data could not be decoded. Please upload a valid JPG, PNG, or WEBP photo.",
+            "model_used": "structural-validator",
+        }
+
+    if len(img_bytes) < 256:
+        return {
+            "required": required,
+            "verified": False,
+            "is_real_photo": False,
+            "matches_complaint": False,
+            "detected_subject": "Empty or tiny image file",
+            "confidence": 0.0,
+            "expected_evidence": expected_scene,
+            "reason": "Uploaded file is too small to be a real verification photo.",
+            "model_used": "structural-validator",
+        }
+
+    try:
+        with Image.open(io.BytesIO(img_bytes)) as im_check:
+            im_check.verify()
+        with Image.open(io.BytesIO(img_bytes)) as im:
+            width, height = im.size
+            img_format = (im.format or "JPEG").upper()
+            rgb = im.convert("RGB")
+            stddev = ImageStat.Stat(rgb).stddev
+    except (UnidentifiedImageError, Exception):
+        return {
+            "required": required,
+            "verified": False,
+            "is_real_photo": False,
+            "matches_complaint": False,
+            "detected_subject": "Unreadable or non-image file",
+            "confidence": 0.0,
+            "expected_evidence": expected_scene,
+            "reason": "Uploaded file is not a valid image (JPG/PNG/WEBP).",
+            "model_used": "structural-validator",
+        }
+
+    if width < 64 or height < 64:
+        return {
+            "required": required,
+            "verified": False,
+            "is_real_photo": False,
+            "matches_complaint": False,
+            "detected_subject": f"Undersized image ({width}x{height})",
+            "confidence": 0.0,
+            "expected_evidence": expected_scene,
+            "reason": f"Image resolution ({width}x{height}) is too low. Please capture a clear real photo.",
+            "model_used": "structural-validator",
+        }
+
+    if max(stddev) < 4.5:
+        return {
+            "required": required,
+            "verified": False,
+            "is_real_photo": False,
+            "matches_complaint": False,
+            "detected_subject": "Blank or solid-color frame",
+            "confidence": 0.0,
+            "expected_evidence": expected_scene,
+            "reason": "Uploaded image is blank or uniform color and cannot verify the grievance.",
+            "model_used": "structural-validator",
+        }
+
+    cat_row = db.query(CategoryMaster).filter(CategoryMaster.category_id == cat_id).first()
+    cat_label = (
+        f"{cat_row.category} / {cat_row.subcategory}" if cat_row else (cat_id or "Civic Grievance")
+    )
+    mime = image_mime_type or (
+        "image/png" if img_format == "PNG" else "image/webp" if img_format == "WEBP" else "image/jpeg"
+    )
+
+    api_key = (os.getenv("GEMINI_API_KEY") or "").strip()
+    if api_key and not api_key.startswith("your_"):
+        client = genai.Client(
+            api_key=api_key,
+            http_options=types.HttpOptions(timeout=18000),
+        )
+        vision_prompt = (
+            "You are a strict Civic Grievance Photo Verification Agent.\n"
+            f"Citizen Claimed Category: {cat_id} ({cat_label})\n"
+            f"Citizen Claimed Description: {description or '(none provided)'}\n"
+            + (f"Expected Visual Evidence: {expected_scene}\n" if expected_scene else "")
+            + "\nAnalyze the attached image carefully:\n"
+            "1) is_real_photo: Return true ONLY if this is an authentic real-world photograph "
+            "(camera/phone photo of an actual outdoor/indoor place or object). Return false for "
+            "cartoons, illustrations, AI-generated fantasy art, memes, UI/chat screenshots, black frames, or unrelated portraits/selfies.\n"
+            "2) matches_complaint: Return true ONLY if the visible scene genuinely matches the citizen's "
+            "claimed grievance and category (for example, if they reported 'bad road' or 'potholes', "
+            "the image MUST clearly show damaged roads, potholes, cracks, or broken street surface — "
+            "NOT a clean spotless road, indoor room, unrelated wall, selfie, or garbage heap).\n"
+            "3) detected_subject: State plainly what is actually visible in the image.\n"
+            "4) reason: Give a clear 1-sentence citizen-facing explanation."
+        )
+        contents: list[Any] = [
+            vision_prompt,
+            types.Part.from_bytes(data=img_bytes, mime_type=mime),
+        ]
+        for candidate_model in GEMINI_FALLBACK_MODELS:
+            try:
+                response = client.models.generate_content(
+                    model=candidate_model,
+                    contents=contents,
+                    config=types.GenerateContentConfig(
+                        response_mime_type="application/json",
+                        response_schema=ImageVerificationResult,
+                        temperature=0.1,
+                    ),
+                )
+                vr = ImageVerificationResult(**json.loads(response.text))
+                is_verified = bool(
+                    vr.is_real_photo and vr.matches_complaint and vr.confidence >= 0.65
+                )
+                return {
+                    "required": required,
+                    "verified": is_verified,
+                    "is_real_photo": vr.is_real_photo,
+                    "matches_complaint": vr.matches_complaint,
+                    "detected_subject": vr.detected_subject,
+                    "confidence": round(float(vr.confidence), 4),
+                    "expected_evidence": expected_scene,
+                    "reason": vr.reason,
+                    "model_used": candidate_model,
+                }
+            except Exception:
+                continue
+
+    return {
+        "required": required,
+        "verified": False,
+        "is_real_photo": True,
+        "matches_complaint": False,
+        "detected_subject": f"Valid {img_format} photo ({width}x{height}), visual AI check unavailable offline",
+        "confidence": 0.0,
+        "expected_evidence": expected_scene,
+        "reason": (
+            "Could not reach Gemini Vision to confirm the photo matches the reported issue. "
+            "Please retry with network/API access."
+        ),
+        "model_used": "vision-unavailable",
+    }
 
 
 def _detect_sentiment(text: str, urgency: str) -> str:
@@ -588,7 +1140,7 @@ def _deterministic_fallback(
     confidence = 0.58
 
     for cat_id, default_urg, keywords in CATEGORY_KEYWORD_RULES:
-        hits = sum(1 for kw in keywords if kw in lowered)
+        hits = sum(1 for kw in keywords if _keyword_matches(kw, text, lowered))
         if hits > 0 and cat_id in cat_map:
             matched_cat_id = cat_id
             cat_row = cat_map[cat_id]
@@ -643,81 +1195,165 @@ def _deterministic_fallback(
     return draft, "deterministic-offline-fallback"
 
 
+def _merge_unsubmitted_context(
+    raw_input: str, conversation_history: list[dict[str, str]] | None
+) -> str:
+    """Combine prior user turns from the current unsubmitted intake conversation."""
+    clean_now = (raw_input or "").strip()
+    if not conversation_history:
+        return clean_now
+    prior_user_texts = [
+        str(turn.get("text") or "").strip()
+        for turn in conversation_history[-6:]
+        if turn.get("role") == "user" and str(turn.get("text") or "").strip()
+    ]
+    # Keep only prior turns that were not pure greetings
+    meaningful = [
+        t for t in prior_user_texts if not _GREETING_EXACT_RE.match(t) and "?" not in t
+    ]
+    if not meaningful:
+        return clean_now
+    if len(clean_now.split()) <= 4 or "?" not in clean_now:
+        combined = " | ".join([*meaningful[-2:], clean_now])
+        return combined
+    return clean_now
+
+
 def extract_intake_draft(
     db: Session,
     raw_input: str,
     audio_base64: str | None = None,
     audio_mime_type: str | None = None,
+    conversation_history: list[dict[str, str]] | None = None,
+    image_base64: str | None = None,
+    image_mime_type: str | None = None,
 ) -> dict[str, Any]:
     """
-    Parse multilingual text/voice complaint into a strict IntakeDraft.
+    Parse multilingual text/voice complaint or answer citizen questions.
 
-    Uses Gemini 2.5 Flash via google-genai when GEMINI_API_KEY is configured,
-    and falls back deterministically at ₹0 cost if offline or unconfigured.
+    Uses Gemini via google-genai (defaulting to gemini-3.5-flash-lite with fallback)
+    when GEMINI_API_KEY is configured, and falls back deterministically offline.
     """
     categories = db.query(CategoryMaster).order_by(CategoryMaster.category_id).all()
     valid_ids = {c.category_id for c in categories}
     cat_by_id = {c.category_id: c for c in categories}
 
+    greeting_draft = None if (audio_base64 or image_base64) else _detect_greeting_draft(raw_input)
+    if greeting_draft is not None:
+        return _build_non_complaint_response(
+            greeting_draft, "conversational-greeting-handler"
+        )
+
+    ticket_lookup_context = _lookup_ticket_or_cluster_context(db, raw_input or "")
+    effective_fallback_text = _merge_unsubmitted_context(raw_input, conversation_history)
+
     api_key = (os.getenv("GEMINI_API_KEY") or "").strip()
     if api_key and not api_key.startswith("your_"):
-        try:
-            client = genai.Client(
-                api_key=api_key,
-                http_options=types.HttpOptions(timeout=8000),
-            )
-            catalog_summary = "\n".join(
-                f"- {c.category_id}: {c.category} / {c.subcategory} (priority={c.default_priority})"
-                for c in categories
-            )
-            system_prompt = (
-                "You are an Intake Agent for a District Civic Grievance Redressal System "
-                "(Nanded district, 16 talukas: "
-                + ", ".join(TALUKA_LIST)
-                + ").\n"
-                "Understand complaints in English, Marathi, Hindi, or Hinglish.\n"
-                "Match category_id STRICTLY to one of the valid IDs below:\n"
-                f"{catalog_summary}\n\n"
-                "Return JSON strictly matching the schema. "
-                "Never determine legal liability or assign personal legal blame. "
-                "If location or taluka or core issue details are missing or vague, "
-                "lower confidence (<0.80 if vague) and list concise clarifying questions in missing_details."
-            )
-
-            contents: list[Any] = [
-                f"Citizen complaint text: {raw_input or '(voice audio attached)'}"
+        client = genai.Client(
+            api_key=api_key,
+            http_options=types.HttpOptions(timeout=18000),
+        )
+        catalog_summary = "\n".join(
+            f"- {c.category_id}: {c.category} / {c.subcategory} (dept={c.responsible_department}, sla={c.sla_days}d, sensitive={bool(c.sensitive)}, priority={c.default_priority})"
+            for c in categories
+        )
+        history_block = ""
+        if conversation_history:
+            formatted_turns = [
+                f"{str(t.get('role', 'user')).upper()}: {str(t.get('text', ''))[:300]}"
+                for t in conversation_history[-6:]
+                if t.get("text")
             ]
-            if audio_base64:
-                audio_bytes = base64.b64decode(audio_base64)
-                contents.append(
-                    types.Part.from_bytes(
-                        data=audio_bytes,
-                        mime_type=audio_mime_type or "audio/webm",
-                    )
-                )
+            if formatted_turns:
+                history_block = "Recent conversation turns:\n" + "\n".join(formatted_turns) + "\n\n"
 
-            response = client.models.generate_content(
-                model=GEMINI_MODEL,
-                contents=contents,
-                config=types.GenerateContentConfig(
-                    system_instruction=system_prompt,
-                    response_mime_type="application/json",
-                    response_schema=IntakeDraft,
-                    temperature=0.1,
-                ),
+        ticket_block = (
+            f"Live database lookup for IDs mentioned:\n{ticket_lookup_context}\n\n"
+            if ticket_lookup_context
+            else ""
+        )
+
+        system_prompt = (
+            "You are Saahayak, an intelligent multilingual Citizen Grievance Assistant for Nanded district "
+            "(16 talukas: " + ", ".join(TALUKA_LIST) + ").\n"
+            "Understand English, Marathi, Hindi, and Hinglish seamlessly, and reply in the user's language.\n"
+            "You serve TWO roles depending on the user's message:\n"
+            "1) QUESTION / GUIDANCE / GREETING / TICKET LOOKUP (is_complaint=false): If the user is asking a question "
+            "(e.g., how Saahayak works, which departments/categories exist, SLA timelines, taluka coverage, privacy/anonymity rules, "
+            "supported languages, checking a GRV-/INC- ticket status, or greeting you) rather than reporting a new civic problem, "
+            "set is_complaint=false and write a clear, accurate, direct answer in assistant_reply grounded strictly in the Category Master "
+            "and database facts below. Do NOT claim something outside the provided facts.\n"
+            "2) GRIEVANCE REPORT (is_complaint=true): If the user is reporting a civic complaint (including combining details across recent turns), "
+            "set is_complaint=true, match category_id strictly to one of the valid IDs below, extract taluka/location/urgency/sentiment, "
+            "never assess personal legal liability, and if taluka/location/core details are still vague lower confidence (<0.80) and list "
+            "concise clarifying questions in missing_details.\n\n"
+            f"Category Master (30 categories):\n{catalog_summary}\n"
+        )
+
+        contents: list[Any] = [
+            f"{history_block}{ticket_block}Latest citizen message: {raw_input or '(voice audio attached)'}"
+        ]
+        if audio_base64:
+            audio_bytes = base64.b64decode(audio_base64)
+            contents.append(
+                types.Part.from_bytes(
+                    data=audio_bytes,
+                    mime_type=audio_mime_type or "audio/webm",
+                )
             )
-            parsed = json.loads(response.text)
-            draft = IntakeDraft(**parsed)
-            if draft.category_id not in valid_ids:
-                draft.category_id = "C028"
-                draft.confidence = min(draft.confidence, 0.70)
-            model_used = GEMINI_MODEL
-        except Exception:
-            draft, model_used = _deterministic_fallback(db, raw_input, categories)
+
+        parsed_draft: IntakeDraft | None = None
+        used_model = "deterministic-offline-fallback"
+        for candidate_model in GEMINI_FALLBACK_MODELS:
+            try:
+                response = client.models.generate_content(
+                    model=candidate_model,
+                    contents=contents,
+                    config=types.GenerateContentConfig(
+                        system_instruction=system_prompt,
+                        response_mime_type="application/json",
+                        response_schema=IntakeDraft,
+                        temperature=0.1,
+                    ),
+                )
+                parsed = json.loads(response.text)
+                parsed_draft = IntakeDraft(**parsed)
+                used_model = candidate_model
+                break
+            except Exception:
+                continue
+
+        if parsed_draft is not None:
+            if not parsed_draft.is_complaint:
+                return _build_non_complaint_response(parsed_draft, used_model)
+            if parsed_draft.category_id not in valid_ids:
+                parsed_draft.category_id = "C028"
+                parsed_draft.confidence = min(parsed_draft.confidence, 0.70)
+            draft, model_used = parsed_draft, used_model
+        else:
+            qa_draft = None if audio_base64 else _answer_question_offline(db, raw_input, categories)
+            if qa_draft is not None:
+                return _build_non_complaint_response(qa_draft, "deterministic-qa-fallback")
+            draft, model_used = _deterministic_fallback(db, effective_fallback_text, categories)
     else:
-        draft, model_used = _deterministic_fallback(db, raw_input, categories)
+        qa_draft = None if audio_base64 else _answer_question_offline(db, raw_input, categories)
+        if qa_draft is not None:
+            return _build_non_complaint_response(qa_draft, "deterministic-qa-fallback")
+        draft, model_used = _deterministic_fallback(db, effective_fallback_text, categories)
 
     cat_row = cat_by_id.get(draft.category_id)
+    req_img = category_requires_image(draft.category_id)
+    expected_img = expected_visual_evidence_for(draft.category_id)
+    img_verification = None
+    if image_base64:
+        img_verification = verify_grievance_image(
+            db=db,
+            category_id=draft.category_id,
+            description=draft.description or raw_input,
+            image_base64=image_base64,
+            image_mime_type=image_mime_type,
+        )
+
     return {
         **draft.model_dump(),
         "category": cat_row.category if cat_row else "District Coordination",
@@ -727,6 +1363,9 @@ def extract_intake_draft(
         "sla_days": cat_row.sla_days if cat_row else 3,
         "sensitive": bool(cat_row.sensitive) if cat_row else False,
         "identity_hiding": bool(cat_row.identity_hiding) if cat_row else False,
+        "requires_image_verification": req_img,
+        "expected_visual_evidence": expected_img,
+        "image_verification": img_verification,
         "model_used": model_used,
     }
 
@@ -744,7 +1383,12 @@ class ConversationalIntakeAgent(BaseAgent):
             "Converts Marathi, Hindi, Hinglish, and English voice or text complaints into a "
             "structured IntakeDraft with missing-detail prompts before citizen confirmation."
         ),
-        tools=("gemini_multimodal", "deterministic_marathi_hindi_parser", "citizen_confirmation_gate"),
+        tools=(
+            "gemini_multimodal",
+            "gemini_vision_photo_verifier",
+            "deterministic_marathi_hindi_parser",
+            "citizen_confirmation_gate",
+        ),
     )
 
     def run(
@@ -753,12 +1397,18 @@ class ConversationalIntakeAgent(BaseAgent):
         raw_input: str,
         audio_base64: str | None = None,
         audio_mime_type: str | None = None,
+        conversation_history: list[dict[str, str]] | None = None,
+        image_base64: str | None = None,
+        image_mime_type: str | None = None,
     ) -> dict[str, Any]:
         return extract_intake_draft(
             db=db,
             raw_input=raw_input,
             audio_base64=audio_base64,
             audio_mime_type=audio_mime_type,
+            conversation_history=conversation_history,
+            image_base64=image_base64,
+            image_mime_type=image_mime_type,
         )
 
 

@@ -1,13 +1,33 @@
-const API_BASE = import.meta.env.VITE_API_BASE_URL || "http://127.0.0.1:8000";
+export const API_BASE =
+  import.meta.env.VITE_API_BASE_URL ||
+  (import.meta.env.DEV ? "" : "http://127.0.0.1:8000");
 
 async function request(path, options = {}) {
-  const res = await fetch(`${API_BASE}${path}`, {
-    headers: {
-      "Content-Type": "application/json",
-      ...(options.headers || {}),
-    },
-    ...options,
-  });
+  const url = `${API_BASE}${path}`;
+  let res;
+  try {
+    res = await fetch(url, {
+      headers: {
+        "Content-Type": "application/json",
+        ...(options.headers || {}),
+      },
+      ...options,
+    });
+  } catch (networkErr) {
+    // Retry once briefly if backend just finished booting
+    await new Promise((r) => setTimeout(r, 600));
+    try {
+      res = await fetch(url, {
+        headers: {
+          "Content-Type": "application/json",
+          ...(options.headers || {}),
+        },
+        ...options,
+      });
+    } catch {
+      throw networkErr;
+    }
+  }
 
   if (!res.ok) {
     let detail = `Request failed (${res.status})`;
@@ -36,13 +56,13 @@ export const api = {
       method: "POST",
       body: JSON.stringify(payload),
     }),
-  demoLogin: (role = "citizen") =>
-    request("/api/auth/demo", {
-      method: "POST",
-      body: JSON.stringify({ role }),
-    }),
   intakeDraft: (payload) =>
     request("/api/intake/draft", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  verifyImage: (payload) =>
+    request("/api/intake/verify-image", {
       method: "POST",
       body: JSON.stringify(payload),
     }),

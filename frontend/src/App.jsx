@@ -8,7 +8,7 @@ import {
   RefreshCw,
   ShieldCheck,
 } from "lucide-react";
-import { api } from "./api";
+import { API_BASE, api } from "./api";
 import AuthPage from "./components/AuthPage";
 import CitizenPortal from "./components/CitizenPortal";
 import LandingPage from "./components/LandingPage";
@@ -52,8 +52,9 @@ export default function App() {
       setGrievances(grvRes.grievances || []);
       setObservability(obsRes);
     } catch (err) {
+      const target = API_BASE || (typeof window !== "undefined" ? `${window.location.origin}/api` : "http://127.0.0.1:8000");
       setBackendError(
-        `Unable to reach backend at http://localhost:8000 (${err.message})`
+        `Unable to reach backend via ${target} (${err.message}). Make sure you started both servers using "npm run dev" in the project root.`
       );
     }
   }, [metadata]);
@@ -62,24 +63,20 @@ export default function App() {
     refreshAll();
   }, [refreshAll]);
 
+  useEffect(() => {
+    if (!backendError) return undefined;
+    const timer = setInterval(() => {
+      refreshAll();
+    }, 2500);
+    return () => clearInterval(timer);
+  }, [backendError, refreshAll]);
+
   const handleAuthenticated = (user, token) => {
     const nextAuth = { user, token };
     setAuth(nextAuth);
     localStorage.setItem(AUTH_STORAGE_KEY, JSON.stringify(nextAuth));
     setActiveView(user?.role === "officer" ? "officer" : "citizen");
     setScreen("app");
-  };
-
-  const handleQuickDemo = async (role) => {
-    try {
-      const res = await api.demoLogin(role);
-      handleAuthenticated(res.user, res.token);
-    } catch (err) {
-      setBackendError(err.message);
-      setAuthMode("login");
-      setAuthRole(role);
-      setScreen("auth");
-    }
   };
 
   const handleLogout = () => {
@@ -109,7 +106,6 @@ export default function App() {
           setAuthRole(role);
           setScreen("auth");
         }}
-        onQuickDemo={handleQuickDemo}
       />
     );
   }
@@ -144,7 +140,7 @@ export default function App() {
                 Saahayak
               </h1>
               <p className="text-[11px] text-slate-500">
-                Agentic AI Civic Grievance Redressal • Nanded Demo
+                Agentic AI Civic Grievance Redressal • Nanded District
               </p>
             </div>
           </button>
@@ -243,6 +239,7 @@ export default function App() {
         )}
         {activeView === "officer" && (
           <OfficerQueue
+            user={auth?.user}
             grievances={grievances}
             observability={observability}
             onDataChanged={refreshAll}

@@ -29,38 +29,6 @@ const SPEECH_LANGS = [
   { code: "en-IN", label: "English" },
 ];
 
-const DEMO_SCENARIOS = [
-  {
-    id: "routine",
-    label: "Routine Case (Hindi/Marathi) → Auto-Resolve",
-    badge: "AUTO_RESOLVE",
-    badgeClass: "bg-emerald-100 text-emerald-800 border-emerald-200",
-    citizenName: "Ramesh Kulkarni",
-    citizenContact: "+91-9811100221",
-    text: "Ardhapur Town में पिछले कुछ दिनों से पानी की सप्लाई अनियमित है।",
-  },
-  {
-    id: "sensitive",
-    label: "Sensitive / Bribery Case → Policy Lock & ID Hide",
-    badge: "HUMAN_REVIEW",
-    badgeClass: "bg-rose-100 text-rose-800 border-rose-200",
-    citizenName: "Sunita Deshmukh",
-    citizenContact: "+91-9822011223",
-    text: "CONFIDENTIAL: An official demanded a bribe and threatened my family near Vazirabad, Nanded. Please protect my identity.",
-  },
-  {
-    id: "duplicate",
-    label: "Duplicate Road Outage → Cluster & SLA Alert",
-    badge: "CLUSTER + SLA",
-    badgeClass: "bg-amber-100 text-amber-800 border-amber-200",
-    citizenName: "Vikram Jadhav",
-    citizenContact: "+91-9833099441",
-    text: "Severe damaged road crater near Ardhapur Market Junction is stopping vehicles since morning.",
-    duplicateText:
-      "Deep damaged road crater outside Ardhapur Market Junction is halting traffic today.",
-  },
-];
-
 export default function CitizenPortal({
   user,
   metadata,
@@ -87,13 +55,13 @@ export default function CitizenPortal({
 
   // Editable Pre-Submission Confirmation Draft
   const [draft, setDraft] = useState(null);
-  const [citizenName, setCitizenName] = useState(user?.name || "Aarav Patil");
-  const [citizenContact, setCitizenContact] = useState(
-    user?.contact || "+91-9890011223"
-  );
+  const [citizenName, setCitizenName] = useState(user?.name || "");
+  const [citizenContact, setCitizenContact] = useState(user?.contact || "");
   const [rawInputForConfirm, setRawInputForConfirm] = useState("");
   const [draftAttachments, setDraftAttachments] = useState([]);
+  const [draftImage, setDraftImage] = useState(null); // { name, type, size, base64, dataUrl, verification, verifying }
   const [lastSubmittedResult, setLastSubmittedResult] = useState(null);
+  const draftImageInputRef = useRef(null);
 
   // Dispute UI state
   const [disputeTicketId, setDisputeTicketId] = useState(null);
@@ -108,17 +76,6 @@ export default function CitizenPortal({
   useEffect(() => {
     chatEndRef.current?.scrollIntoView({ behavior: "smooth" });
   }, [messages, draft, lastSubmittedResult, loadingDraft]);
-
-  const hasOpenArdhapurRoad = useMemo(
-    () =>
-      grievances.some(
-        (g) =>
-          g.category_id === "C001" &&
-          (g.taluka || "").toLowerCase() === "ardhapur" &&
-          !["Resolved", "Closed"].includes(g.status)
-      ),
-    [grievances]
-  );
 
   const filteredTrackerTickets = useMemo(() => {
     const q = ticketSearch.trim().toLowerCase();
@@ -138,6 +95,7 @@ export default function CitizenPortal({
     setLastSubmittedResult(null);
     setAttachedFiles([]);
     setDraftAttachments([]);
+    setDraftImage(null);
     setError("");
   };
 
@@ -154,12 +112,18 @@ export default function CitizenPortal({
               type: file.type || "application/octet-stream",
               size: file.size,
             };
-            if (file.type.startsWith("audio/") && file.size <= 5 * 1024 * 1024) {
+            const isMedia =
+              file.type.startsWith("audio/") || file.type.startsWith("image/");
+            if (isMedia && file.size <= 5 * 1024 * 1024) {
               const reader = new FileReader();
               reader.onload = () => {
                 const resStr = String(reader.result || "");
                 const b64 = resStr.includes(",") ? resStr.split(",")[1] : resStr;
-                resolve({ ...baseMeta, base64: b64 });
+                resolve({
+                  ...baseMeta,
+                  base64: b64,
+                  dataUrl: file.type.startsWith("image/") ? resStr : undefined,
+                });
               };
               reader.onerror = () => resolve(baseMeta);
               reader.readAsDataURL(file);
@@ -219,8 +183,6 @@ export default function CitizenPortal({
 
   const runDraftExtraction = async (
     textToAnalyze,
-    presetName = null,
-    presetContact = null,
     filesForTurn = []
   ) => {
     const cleanText = (textToAnalyze || "").trim();
@@ -237,15 +199,23 @@ export default function CitizenPortal({
     setError("");
     setLastSubmittedResult(null);
     setLoadingDraft(true);
-    if (presetName) setCitizenName(presetName);
-    if (presetContact) setCitizenContact(presetContact);
 
     const attachmentMeta = filesForTurn.map(({ name, type, size }) => ({
       name,
       type,
       size,
     }));
-    const audioAttachment = filesForTurn.find((f) => f.base64);
+    const audioAttachment = filesForTurn.find(
+      (f) => f.type?.startsWith("audio/") && f.base64
+    );
+    const imageAttachment = filesForTurn.find(
+      (f) => f.type?.startsWith("image/") && f.base64
+    );
+
+    const historyForTurn = messages.slice(-6).map((m) => ({
+      role: m.role,
+      text: m.text,
+    }));
 
     setMessages((prev) => [
       ...prev,
@@ -259,16 +229,47 @@ export default function CitizenPortal({
     try {
       const res = await api.intakeDraft({
         raw_input: effectiveText,
-        citizen_name: presetName || citizenName,
-        citizen_contact: presetContact || citizenContact,
+        citizen_name: citizenName,
+        citizen_contact: citizenContact,
         audio_base64: audioAttachment?.base64 || null,
         audio_mime_type: audioAttachment?.type || null,
+        image_base64: imageAttachment?.base64 || null,
+        image_mime_type: imageAttachment?.type || null,
         attachments: attachmentMeta,
+        conversation_history: historyForTurn,
       });
       const extracted = res.draft;
+      const isComplaint =
+        res.requires_citizen_confirmation !== false &&
+        extracted?.is_complaint !== false;
+
+      if (!isComplaint) {
+        setDraft(null);
+        setDraftImage(null);
+        setMessages((prev) => [
+          ...prev,
+          {
+            role: "assistant",
+            text:
+              extracted?.assistant_reply ||
+              "Hello! Please describe your civic grievance along with your locality and taluka so I can prepare a ticket draft.",
+          },
+        ]);
+        return;
+      }
+
       setRawInputForConfirm(effectiveText);
       setDraftAttachments(attachmentMeta);
       setDraft(extracted);
+      if (imageAttachment) {
+        setDraftImage({
+          ...imageAttachment,
+          verification: extracted.image_verification || null,
+          verifying: false,
+        });
+      } else {
+        setDraftImage(null);
+      }
 
       const localizedIntro =
         extracted.language === "mr"
@@ -298,7 +299,7 @@ export default function CitizenPortal({
     const files = attachedFiles;
     setInputText("");
     setAttachedFiles([]);
-    await runDraftExtraction(text, null, null, files);
+    await runDraftExtraction(text, files);
   };
 
   const handleKeyDown = (e) => {
@@ -308,27 +309,84 @@ export default function CitizenPortal({
     }
   };
 
-  const handleDemoChip = async (scenario) => {
-    if (loadingDraft) return;
-    let promptText = scenario.text;
-    let nameToUse = scenario.citizenName;
-    let contactToUse = scenario.citizenContact;
-
-    if (scenario.id === "duplicate" && hasOpenArdhapurRoad) {
-      promptText = scenario.duplicateText;
-      nameToUse = "Sneha Shinde";
-      contactToUse = "+91-9844055667";
+  const runImageVerification = async (
+    fileObj,
+    targetCategoryId,
+    targetDescription
+  ) => {
+    if (!fileObj?.base64) return;
+    setDraftImage({ ...fileObj, verification: null, verifying: true });
+    try {
+      const vr = await api.verifyImage({
+        category_id: targetCategoryId,
+        description: targetDescription || rawInputForConfirm || "",
+        image_base64: fileObj.base64,
+        image_mime_type: fileObj.type,
+      });
+      setDraftImage((prev) =>
+        prev ? { ...prev, verification: vr, verifying: false } : null
+      );
+    } catch (err) {
+      setDraftImage((prev) =>
+        prev
+          ? {
+              ...prev,
+              verifying: false,
+              verification: {
+                verified: false,
+                detected_subject: "Verification failed",
+                reason: err.message,
+              },
+            }
+          : null
+      );
     }
+  };
 
-    setInputText("");
-    setAttachedFiles([]);
-    await runDraftExtraction(promptText, nameToUse, contactToUse, []);
+  const handleDraftPhotoUpload = (e) => {
+    const file = e.target.files?.[0];
+    e.target.value = "";
+    if (!file || !draft) return;
+    if (!file.type.startsWith("image/")) {
+      setError("Please select a valid image file (JPG, PNG, or WEBP).");
+      return;
+    }
+    if (file.size > 5 * 1024 * 1024) {
+      setError("Photo size must be under 5 MB.");
+      return;
+    }
+    setError("");
+    const reader = new FileReader();
+    reader.onload = async () => {
+      const resStr = String(reader.result || "");
+      const b64 = resStr.includes(",") ? resStr.split(",")[1] : resStr;
+      const nextImg = {
+        name: file.name,
+        type: file.type,
+        size: file.size,
+        base64: b64,
+        dataUrl: resStr,
+      };
+      await runImageVerification(nextImg, draft.category_id, draft.description);
+    };
+    reader.readAsDataURL(file);
   };
 
   const handleConfirmSubmit = async () => {
     if (!draft || submitting) return;
     setError("");
     setSubmitting(true);
+    const mergedAttachments =
+      draftImage && !draftAttachments.some((a) => a.name === draftImage.name)
+        ? [
+            ...draftAttachments,
+            {
+              name: draftImage.name,
+              type: draftImage.type,
+              size: draftImage.size,
+            },
+          ]
+        : draftAttachments;
     try {
       const res = await api.confirmGrievance({
         citizen_name: citizenName,
@@ -343,11 +401,14 @@ export default function CitizenPortal({
         sentiment: draft.sentiment,
         confidence: Number(draft.confidence) || 0.85,
         model_used: draft.model_used || "deterministic-offline-fallback",
-        attachments: draftAttachments,
+        image_base64: draftImage?.base64 || null,
+        image_mime_type: draftImage?.type || null,
+        attachments: mergedAttachments,
       });
       setLastSubmittedResult(res);
       setDraft(null);
       setDraftAttachments([]);
+      setDraftImage(null);
       setMessages((prev) => [
         ...prev,
         {
@@ -365,7 +426,7 @@ export default function CitizenPortal({
 
   const handleSimulateDuplicateReport = async (ticket) => {
     const duplicateRaw = `Repeated citizen report: ${ticket.description || ticket.raw_input} (urgent follow-up)`;
-    await runDraftExtraction(duplicateRaw, "Suresh Gaikwad", "+91-9855077889", []);
+    await runDraftExtraction(duplicateRaw, []);
   };
 
   const handleDisputeSubmit = async (ticketId) => {
@@ -429,31 +490,6 @@ export default function CitizenPortal({
           </div>
 
           <div className="flex-1 overflow-y-auto p-3 space-y-4">
-            {/* Quick Demo Chips in Sidebar */}
-            <div className="space-y-1.5">
-              <div className="text-[10px] font-bold uppercase tracking-wider text-slate-400 px-1">
-                1-Click Demo Scenarios
-              </div>
-              {DEMO_SCENARIOS.map((sc) => (
-                <button
-                  key={sc.id}
-                  type="button"
-                  disabled={loadingDraft}
-                  onClick={() => handleDemoChip(sc)}
-                  className="w-full text-left px-2.5 py-2 rounded-xl bg-white hover:bg-indigo-50/70 border border-slate-200 hover:border-indigo-300 transition space-y-1 disabled:opacity-50"
-                >
-                  <div className="text-[11px] font-medium text-slate-800 leading-snug">
-                    {sc.label}
-                  </div>
-                  <span
-                    className={`inline-block px-1.5 py-0.5 text-[9px] font-semibold rounded border ${sc.badgeClass}`}
-                  >
-                    {sc.badge}
-                  </span>
-                </button>
-              ))}
-            </div>
-
             {/* Citizen Ticket History */}
             <div className="space-y-1.5">
               <div className="flex items-center justify-between px-1">
@@ -592,32 +628,8 @@ export default function CitizenPortal({
                       </h3>
                       <p className="text-sm text-slate-500 max-w-lg mx-auto">
                         Describe your civic complaint in मराठी, हिंदी, Hinglish, or English,
-                        attach photo/PDF/audio evidence, or click a demo scenario below.
+                        or attach photo, PDF, or audio evidence below.
                       </p>
-                    </div>
-
-                    <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 text-left pt-2">
-                      {DEMO_SCENARIOS.map((sc) => (
-                        <button
-                          key={sc.id}
-                          type="button"
-                          disabled={loadingDraft}
-                          onClick={() => handleDemoChip(sc)}
-                          className="p-3.5 rounded-2xl border border-slate-200 bg-slate-50/70 hover:bg-indigo-50/70 hover:border-indigo-300 transition space-y-2"
-                        >
-                          <span
-                            className={`inline-block px-2 py-0.5 text-[10px] font-semibold rounded border ${sc.badgeClass}`}
-                          >
-                            {sc.badge}
-                          </span>
-                          <div className="text-xs font-semibold text-slate-800">
-                            {sc.label}
-                          </div>
-                          <p className="text-[11px] text-slate-500 line-clamp-2">
-                            {sc.text}
-                          </p>
-                        </button>
-                      ))}
                     </div>
                   </div>
                 )}
@@ -768,9 +780,17 @@ export default function CitizenPortal({
                         </label>
                         <select
                           value={draft.category_id}
-                          onChange={(e) =>
-                            setDraft({ ...draft, category_id: e.target.value })
-                          }
+                          onChange={(e) => {
+                            const nextCat = e.target.value;
+                            setDraft({ ...draft, category_id: nextCat });
+                            if (draftImage?.base64) {
+                              runImageVerification(
+                                draftImage,
+                                nextCat,
+                                draft.description
+                              );
+                            }
+                          }}
                           className="w-full border border-slate-300 rounded-lg px-3 py-2 text-sm bg-white"
                         >
                           {categories.map((c) => (
@@ -846,17 +866,161 @@ export default function CitizenPortal({
                       </div>
                     </div>
 
+                    {/* Mandatory Photo Verification Gate for Physical Issues */}
+                    {(() => {
+                      const imgRequired =
+                        (metadata?.image_required_categories || []).includes(
+                          draft.category_id
+                        ) || Boolean(draft.requires_image_verification);
+                      const expectedHint =
+                        metadata?.image_verification_criteria?.[
+                          draft.category_id
+                        ] || draft.expected_visual_evidence;
+                      const vr = draftImage?.verification;
+                      const isVerified = Boolean(vr?.verified);
+                      const isVerifying = Boolean(draftImage?.verifying);
+
+                      return (
+                        <div
+                          className={`rounded-xl border p-3.5 text-xs space-y-2.5 ${
+                            isVerified
+                              ? "bg-emerald-50/70 border-emerald-200"
+                              : imgRequired
+                              ? "bg-amber-50/70 border-amber-200"
+                              : "bg-slate-50 border-slate-200"
+                          }`}
+                        >
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <div className="flex items-center gap-2 font-semibold text-slate-800">
+                              <ImageIcon className="w-4 h-4 text-indigo-600" />
+                              <span>Real Photo Verification</span>
+                              <span
+                                className={`px-2 py-0.5 rounded-full text-[10px] font-bold ${
+                                  isVerified
+                                    ? "bg-emerald-100 text-emerald-800"
+                                    : imgRequired
+                                    ? "bg-rose-100 text-rose-800"
+                                    : "bg-slate-200 text-slate-700"
+                                }`}
+                              >
+                                {isVerified
+                                  ? "VERIFIED"
+                                  : imgRequired
+                                  ? "REQUIRED"
+                                  : "OPTIONAL"}
+                              </span>
+                            </div>
+
+                            <div className="flex items-center gap-2">
+                              <input
+                                ref={draftImageInputRef}
+                                type="file"
+                                accept="image/*"
+                                onChange={handleDraftPhotoUpload}
+                                className="hidden"
+                              />
+                              {draftImage?.base64 && (
+                                <button
+                                  type="button"
+                                  disabled={isVerifying}
+                                  onClick={() =>
+                                    runImageVerification(
+                                      draftImage,
+                                      draft.category_id,
+                                      draft.description
+                                    )
+                                  }
+                                  className="px-2.5 py-1 rounded-lg border border-slate-300 bg-white hover:bg-slate-50 text-slate-700 font-medium disabled:opacity-50"
+                                >
+                                  Re-verify
+                                </button>
+                              )}
+                              <button
+                                type="button"
+                                disabled={isVerifying}
+                                onClick={() =>
+                                  draftImageInputRef.current?.click()
+                                }
+                                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white font-semibold disabled:opacity-50"
+                              >
+                                <ImageIcon className="w-3.5 h-3.5" />
+                                <span>
+                                  {draftImage ? "Replace Photo" : "Upload Real Photo"}
+                                </span>
+                              </button>
+                            </div>
+                          </div>
+
+                          {imgRequired && expectedHint && (
+                            <p className="text-slate-600">
+                              Required visual evidence: <strong>{expectedHint}</strong>. Submissions without a matching real photo cannot be confirmed or accepted.
+                            </p>
+                          )}
+
+                          {draftImage?.dataUrl && (
+                            <div className="flex items-start gap-3 pt-1">
+                              <img
+                                src={draftImage.dataUrl}
+                                alt={draftImage.name}
+                                className="w-20 h-20 object-cover rounded-lg border border-slate-300 shrink-0"
+                              />
+                              <div className="space-y-1 flex-1">
+                                <div className="font-medium text-slate-800">
+                                  {draftImage.name}
+                                </div>
+                                {isVerifying && (
+                                  <div className="text-indigo-700 font-medium">
+                                    Checking photo authenticity and issue match...
+                                  </div>
+                                )}
+                                {vr && !isVerifying && (
+                                  <div
+                                    className={
+                                      vr.verified
+                                        ? "text-emerald-800 space-y-0.5"
+                                        : "text-rose-700 space-y-0.5"
+                                    }
+                                  >
+                                    <div className="font-semibold">
+                                      {vr.verified
+                                        ? `Verified (${((vr.confidence || 0) * 100).toFixed(0)}%)`
+                                        : "Verification Rejected"}
+                                      {vr.detected_subject
+                                        ? ` — Detected: ${vr.detected_subject}`
+                                        : ""}
+                                    </div>
+                                    <div>{vr.reason}</div>
+                                  </div>
+                                )}
+                              </div>
+                            </div>
+                          )}
+                        </div>
+                      );
+                    })()}
+
                     <div className="flex items-center justify-end gap-2 pt-2">
                       <button
                         type="button"
-                        onClick={() => setDraft(null)}
+                        onClick={() => {
+                          setDraft(null);
+                          setDraftImage(null);
+                        }}
                         className="px-4 py-2 rounded-xl border border-slate-300 text-sm text-slate-700 hover:bg-slate-50"
                       >
                         Cancel
                       </button>
                       <button
                         type="button"
-                        disabled={submitting}
+                        disabled={
+                          submitting ||
+                          Boolean(draftImage?.verifying) ||
+                          (((metadata?.image_required_categories || []).includes(
+                            draft.category_id
+                          ) ||
+                            Boolean(draft.requires_image_verification)) &&
+                            !draftImage?.verification?.verified)
+                        }
                         onClick={handleConfirmSubmit}
                         className="inline-flex items-center gap-2 px-5 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-sm font-semibold shadow-sm disabled:opacity-50"
                       >

@@ -199,6 +199,9 @@ def run_intake_agent(
     raw_input: str,
     audio_base64: str | None = None,
     audio_mime_type: str | None = None,
+    conversation_history: list[dict[str, str]] | None = None,
+    image_base64: str | None = None,
+    image_mime_type: str | None = None,
 ) -> dict[str, Any]:
     """Execute Agent 01 (Conversational Intake) with Langfuse + SQLite tracing."""
     lf_trace_id, langfuse_url = _current_langfuse_info()
@@ -210,6 +213,9 @@ def run_intake_agent(
             raw_input=raw_input,
             audio_base64=audio_base64,
             audio_mime_type=audio_mime_type,
+            conversation_history=conversation_history,
+            image_base64=image_base64,
+            image_mime_type=image_mime_type,
         )
 
     _record_span(
@@ -222,6 +228,7 @@ def run_intake_agent(
         input_data={
             "raw_input_preview": (raw_input or "")[:200],
             "has_audio": bool(audio_base64),
+            "has_image": bool(image_base64),
         },
         output_data={
             "category_id": draft.get("category_id"),

@@ -16,6 +16,7 @@ import { api } from "../api";
 import { StatusPill } from "./CitizenPortal";
 
 export default function OfficerQueue({
+  user,
   grievances,
   observability,
   onDataChanged,
@@ -80,7 +81,7 @@ export default function OfficerQueue({
             ? resolutionNote.trim() ||
               "Verified and resolved by authorized Human Duty Officer."
             : undefined,
-        officer_name: "District Duty Officer (Demo)",
+        officer_name: user?.name || "District Duty Officer",
         notes:
           resolutionNote.trim() ||
           `Officer transitioned ticket to ${newStatus}.`,

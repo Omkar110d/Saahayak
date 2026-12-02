@@ -43,11 +43,11 @@ const AGENTS = [
   {
     icon: Activity,
     title: "6. Action & Observability Agent",
-    desc: "Routes departments, logs immutable AI_SYSTEM audit records, dispatches mock webhooks, and records Langfuse traces.",
+    desc: "Routes departments, logs immutable AI_SYSTEM audit records, dispatches webhooks, and records Langfuse traces.",
   },
 ];
 
-export default function LandingPage({ onNavigateAuth, onQuickDemo }) {
+export default function LandingPage({ onNavigateAuth }) {
   return (
     <div className="min-h-screen bg-slate-950 text-slate-100 flex flex-col">
       {/* Top Navbar */}
@@ -94,7 +94,7 @@ export default function LandingPage({ onNavigateAuth, onQuickDemo }) {
           <div className="max-w-5xl mx-auto text-center relative z-10 space-y-6">
             <div className="inline-flex items-center gap-2 px-3.5 py-1.5 rounded-full bg-indigo-950/80 border border-indigo-700/50 text-indigo-300 text-xs font-medium">
               <Sparkles className="w-3.5 h-3.5" />
-              <span>HackFusion Agentic AI Grievance Redressal • Nanded Civic Demo</span>
+              <span>Saahayak • Agentic AI Civic Grievance Redressal</span>
             </div>
 
             <h1 className="text-4xl sm:text-6xl font-extrabold tracking-tight text-white leading-tight">
@@ -123,19 +123,11 @@ export default function LandingPage({ onNavigateAuth, onQuickDemo }) {
               </button>
               <button
                 type="button"
-                onClick={() => onQuickDemo("citizen")}
-                className="inline-flex items-center gap-2 px-5 py-3.5 rounded-2xl bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-100 text-sm font-semibold transition"
-              >
-                <Sparkles className="w-4 h-4 text-emerald-400" />
-                <span>1-Click Citizen Demo</span>
-              </button>
-              <button
-                type="button"
-                onClick={() => onQuickDemo("officer")}
+                onClick={() => onNavigateAuth("login", "officer")}
                 className="inline-flex items-center gap-2 px-5 py-3.5 rounded-2xl bg-slate-900 hover:bg-slate-800 border border-slate-700 text-slate-200 text-sm font-semibold transition"
               >
                 <Lock className="w-4 h-4 text-amber-400" />
-                <span>Officer Command Centre Demo</span>
+                <span>Officer Command Centre</span>
               </button>
             </div>
 
