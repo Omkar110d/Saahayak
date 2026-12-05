@@ -3,6 +3,7 @@ uvicorn
 sqlalchemy
 pydantic
 pandas
+pillow
 faiss-cpu
 sentence-transformers
 google-genai
