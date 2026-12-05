@@ -95,6 +95,11 @@ export const api = {
       method: "POST",
       body: JSON.stringify(payload),
     }),
+  confirmIncidentCluster: (incidentId, payload = {}) =>
+    request(`/api/incidents/${encodeURIComponent(incidentId)}/confirm`, {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
   predictiveScan: () =>
     request("/api/predictive/scan", {
       method: "POST",

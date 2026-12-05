@@ -1257,14 +1257,14 @@ export default function CitizenPortal({
                                   isVerified
                                     ? "bg-emerald-100 text-emerald-800"
                                     : imgRequired
-                                    ? "bg-rose-100 text-rose-800"
+                                    ? "bg-amber-100 text-amber-800"
                                     : "bg-slate-200 text-slate-700"
                                 }`}
                               >
                                 {isVerified
-                                  ? "VERIFIED"
+                                  ? "ADVISORY MATCH"
                                   : imgRequired
-                                  ? "REQUIRED"
+                                  ? "RECOMMENDED"
                                   : "OPTIONAL"}
                               </span>
                             </div>
@@ -1311,7 +1311,7 @@ export default function CitizenPortal({
 
                           {imgRequired && expectedHint && (
                             <p className="text-slate-600">
-                              Required visual evidence: <strong>{expectedHint}</strong>. Submissions without a matching real photo cannot be confirmed or accepted.
+                              Recommended visual evidence: <strong>{expectedHint}</strong>. Photo verification is advisory only — complaints are never rejected if no photo is uploaded or if AI flags uncertainty (routed to Human Review).
                             </p>
                           )}
 
@@ -1341,8 +1341,8 @@ export default function CitizenPortal({
                                   >
                                     <div className="font-semibold">
                                       {vr.verified
-                                        ? `Verified (${((vr.confidence || 0) * 100).toFixed(0)}%)`
-                                        : "Verification Rejected"}
+                                        ? `AI Recommendation: Photo Matches (${((vr.confidence || 0) * 100).toFixed(0)}%)`
+                                        : "AI Recommendation: Uncertain / Mismatch (Routed to Human Review)"}
                                       {vr.detected_subject
                                         ? ` — Detected: ${vr.detected_subject}`
                                         : ""}
@@ -1370,15 +1370,7 @@ export default function CitizenPortal({
                       </button>
                       <button
                         type="button"
-                        disabled={
-                          submitting ||
-                          Boolean(draftImage?.verifying) ||
-                          (((metadata?.image_required_categories || []).includes(
-                            draft.category_id
-                          ) ||
-                            Boolean(draft.requires_image_verification)) &&
-                            !draftImage?.verification?.verified)
-                        }
+                        disabled={submitting || Boolean(draftImage?.verifying)}
                         onClick={handleConfirmSubmit}
                         className="inline-flex items-center gap-2 px-5 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-sm font-semibold shadow-sm disabled:opacity-50"
                       >
@@ -1645,6 +1637,12 @@ function TicketSummaryCard({
           <strong>Department:</strong> {ticket.department_name || ticket.department_id} •{" "}
           <strong>Assignee:</strong> {ticket.assignee}
         </p>
+        {ticket.sla_deadline && (
+          <p className="text-[11px] text-slate-500">
+            <strong>Demo SLA Deadline:</strong> {String(ticket.sla_deadline).slice(0, 10)}{" "}
+            <span>(synthetic hackathon SLA benchmark)</span>
+          </p>
+        )}
         {ticket.policy_gate_reason && (
           <p>
             <strong>Policy Gate:</strong> {ticket.policy_gate_reason}

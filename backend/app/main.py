@@ -6,6 +6,7 @@ import hashlib
 import hmac
 import json
 import os
+import re
 import sys
 import uuid
 from contextlib import asynccontextmanager
@@ -157,6 +158,11 @@ class DisputeRequest(BaseModel):
     citizen_feedback: str | None = None
 
 
+class ClusterConfirmRequest(BaseModel):
+    officer_name: str = "District Duty Officer"
+    notes: str = "Human officer confirmed suggested incident cluster."
+
+
 class OfficerActionRequest(BaseModel):
     status: str = Field(..., min_length=2)
     resolution_text: str | None = None
@@ -164,11 +170,68 @@ class OfficerActionRequest(BaseModel):
     notes: str = "Reviewed by human officer."
 
 
+def _mask_email(email: str) -> str:
+    val = (email or "").strip()
+    if "@" not in val or val.endswith(".invalid"):
+        return val
+    local, domain = val.split("@", 1)
+    if len(local) <= 2:
+        masked_local = "*" * len(local)
+    else:
+        masked_local = local[:2] + ("*" * min(6, len(local) - 2))
+    return f"{masked_local}@{domain}"
+
+
+def _mask_phone(phone: str) -> str:
+    val = (phone or "").strip()
+    digits = re.sub(r"\D", "", val)
+    if len(digits) < 6:
+        return val
+    return f"{'*' * max(4, len(digits) - 4)}{digits[-4:]}"
+
+
+def _mask_pii_in_text(text: str | None) -> str | None:
+    if not text:
+        return text
+    masked = re.sub(
+        r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}",
+        lambda m: _mask_email(m.group(0)),
+        text,
+    )
+    masked = re.sub(
+        r"(?<!\d)(?:\+?\d[\d\-\s]{7,}\d)(?!\d)",
+        lambda m: _mask_phone(m.group(0)),
+        masked,
+    )
+    return masked
+
+
+def _sanitize_trace_value(value: Any) -> Any:
+    """Recursively redact citizen emails and phone numbers from trace/webhook outputs."""
+    if isinstance(value, str):
+        if "@" in value and not value.endswith(".invalid"):
+            return _mask_pii_in_text(value)
+        return _mask_pii_in_text(value)
+    if isinstance(value, list):
+        return [_sanitize_trace_value(v) for v in value]
+    if isinstance(value, dict):
+        cleaned: dict[str, Any] = {}
+        for k, v in value.items():
+            if k in {"citizen_name", "citizen_contact"} and isinstance(v, str):
+                cleaned[k] = "[REDACTED - PERSONAL DATA]"
+            else:
+                cleaned[k] = _sanitize_trace_value(v)
+        return cleaned
+    return value
+
+
 def _serialize_grievance(
     g: Grievance,
     cat_map: dict[str, CategoryMaster],
     dept_map: dict[str, Department],
     cluster_map: dict[str, IncidentCluster],
+    *,
+    include_pii: bool = False,
 ) -> dict[str, Any]:
     cat = cat_map.get(g.category_id or "")
     dept = dept_map.get(g.department_id or "")
@@ -176,6 +239,23 @@ def _serialize_grievance(
 
     identity_hiding = bool(cat.identity_hiding) if cat else False
     sensitive = bool(cat.sensitive) if cat else False
+    broad_taluka = g.taluka or "Nanded"
+
+    if identity_hiding:
+        safe_name = REDACTED_VALUE
+        safe_contact = REDACTED_VALUE
+        safe_location = f"[REDACTED - BROAD TALUKA ONLY: {broad_taluka}]"
+        safe_raw_input = REDACTED_VALUE
+    elif not include_pii:
+        safe_name = "Citizen (Protected)"
+        safe_contact = "[REDACTED - PUBLIC VIEW]"
+        safe_location = f"{broad_taluka} Taluka (Broad Location)"
+        safe_raw_input = _mask_pii_in_text(g.raw_input)
+    else:
+        safe_name = g.citizen_name
+        safe_contact = g.citizen_contact
+        safe_location = g.location
+        safe_raw_input = g.raw_input
 
     try:
         precedents = json.loads(g.retrieved_precedents) if g.retrieved_precedents else []
@@ -192,12 +272,12 @@ def _serialize_grievance(
         "incident_id": g.incident_id,
         "incident_ticket_count": cluster.ticket_count if cluster else 1,
         "holistic_priority_score": cluster.holistic_priority_score if cluster else None,
-        "citizen_name": REDACTED_VALUE if identity_hiding else g.citizen_name,
-        "citizen_contact": REDACTED_VALUE if identity_hiding else g.citizen_contact,
-        "raw_input": g.raw_input,
+        "citizen_name": safe_name,
+        "citizen_contact": safe_contact,
+        "raw_input": safe_raw_input,
         "language": g.language,
         "description": g.description,
-        "location": g.location,
+        "location": safe_location,
         "taluka": g.taluka,
         "category_id": g.category_id,
         "category": cat.category if cat else None,
@@ -428,9 +508,10 @@ def verify_intake_image(
 def confirm_grievance(
     payload: GrievanceConfirmRequest, db: Session = Depends(get_db)
 ) -> dict[str, Any]:
-    """Execute the full agent pipeline after citizen confirmation and mandatory photo verification."""
+    """Execute the full agent pipeline after citizen confirmation (AI photo check is advisory only)."""
     img_verification: dict[str, Any] | None = None
-    if category_requires_image(payload.category_id) or payload.image_base64:
+    image_advisory_note: str | None = None
+    if payload.image_base64:
         img_verification = verify_grievance_image(
             db=db,
             category_id=payload.category_id,
@@ -438,12 +519,14 @@ def confirm_grievance(
             image_base64=payload.image_base64,
             image_mime_type=payload.image_mime_type,
         )
-        if category_requires_image(payload.category_id) and not img_verification["verified"]:
-            raise HTTPException(
-                status_code=400,
-                detail=img_verification["reason"]
-                or "Real image verification is required before this grievance can be confirmed or accepted.",
+        if not img_verification["verified"]:
+            image_advisory_note = (
+                "AI image assessment flagged uncertainty/mismatch (recommendation only, never auto-rejected)"
             )
+    elif category_requires_image(payload.category_id):
+        image_advisory_note = (
+            "Physical evidence photo omitted (advisory recommendation only; requires field/human verification)"
+        )
 
     ticket_id = f"GRV-LIVE-{datetime.now(timezone.utc).strftime('%Y%m%d')}-{uuid.uuid4().hex[:6].upper()}"
 
@@ -470,6 +553,7 @@ def confirm_grievance(
         model_used=payload.model_used,
         citizen_email=payload.citizen_email,
         citizen_phone=payload.citizen_phone,
+        image_advisory_note=image_advisory_note,
     )
 
     attachment_records = [a.model_dump() for a in payload.attachments]
@@ -480,7 +564,7 @@ def confirm_grievance(
                 "type": "image/verification",
                 "size": 0,
                 "note": (
-                    f"{'VERIFIED' if img_verification['verified'] else 'UNVERIFIED'}: "
+                    f"{'ADVISORY MATCH' if img_verification['verified'] else 'ADVISORY FLAG (HUMAN REVIEW)'}: "
                     f"{img_verification['detected_subject']} ({img_verification['confidence']:.0%})"
                 ),
             }
@@ -498,7 +582,7 @@ def confirm_grievance(
     cluster_map = {cl.incident_id: cl for cl in db.query(IncidentCluster).all()}
 
     return {
-        "ticket": _serialize_grievance(result["ticket"], cat_map, dept_map, cluster_map),
+        "ticket": _serialize_grievance(result["ticket"], cat_map, dept_map, cluster_map, include_pii=True),
         "trace_id": result["trace_id"],
         "langfuse_url": result["langfuse_url"],
         "evidence_rationale": result.get("evidence_rationale"),
@@ -516,9 +600,12 @@ def list_grievances(
     taluka: str | None = Query(default=None),
     category_id: str | None = Query(default=None),
     department_id: str | None = Query(default=None),
+    viewer_role: str = Query(default="public"),
+    viewer_email: str | None = Query(default=None),
+    viewer_contact: str | None = Query(default=None),
     db: Session = Depends(get_db),
 ) -> dict[str, Any]:
-    """List tickets with automatic PII redaction when identity_hiding == True."""
+    """List tickets with PII & precise location masking on public views and strict redaction on identity_hiding cases."""
     query = db.query(Grievance)
     if status:
         query = query.filter(Grievance.status == status)
@@ -534,7 +621,26 @@ def list_grievances(
     dept_map = {d.department_id: d for d in db.query(Department).all()}
     cluster_map = {cl.incident_id: cl for cl in db.query(IncidentCluster).all()}
 
-    items = [_serialize_grievance(g, cat_map, dept_map, cluster_map) for g in tickets]
+    is_officer = viewer_role.strip().lower() == "officer"
+    v_email = (viewer_email or "").strip().lower()
+    v_contact = (viewer_contact or "").strip().lower()
+
+    items: list[dict[str, Any]] = []
+    for g in tickets:
+        contact_lower = (g.citizen_contact or "").lower()
+        is_own_ticket = bool(
+            (v_email and v_email in contact_lower)
+            or (v_contact and len(v_contact) >= 6 and v_contact in contact_lower)
+        )
+        items.append(
+            _serialize_grievance(
+                g,
+                cat_map,
+                dept_map,
+                cluster_map,
+                include_pii=is_officer or is_own_ticket,
+            )
+        )
     return {"count": len(items), "grievances": items}
 
 
@@ -598,7 +704,7 @@ def dispute_grievance(
     cluster_map = {cl.incident_id: cl for cl in db.query(IncidentCluster).all()}
 
     return {
-        "ticket": _serialize_grievance(updated, cat_map, dept_map, cluster_map),
+        "ticket": _serialize_grievance(updated, cat_map, dept_map, cluster_map, include_pii=True),
         "routing_state": "HUMAN_REVIEW",
         "message": "Ticket reopened into DISPUTED_REOPENED and escalated to HUMAN_REVIEW.",
     }
@@ -628,7 +734,7 @@ def officer_action(
     cat_map = {c.category_id: c for c in db.query(CategoryMaster).all()}
     dept_map = {d.department_id: d for d in db.query(Department).all()}
     cluster_map = {cl.incident_id: cl for cl in db.query(IncidentCluster).all()}
-    return {"ticket": _serialize_grievance(updated, cat_map, dept_map, cluster_map)}
+    return {"ticket": _serialize_grievance(updated, cat_map, dept_map, cluster_map, include_pii=True)}
 
 
 @app.post("/api/predictive/scan")
@@ -800,8 +906,8 @@ def get_observability_traces(
                 "agent_name": t.agent_name,
                 "status": t.status,
                 "duration_ms": t.duration_ms,
-                "input": _safe_json(t.input_json),
-                "output": _safe_json(t.output_json),
+                "input": _sanitize_trace_value(_safe_json(t.input_json)),
+                "output": _sanitize_trace_value(_safe_json(t.output_json)),
                 "timestamp": t.timestamp.isoformat() if t.timestamp else None,
             }
             for t in traces
@@ -814,7 +920,7 @@ def get_observability_traces(
                 "model": a.model,
                 "confidence": a.confidence,
                 "timestamp": a.timestamp.isoformat() if a.timestamp else None,
-                "reasoning": a.reasoning,
+                "reasoning": _mask_pii_in_text(a.reasoning),
                 "action_type": a.action_type,
             }
             for a in audits
@@ -823,9 +929,9 @@ def get_observability_traces(
             {
                 "id": w.id,
                 "ticket_id": w.ticket_id,
-                "webhook_id": w.webhook_id,
+                "webhook_id": _mask_pii_in_text(w.webhook_id),
                 "channel": w.channel,
-                "payload": _safe_json(w.payload),
+                "payload": _sanitize_trace_value(_safe_json(w.payload)),
                 "timestamp": w.timestamp.isoformat() if w.timestamp else None,
             }
             for w in receipts
@@ -843,4 +949,167 @@ def get_observability_traces(
             for c in clusters
         ],
         "agents": _serialize_agent_catalog(db),
+    }
+
+
+@app.post("/api/incidents/{incident_id}/confirm")
+def confirm_incident_cluster(
+    incident_id: str,
+    payload: ClusterConfirmRequest,
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    """Allow human officer to confirm an AI-suggested duplicate group while preserving individual ticket IDs."""
+    cluster = (
+        db.query(IncidentCluster)
+        .filter(IncidentCluster.incident_id == incident_id)
+        .first()
+    )
+    if cluster is None:
+        raise HTTPException(status_code=404, detail=f"Incident cluster {incident_id} not found")
+
+    cluster.status = "CONFIRMED"
+    linked_ticket = (
+        db.query(Grievance)
+        .filter(Grievance.incident_id == incident_id)
+        .order_by(Grievance.created_at.desc())
+        .first()
+    )
+    if linked_ticket is not None:
+        db.add(
+            AuditLog(
+                ticket_id=linked_ticket.ticket_id,
+                actor="HUMAN_OFFICER",
+                model="human-officer-console",
+                confidence=1.0,
+                timestamp=datetime.now(timezone.utc),
+                reasoning=f"{payload.officer_name} confirmed suggested incident cluster {incident_id} ({cluster.ticket_count} linked tickets). {payload.notes}",
+                action_type="DUPLICATE_CLUSTER_CONFIRMED",
+            )
+        )
+    db.commit()
+    db.refresh(cluster)
+    return {
+        "incident_id": cluster.incident_id,
+        "status": cluster.status,
+        "ticket_count": cluster.ticket_count,
+    }
+
+
+@app.get("/api/categories")
+def list_categories(db: Session = Depends(get_db)) -> dict[str, Any]:
+    """Read CategoryMaster policy source of truth (HackFusion REST endpoint)."""
+    categories = db.query(CategoryMaster).order_by(CategoryMaster.category_id).all()
+    return {
+        "count": len(categories),
+        "categories": [
+            {
+                "category_id": c.category_id,
+                "category": c.category,
+                "subcategory": c.subcategory,
+                "responsible_department_id": c.responsible_department_id,
+                "responsible_department": c.responsible_department,
+                "default_assignee": c.default_assignee,
+                "sla_days": c.sla_days,
+                "sensitive": c.sensitive,
+                "identity_hiding": c.identity_hiding,
+                "default_priority": c.default_priority,
+                "auto_resolution_allowed": c.auto_resolution_allowed,
+                "policy_note": c.policy_note,
+            }
+            for c in categories
+        ],
+    }
+
+
+@app.get("/api/departments")
+def list_departments(db: Session = Depends(get_db)) -> dict[str, Any]:
+    """Read mock DepartmentDirectory routing targets."""
+    departments = db.query(Department).order_by(Department.department_id).all()
+    return {
+        "count": len(departments),
+        "departments": [
+            {
+                "department_id": d.department_id,
+                "department_name": d.department_name,
+                "service_scope": d.service_scope,
+                "jurisdiction_type": d.jurisdiction_type,
+                "jurisdiction_mapping": d.jurisdiction_mapping,
+                "contact_email_demo": d.contact_email_demo,
+                "contact_channel": d.contact_channel,
+                "mock_webhook_id": d.mock_webhook_id,
+            }
+            for d in departments
+        ],
+    }
+
+
+@app.get("/api/grievances/history")
+def search_grievance_history(
+    q: str | None = Query(default=None),
+    category_id: str | None = Query(default=None),
+    taluka: str | None = Query(default=None),
+    limit: int = Query(default=20, ge=1, le=200),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    """Search or retrieve synthetic historical grievances from mock_grievance_history."""
+    query = db.query(HistoricalGrievance)
+    if category_id:
+        query = query.filter(HistoricalGrievance.category_id == category_id)
+    if taluka:
+        query = query.filter(HistoricalGrievance.broad_location_taluka == taluka)
+    if q and q.strip():
+        like = f"%{q.strip()}%"
+        query = query.filter(HistoricalGrievance.complaint_text.ilike(like))
+    rows = query.order_by(HistoricalGrievance.grievance_id).limit(limit).all()
+    return {
+        "count": len(rows),
+        "history": [
+            {
+                "grievance_id": r.grievance_id,
+                "complaint_text": r.complaint_text,
+                "category_id": r.category_id,
+                "category": r.category,
+                "subcategory": r.subcategory,
+                "department_id": r.department_id,
+                "broad_location_taluka": r.broad_location_taluka,
+                "broad_location_locality": r.broad_location_locality,
+                "status": r.status,
+                "resolution_text": r.resolution_text,
+                "priority": r.priority,
+                "sla_days": r.sla_days,
+                "sensitive": r.sensitive,
+                "identity_hiding": r.identity_hiding,
+                "ai_auto_closed": r.ai_auto_closed,
+            }
+            for r in rows
+        ],
+    }
+
+
+@app.get("/api/audit-logs")
+def list_audit_logs(
+    ticket_id: str | None = Query(default=None),
+    limit: int = Query(default=100, ge=1, le=500),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    """View AI_SYSTEM and HUMAN_OFFICER audit trail records."""
+    query = db.query(AuditLog)
+    if ticket_id:
+        query = query.filter(AuditLog.ticket_id == ticket_id)
+    rows = query.order_by(AuditLog.id.desc()).limit(limit).all()
+    return {
+        "count": len(rows),
+        "audit_logs": [
+            {
+                "id": a.id,
+                "ticket_id": a.ticket_id,
+                "actor": a.actor,
+                "model": a.model,
+                "confidence": a.confidence,
+                "timestamp": a.timestamp.isoformat() if a.timestamp else None,
+                "reasoning": _mask_pii_in_text(a.reasoning),
+                "action_type": a.action_type,
+            }
+            for a in rows
+        ],
     }

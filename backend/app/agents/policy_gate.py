@@ -48,6 +48,7 @@ def evaluate_policy_gate(
     category_id: str | None,
     confidence: float,
     similar_cases: list[dict[str, Any]] | None = None,
+    image_advisory_note: str | None = None,
 ) -> PolicyDecision:
     """
     Enforce non-negotiable governance rules against CategoryMaster.
@@ -108,6 +109,8 @@ def evaluate_policy_gate(
         reasons.append("identity_hiding=True")
     if confidence < CONFIDENCE_THRESHOLD:
         reasons.append(f"confidence={confidence:.2f} < {CONFIDENCE_THRESHOLD}")
+    if image_advisory_note:
+        reasons.append(image_advisory_note)
 
     if reasons:
         return PolicyDecision(
@@ -229,12 +232,14 @@ class PolicyGateAgent(BaseAgent):
         category_id: str | None,
         confidence: float,
         similar_cases: list[dict[str, Any]] | None = None,
+        image_advisory_note: str | None = None,
     ) -> PolicyDecision:
         return evaluate_policy_gate(
             db=db,
             category_id=category_id,
             confidence=confidence,
             similar_cases=similar_cases,
+            image_advisory_note=image_advisory_note,
         )
 
 

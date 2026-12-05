@@ -26,6 +26,7 @@ export default function OfficerQueue({
   const [selectedTicket, setSelectedTicket] = useState(null);
   const [resolutionNote, setResolutionNote] = useState("");
   const [updating, setUpdating] = useState(false);
+  const [confirmingClusterId, setConfirmingClusterId] = useState(null);
 
   const kpis = useMemo(() => {
     const total = grievances.length;
@@ -69,6 +70,20 @@ export default function OfficerQueue({
         .reverse(),
     };
   }, [selectedTicket, observability]);
+
+  const handleConfirmCluster = async (incidentId) => {
+    if (!incidentId || confirmingClusterId) return;
+    setConfirmingClusterId(incidentId);
+    try {
+      await api.confirmIncidentCluster(incidentId, {
+        officer_name: user?.name || "District Duty Officer",
+        notes: "Duplicate group confirmed in Officer Command Centre (individual ticket IDs preserved).",
+      });
+      await onDataChanged();
+    } finally {
+      setConfirmingClusterId(null);
+    }
+  };
 
   const handleOfficerResolve = async (newStatus) => {
     if (!selectedTicket || updating) return;
@@ -127,9 +142,14 @@ export default function OfficerQueue({
       {/* Duplicate Incident Groups & Alerts Strip */}
       {duplicateGroups.length > 0 && (
         <div className="bg-amber-50/70 border border-amber-200 rounded-2xl p-4 space-y-2">
-          <div className="flex items-center gap-2 text-xs font-bold uppercase tracking-wider text-amber-900">
-            <Layers className="w-4 h-4 text-amber-600" />
-            Active Duplicate Incident Groups ({duplicateGroups.length})
+          <div className="flex items-center justify-between gap-2">
+            <div className="flex items-center gap-2 text-xs font-bold uppercase tracking-wider text-amber-900">
+              <Layers className="w-4 h-4 text-amber-600" />
+              AI-Suggested Duplicate Incident Groups ({duplicateGroups.length})
+            </div>
+            <span className="text-[11px] text-amber-800">
+              Individual ticket IDs preserved • Confirm groups below
+            </span>
           </div>
           <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5">
             {duplicateGroups.map((grp) => (
@@ -148,13 +168,29 @@ export default function OfficerQueue({
                     {grp.taluka} • {grp.category_id}
                   </p>
                 </div>
-                <div className="text-right shrink-0">
+                <div className="text-right shrink-0 space-y-1.5">
                   <span className="inline-block px-2 py-0.5 rounded-full bg-amber-100 text-amber-900 font-bold">
                     {grp.ticket_count} Tickets
                   </span>
-                  <div className="text-[11px] text-slate-600 mt-1">
+                  <div className="text-[11px] text-slate-600">
                     Priority: <strong>{grp.holistic_priority_score}</strong>
                   </div>
+                  {grp.status === "CONFIRMED" ? (
+                    <span className="inline-block px-2 py-0.5 rounded bg-emerald-100 text-emerald-800 font-semibold text-[10px]">
+                      Confirmed
+                    </span>
+                  ) : (
+                    <button
+                      type="button"
+                      disabled={confirmingClusterId === grp.incident_id}
+                      onClick={() => handleConfirmCluster(grp.incident_id)}
+                      className="block ml-auto px-2.5 py-1 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white font-semibold text-[11px] disabled:opacity-50"
+                    >
+                      {confirmingClusterId === grp.incident_id
+                        ? "Confirming..."
+                        : "Confirm Group"}
+                    </button>
+                  )}
                 </div>
               </div>
             ))}
@@ -205,7 +241,7 @@ export default function OfficerQueue({
                 <th className="px-4 py-3 text-left">Category &amp; Dept</th>
                 <th className="px-4 py-3 text-left">Incident Cluster</th>
                 <th className="px-4 py-3 text-left">Holistic Priority</th>
-                <th className="px-4 py-3 text-left">SLA Risk</th>
+                <th className="px-4 py-3 text-left">Demo SLA Risk</th>
                 <th className="px-4 py-3 text-left">Status</th>
               </tr>
             </thead>
@@ -323,6 +359,9 @@ export default function OfficerQueue({
               )}
             </tbody>
           </table>
+        </div>
+        <div className="px-5 py-2.5 border-t border-slate-100 bg-slate-50/70 text-[11px] text-slate-500">
+          Note: SLA deadlines, risk scores, AI summaries, RAG precedents, and photo assessments are synthetic hackathon demo values &amp; advisory recommendations.
         </div>
       </div>
 

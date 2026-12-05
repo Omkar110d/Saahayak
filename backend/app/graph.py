@@ -144,12 +144,14 @@ def _step_policy_gate(
     category_id: str | None,
     confidence: float,
     similar_cases: list[dict[str, Any]],
+    image_advisory_note: str | None = None,
 ):
     return policy_gate_agent.run(
         db=db,
         category_id=category_id,
         confidence=confidence,
         similar_cases=similar_cases,
+        image_advisory_note=image_advisory_note,
     )
 
 
@@ -274,6 +276,7 @@ def run_grievance_pipeline(
     model_used: str = "deterministic-offline-fallback",
     citizen_email: str | None = None,
     citizen_phone: str | None = None,
+    image_advisory_note: str | None = None,
 ) -> dict[str, Any]:
     """
     Orchestrate the full pipeline:
@@ -335,6 +338,7 @@ def run_grievance_pipeline(
             category_id=category_id,
             confidence=confidence,
             similar_cases=similar_cases,
+            image_advisory_note=image_advisory_note,
         )
     _record_span(
         db,
@@ -347,6 +351,7 @@ def run_grievance_pipeline(
             "category_id": category_id,
             "confidence": confidence,
             "top_precedent_similarity": similar_cases[0]["similarity_score"] if similar_cases else 0.0,
+            "image_advisory_note": image_advisory_note,
         },
         output_data=policy_decision.to_dict(),
         duration_ms=t3["ms"],

@@ -43,9 +43,14 @@ export default function App() {
   const refreshAll = useCallback(async () => {
     try {
       setBackendError("");
+      const grievanceParams = {
+        viewer_role: auth?.user?.role || "public",
+        viewer_email: auth?.user?.email || "",
+        viewer_contact: auth?.user?.contact || "",
+      };
       const [metaRes, grvRes, obsRes] = await Promise.all([
         metadata ? Promise.resolve(metadata) : api.metadata(),
-        api.listGrievances(),
+        api.listGrievances(grievanceParams),
         api.observabilityTraces(),
       ]);
       if (!metadata) setMetadata(metaRes);
@@ -57,7 +62,7 @@ export default function App() {
         `Unable to reach backend via ${target} (${err.message}). Make sure you started both servers using "npm run dev" in the project root.`
       );
     }
-  }, [metadata]);
+  }, [metadata, auth]);
 
   useEffect(() => {
     refreshAll();
