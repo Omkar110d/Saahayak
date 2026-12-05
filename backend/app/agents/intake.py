@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import io
 import json
@@ -16,8 +17,63 @@ from PIL import Image, ImageStat, UnidentifiedImageError
 from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 
+try:
+    import edge_tts
+except Exception:  # pragma: no cover - optional runtime guard
+    edge_tts = None  # type: ignore[assignment]
+
 from app.agents.base import AgentSpec, BaseAgent
 from app.database import BASE_DIR, CategoryMaster, Department, Grievance, IncidentCluster
+
+TTS_VOICE_MAP: dict[str, str] = {
+    "mr": "mr-IN-AarohiNeural",
+    "hi": "hi-IN-SwaraNeural",
+    "hinglish": "hi-IN-SwaraNeural",
+    "en": "en-IN-NeerjaNeural",
+}
+
+
+async def _collect_edge_tts_mp3(text: str, voice: str) -> bytes:
+    assert edge_tts is not None
+    communicate = edge_tts.Communicate(text=text, voice=voice)
+    chunks: list[bytes] = []
+    async for msg in communicate.stream():
+        if msg.get("type") == "audio" and msg.get("data"):
+            chunks.append(msg["data"])
+    return b"".join(chunks)
+
+
+def synthesize_speech_base64(text: str, language: str = "en") -> dict[str, Any]:
+    """Synthesize neural speech audio (MP3 base64) in Marathi, Hindi, or English."""
+    clean = re.sub(r"[`*_#]+", "", (text or "")).strip()
+    if not clean:
+        return {"audio_base64": None, "mime_type": None, "voice": None}
+
+    lang_key = (language or "en").strip().lower()
+    if lang_key.startswith("mr"):
+        lang_key = "mr"
+    elif lang_key.startswith("hi"):
+        lang_key = "hi"
+    elif lang_key not in TTS_VOICE_MAP:
+        lang_key = "en"
+    voice = TTS_VOICE_MAP[lang_key]
+
+    if edge_tts is None:
+        return {"audio_base64": None, "mime_type": None, "voice": voice, "error": "edge-tts not installed"}
+
+    try:
+        audio_bytes = asyncio.run(
+            asyncio.wait_for(_collect_edge_tts_mp3(clean[:800], voice), timeout=10.0)
+        )
+        if not audio_bytes:
+            return {"audio_base64": None, "mime_type": None, "voice": voice}
+        return {
+            "audio_base64": base64.b64encode(audio_bytes).decode("ascii"),
+            "mime_type": "audio/mpeg",
+            "voice": voice,
+        }
+    except Exception as exc:
+        return {"audio_base64": None, "mime_type": None, "voice": voice, "error": str(exc)}
 
 load_dotenv(BASE_DIR / ".env", override=True)
 
@@ -504,15 +560,31 @@ class IntakeDraft(BaseModel):
         default=True,
         description="True if input describes a civic complaint or issue; False for greetings or non-complaint small-talk.",
     )
+    spoken_transcript: str = Field(
+        default="",
+        description="If voice audio was attached, exact transcription of what the citizen spoke in their language.",
+    )
+    language: str = Field(
+        description="MUST match the language of spoken_transcript / citizen text FIRST: 'en' (English), 'hi' (Hindi), 'mr' (Marathi), or 'hinglish'."
+    )
     assistant_reply: str = Field(
         default="",
-        description="Conversational reply in the citizen's language when greeting or asking for details.",
+        description="Conversational reply written STRICTLY in `language` (English if en, Hindi Devanagari ONLY if hi, Marathi Devanagari ONLY if mr).",
     )
-    language: str = Field(description="Detected language code: en, hi, mr, or hinglish")
     category_id: str = Field(description="Matched category_id from CategoryMaster (C001-C030)")
-    description: str = Field(description="Concise normalized summary of the citizen complaint")
-    location: str = Field(default="", description="Specific locality, street, or landmark")
-    taluka: str = Field(default="", description="Matched taluka name in Nanded district")
+    description: str = Field(
+        description="Concise normalized summary of the grievance written STRICTLY in clear English (translate from Marathi/Hindi/Hinglish into English for the confirmation card)."
+    )
+    location: str = Field(
+        default="",
+        description="Specific locality, street, or landmark written in English / Roman script (translate or transliterate from Marathi/Hindi if needed, e.g. 'Near Bus Stand').",
+    )
+    taluka: str = Field(default="", description="Matched taluka name in English from Nanded district")
+    citizen_name: str = Field(
+        default="",
+        description="Citizen's name transliterated into English/Latin script ONLY if explicitly stated in the message/audio",
+    )
+    citizen_contact: str = Field(default="", description="Citizen's phone or email ONLY if explicitly stated in the message/audio")
     urgency: str = Field(description="CRITICAL, HIGH, MEDIUM, or LOW")
     sentiment: str = Field(description="DISTRESSED, ANGRY, URGENT, CONCERNED, or NEUTRAL")
     confidence: float = Field(ge=0.0, le=1.0, description="Classification confidence 0.0-1.0")
@@ -1219,6 +1291,135 @@ def _merge_unsubmitted_context(
     return clean_now
 
 
+def _merge_with_current_draft(
+    current_draft: dict[str, Any],
+    new_draft: IntakeDraft,
+    new_text: str,
+    cat_by_id: dict[str, CategoryMaster],
+    used_llm_merge: bool = False,
+) -> IntakeDraft:
+    """Merge follow-up spoken/typed details (taluka, location, name, contact, urgency) into an open draft."""
+    prev_cat = str(current_draft.get("category_id") or "C028")
+    merged_cat = (
+        prev_cat
+        if (new_draft.category_id == "C028" and prev_cat != "C028")
+        else new_draft.category_id
+    )
+
+    extra_loc, extra_tal = _extract_location_and_taluka(new_text or "")
+    merged_taluka = (new_draft.taluka or extra_tal or current_draft.get("taluka") or "").strip()
+    merged_location = (new_draft.location or extra_loc or current_draft.get("location") or "").strip()
+    merged_name = (new_draft.citizen_name or current_draft.get("citizen_name") or "").strip()
+    merged_contact = (new_draft.citizen_contact or current_draft.get("citizen_contact") or "").strip()
+
+    prev_desc = str(current_draft.get("description") or "").strip()
+    new_desc = (new_draft.description or new_text or "").strip()
+    if used_llm_merge and new_desc and len(new_desc.split()) >= max(3, len(prev_desc.split()) - 2):
+        merged_desc = new_desc
+    elif prev_desc and new_desc:
+        if prev_desc.lower() in new_desc.lower():
+            merged_desc = new_desc
+        elif new_desc.lower() in prev_desc.lower():
+            merged_desc = prev_desc
+        else:
+            merged_desc = f"{prev_desc} ({new_desc})"
+    else:
+        merged_desc = new_desc or prev_desc
+
+    prev_urg = str(current_draft.get("urgency") or "MEDIUM")
+    urg_rank = {"LOW": 1, "MEDIUM": 2, "HIGH": 3, "CRITICAL": 4}
+    lowered_new = (new_text or "").lower()
+    explicit_urg = any(
+        w in lowered_new
+        for w in ("critical", "high", "urgent", "emergency", "low", "तात्काळ", "तुरंत", "अत्यंत")
+    )
+    if explicit_urg:
+        merged_urg = new_draft.urgency
+    else:
+        merged_urg = (
+            new_draft.urgency
+            if urg_rank.get(new_draft.urgency, 2) >= urg_rank.get(prev_urg, 2)
+            else prev_urg
+        )
+
+    lang = new_draft.language or str(current_draft.get("language") or "en")
+    missing: list[str] = []
+    if not merged_taluka:
+        missing.append(
+            "नांदेड जिल्ह्यातील कोणता तालुका प्रभावित आहे?"
+            if lang == "mr"
+            else "नांदेड़ जिले का कौन सा तालुका प्रभावित है?"
+            if lang == "hi"
+            else "Which taluka in Nanded district is affected (e.g., Nanded, Ardhapur, Bhokar, Kinwat)?"
+        )
+    if not merged_location:
+        missing.append(
+            "कृपया जवळचा परिसर, प्रभाग किंवा खूण (Landmark) सांगा."
+            if lang == "mr"
+            else "कृपया नजदीकी क्षेत्र, वार्ड या लैंडमार्क बताएं।"
+            if lang == "hi"
+            else "Please share the nearest locality, ward, or landmark so field teams can locate the issue."
+        )
+    if merged_cat == "C028":
+        missing.append(
+            "कृपया नेमकी नागरी समस्या थोडक्यात स्पष्ट करा."
+            if lang == "mr"
+            else "कृपया मुख्य नागरिक समस्या थोड़ा और स्पष्ट करें।"
+            if lang == "hi"
+            else "Could you describe the specific civic issue (e.g., pothole, water leak, streetlight, safety concern)?"
+        )
+
+    conf = max(float(current_draft.get("confidence") or 0.0), float(new_draft.confidence or 0.0))
+    if merged_cat != "C028" and merged_taluka and merged_location:
+        conf = max(conf, 0.90)
+    elif merged_cat != "C028" and (merged_taluka or merged_location):
+        conf = max(conf, 0.85)
+
+    cat_row = cat_by_id.get(merged_cat)
+    cat_label = cat_row.category if cat_row else merged_cat
+    if lang == "mr":
+        reply = (
+            f"माहिती मसुद्यात अद्ययावत केली आहे ({merged_cat}: {cat_label}"
+            + (f", तालुका: {merged_taluka}" if merged_taluka else "")
+            + (f", ठिकाण: {merged_location}" if merged_location else "")
+            + "). "
+            + ("कृपया राहिलेला तपशील भरा किंवा खाली तपासून सबमिट करा." if missing else "कृपया खालील तपशील तपासून 'Confirm & Submit Grievance' दाबा.")
+        )
+    elif lang == "hi":
+        reply = (
+            f"जानकारी ड्राफ्ट में जोड़ दी गई है ({merged_cat}: {cat_label}"
+            + (f", तालुका: {merged_taluka}" if merged_taluka else "")
+            + (f", स्थान: {merged_location}" if merged_location else "")
+            + ")। "
+            + ("कृपया बचा विवरण भरें या नीचे जांचकर सबमिट करें।" if missing else "कृपया नीचे विवरण जांचकर 'Confirm & Submit Grievance' दबाएं।")
+        )
+    else:
+        reply = (
+            f"Updated your confirmation card ({merged_cat}: {cat_label}"
+            + (f", Taluka: {merged_taluka}" if merged_taluka else "")
+            + (f", Locality: {merged_location}" if merged_location else "")
+            + "). "
+            + ("Please fill or speak any remaining detail, or edit fields directly before submitting." if missing else "All details look ready — please review and click 'Confirm & Submit Grievance'.")
+        )
+
+    return IntakeDraft(
+        is_complaint=True,
+        spoken_transcript=new_draft.spoken_transcript,
+        language=lang,
+        assistant_reply=reply,
+        category_id=merged_cat,
+        description=merged_desc,
+        location=merged_location,
+        taluka=merged_taluka,
+        citizen_name=merged_name,
+        citizen_contact=merged_contact,
+        urgency=merged_urg,
+        sentiment=new_draft.sentiment or str(current_draft.get("sentiment") or "CONCERNED"),
+        confidence=round(min(1.0, conf), 4),
+        missing_details=missing,
+    )
+
+
 def extract_intake_draft(
     db: Session,
     raw_input: str,
@@ -1227,6 +1428,7 @@ def extract_intake_draft(
     conversation_history: list[dict[str, str]] | None = None,
     image_base64: str | None = None,
     image_mime_type: str | None = None,
+    current_draft: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """
     Parse multilingual text/voice complaint or answer citizen questions.
@@ -1238,7 +1440,7 @@ def extract_intake_draft(
     valid_ids = {c.category_id for c in categories}
     cat_by_id = {c.category_id: c for c in categories}
 
-    greeting_draft = None if (audio_base64 or image_base64) else _detect_greeting_draft(raw_input)
+    greeting_draft = None if (audio_base64 or image_base64 or current_draft) else _detect_greeting_draft(raw_input)
     if greeting_draft is not None:
         return _build_non_complaint_response(
             greeting_draft, "conversational-greeting-handler"
@@ -1267,6 +1469,14 @@ def extract_intake_draft(
             if formatted_turns:
                 history_block = "Recent conversation turns:\n" + "\n".join(formatted_turns) + "\n\n"
 
+        draft_block = ""
+        if current_draft:
+            draft_block = (
+                "Current open confirmation card draft (citizen may be speaking/typing missing details like taluka, locality, urgency, name, contact, or extra description):\n"
+                f"{json.dumps(current_draft, ensure_ascii=False)}\n"
+                "CRITICAL MERGE RULE: Keep existing valid details from the open draft, UPDATE any newly supplied details, write the updated confirmation card fields (description, location, taluka, citizen_name) strictly in clean English (translating/transliterating from Marathi/Hindi if needed), keep is_complaint=true unless they explicitly ask a general FAQ question, and remove answered items from missing_details.\n\n"
+            )
+
         ticket_block = (
             f"Live database lookup for IDs mentioned:\n{ticket_lookup_context}\n\n"
             if ticket_lookup_context
@@ -1276,22 +1486,32 @@ def extract_intake_draft(
         system_prompt = (
             "You are Saahayak, an intelligent multilingual Citizen Grievance Assistant for Nanded district "
             "(16 talukas: " + ", ".join(TALUKA_LIST) + ").\n"
-            "Understand English, Marathi, Hindi, and Hinglish seamlessly, and reply in the user's language.\n"
-            "You serve TWO roles depending on the user's message:\n"
-            "1) QUESTION / GUIDANCE / GREETING / TICKET LOOKUP (is_complaint=false): If the user is asking a question "
-            "(e.g., how Saahayak works, which departments/categories exist, SLA timelines, taluka coverage, privacy/anonymity rules, "
-            "supported languages, checking a GRV-/INC- ticket status, or greeting you) rather than reporting a new civic problem, "
-            "set is_complaint=false and write a clear, accurate, direct answer in assistant_reply grounded strictly in the Category Master "
-            "and database facts below. Do NOT claim something outside the provided facts.\n"
-            "2) GRIEVANCE REPORT (is_complaint=true): If the user is reporting a civic complaint (including combining details across recent turns), "
+            "You understand Marathi (mr), Hindi (hi), Hinglish, and English in both text and spoken audio.\n"
+            "CRITICAL LANGUAGE SPLIT RULE:\n"
+            "1) CHAT & VOICE FIELDS (`spoken_transcript`, `assistant_reply`, `missing_details`): Match the citizen's language FIRST:\n"
+            "   * English speaker/text -> language='en'. Write `assistant_reply` and `missing_details` ONLY in English.\n"
+            "   * Hindi speaker/text ('में', 'है', 'हैं', 'की', 'का', 'के', 'नहीं', 'रहा', 'रही', 'दिनों से', 'बंद है') -> language='hi'. Write `spoken_transcript`, `assistant_reply`, and `missing_details` ONLY in Hindi Devanagari. NEVER mix Marathi words like 'आहे', 'तालुक्यात', 'पासून', 'पाण्याची' into Hindi!\n"
+            "   * Marathi speaker/text ('आहे', 'नाही', 'पासून', 'येथे', 'माझ्या', 'झाले', 'करा') -> language='mr'. Write `spoken_transcript`, `assistant_reply`, and `missing_details` ONLY in Marathi Devanagari.\n"
+            "2) CONFIRMATION CARD FIELDS (`description`, `location`, `taluka`, `citizen_name`): ALWAYS write ALL of these strictly in clean English (translate Marathi/Hindi summaries & landmarks to English, and transliterate names like 'ओमकार' -> 'Omkar', 'बस स्टँड जवळ' -> 'Near Bus Stand').\n"
+            "- Even if Maharashtra place names (Nanded, Ardhapur, Bhokar) appear in English or Hindi, keep `language` as 'en' or 'hi' matching the speaker's language.\n"
+            "- If voice audio is attached, listen to the audio directly as the primary input and put the verbatim transcription in `spoken_transcript`.\n\n"
+            "You serve TWO roles depending on the citizen's message:\n"
+            "1) QUESTION / GUIDANCE / GREETING / TICKET LOOKUP (is_complaint=false): If the citizen is greeting you or asking a question "
+            "(e.g., how Saahayak works, categories, SLAs, talukas, privacy/anonymity rules, checking a GRV-/INC- ticket status) "
+            "rather than reporting a new civic problem, set is_complaint=false and write a clear, friendly, spoken-ready reply in assistant_reply "
+            "grounded strictly in the Category Master and database facts below.\n"
+            "2) GRIEVANCE REPORT (is_complaint=true): If the citizen is reporting a civic issue (including voice complaints or combining recent turns), "
             "set is_complaint=true, match category_id strictly to one of the valid IDs below, extract taluka/location/urgency/sentiment, "
-            "never assess personal legal liability, and if taluka/location/core details are still vague lower confidence (<0.80) and list "
-            "concise clarifying questions in missing_details.\n\n"
+            "write a short natural 1-2 sentence confirmation prompt in assistant_reply in the SAME language summarizing what was understood "
+            "(and asking for missing details if any), and if taluka/location/core details are still vague lower confidence (<0.80) and list "
+            "concise clarifying questions in missing_details.\n"
+            "Never determine legal liability or assign personal legal blame.\n\n"
             f"Category Master (30 categories):\n{catalog_summary}\n"
         )
 
+        prompt_msg = raw_input.strip() if raw_input and raw_input.strip() != "🎤 Voice message" else ""
         contents: list[Any] = [
-            f"{history_block}{ticket_block}Latest citizen message: {raw_input or '(voice audio attached)'}"
+            f"{history_block}{draft_block}{ticket_block}Latest citizen message: {prompt_msg or '(Listen to the attached spoken voice audio recording)'}"
         ]
         if audio_base64:
             audio_bytes = base64.b64decode(audio_base64)
@@ -1324,22 +1544,70 @@ def extract_intake_draft(
                 continue
 
         if parsed_draft is not None:
+            # Guard against accidental language drift (e.g. responding in Marathi to English or Hindi speech)
+            transcript_src = (parsed_draft.spoken_transcript or raw_input or "").strip()
+            if transcript_src and transcript_src != "🎤 Voice message":
+                detected_src_lang = _detect_language(transcript_src)
+                if detected_src_lang == "en" and parsed_draft.language != "en":
+                    parsed_draft.language = "en"
+                    if re.search(r"[\u0900-\u097F]", parsed_draft.assistant_reply or ""):
+                        offline_qa = _answer_question_offline(db, transcript_src, categories)
+                        if offline_qa is not None:
+                            parsed_draft.assistant_reply = offline_qa.assistant_reply
+                        else:
+                            parsed_draft.assistant_reply = (
+                                "I understood your grievance. Please review and confirm the structured details below."
+                            )
+                elif detected_src_lang == "hi" and any(
+                    tok in transcript_src for tok in ("में", "है", "की ", "के ", "दिनों से", "बंद है")
+                ):
+                    parsed_draft.language = "hi"
+                    marathi_drift = ("आहे", "तालुक्यात", "पाण्याची", "पासून", "पाठवण्यात", "खंडित")
+                    if any(m in (parsed_draft.assistant_reply or "") for m in marathi_drift):
+                        offline_qa = _answer_question_offline(db, transcript_src, categories)
+                        if offline_qa is not None and not parsed_draft.is_complaint:
+                            parsed_draft.assistant_reply = offline_qa.assistant_reply
+                        else:
+                            parsed_draft.assistant_reply = (
+                                f"आपकी शिकायत ({parsed_draft.category_id}) का ड्राफ्ट तैयार है। "
+                                "कृपया नीचे विवरण जांचकर सबमिट करें।"
+                            )
+
             if not parsed_draft.is_complaint:
-                return _build_non_complaint_response(parsed_draft, used_model)
+                is_explicit_faq = bool(
+                    current_draft
+                    and (
+                        "?" in transcript_src
+                        or re.search(r"\b(?:GRV|INC)-[A-Z0-9-]+\b", transcript_src, re.IGNORECASE)
+                    )
+                )
+                if not current_draft or is_explicit_faq:
+                    return _build_non_complaint_response(parsed_draft, used_model)
+                parsed_draft.is_complaint = True
             if parsed_draft.category_id not in valid_ids:
                 parsed_draft.category_id = "C028"
                 parsed_draft.confidence = min(parsed_draft.confidence, 0.70)
             draft, model_used = parsed_draft, used_model
         else:
-            qa_draft = None if audio_base64 else _answer_question_offline(db, raw_input, categories)
+            qa_draft = None if (audio_base64 or current_draft) else _answer_question_offline(db, raw_input, categories)
             if qa_draft is not None:
                 return _build_non_complaint_response(qa_draft, "deterministic-qa-fallback")
             draft, model_used = _deterministic_fallback(db, effective_fallback_text, categories)
     else:
-        qa_draft = None if audio_base64 else _answer_question_offline(db, raw_input, categories)
+        qa_draft = None if (audio_base64 or current_draft) else _answer_question_offline(db, raw_input, categories)
         if qa_draft is not None:
             return _build_non_complaint_response(qa_draft, "deterministic-qa-fallback")
         draft, model_used = _deterministic_fallback(db, effective_fallback_text, categories)
+
+    if current_draft:
+        spoken_or_raw = (draft.spoken_transcript or raw_input or "").strip()
+        draft = _merge_with_current_draft(
+            current_draft=current_draft,
+            new_draft=draft,
+            new_text=spoken_or_raw,
+            cat_by_id=cat_by_id,
+            used_llm_merge=(model_used in GEMINI_FALLBACK_MODELS),
+        )
 
     cat_row = cat_by_id.get(draft.category_id)
     req_img = category_requires_image(draft.category_id)
@@ -1386,6 +1654,7 @@ class ConversationalIntakeAgent(BaseAgent):
         tools=(
             "gemini_multimodal",
             "gemini_vision_photo_verifier",
+            "edge_tts_multilingual_speech",
             "deterministic_marathi_hindi_parser",
             "citizen_confirmation_gate",
         ),
@@ -1400,6 +1669,7 @@ class ConversationalIntakeAgent(BaseAgent):
         conversation_history: list[dict[str, str]] | None = None,
         image_base64: str | None = None,
         image_mime_type: str | None = None,
+        current_draft: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         return extract_intake_draft(
             db=db,
@@ -1409,6 +1679,7 @@ class ConversationalIntakeAgent(BaseAgent):
             conversation_history=conversation_history,
             image_base64=image_base64,
             image_mime_type=image_mime_type,
+            current_draft=current_draft,
         )
 
 

@@ -28,6 +28,7 @@ from app.agents.intake import (  # noqa: E402
     IMAGE_REQUIRED_CATEGORIES,
     TALUKA_LIST,
     category_requires_image,
+    synthesize_speech_base64,
     verify_grievance_image,
 )
 from app.agents.predictive import (  # noqa: E402
@@ -88,15 +89,22 @@ class ChatTurn(BaseModel):
 
 
 class IntakeDraftRequest(BaseModel):
-    raw_input: str = Field(..., min_length=1)
+    raw_input: str = Field(default="")
     citizen_name: str | None = None
     citizen_contact: str | None = None
     audio_base64: str | None = None
     audio_mime_type: str | None = None
     image_base64: str | None = None
     image_mime_type: str | None = None
+    voice_reply: bool = False
     attachments: list[AttachmentMeta] = Field(default_factory=list)
     conversation_history: list[ChatTurn] = Field(default_factory=list)
+    current_draft: dict[str, Any] | None = None
+
+
+class TTSRequest(BaseModel):
+    text: str = Field(..., min_length=1)
+    language: str = "en"
 
 
 class ImageVerifyRequest(BaseModel):
@@ -109,6 +117,8 @@ class ImageVerifyRequest(BaseModel):
 class GrievanceConfirmRequest(BaseModel):
     citizen_name: str | None = "Anonymous Citizen"
     citizen_contact: str | None = None
+    citizen_email: str | None = None
+    citizen_phone: str | None = None
     raw_input: str = Field(..., min_length=1)
     language: str = "en"
     category_id: str
@@ -336,11 +346,34 @@ def get_metadata(db: Session = Depends(get_db)) -> dict[str, Any]:
     }
 
 
+def _default_assistant_reply(draft: dict[str, Any]) -> str:
+    if draft.get("assistant_reply"):
+        return str(draft["assistant_reply"])
+    lang = (draft.get("language") or "en").lower()
+    cat_id = draft.get("category_id") or "C028"
+    cat_name = draft.get("category") or "Civic Service"
+    needs_photo = bool(draft.get("requires_image_verification"))
+    if lang.startswith("mr"):
+        base = f"तुमच्या तक्रारीचा मसुदा तयार आहे ({cat_id}: {cat_name}). कृपया खालील तपशील तपासून सबमिट करा."
+        return base + (" कृपया पडताळणीसाठी समस्येचा खरा फोटो अपलोड करा." if needs_photo else "")
+    if lang.startswith("hi"):
+        base = f"आपकी शिकायत का ड्राफ्ट तैयार है ({cat_id}: {cat_name})। कृपया नीचे विवरण जांचकर सबमिट करें।"
+        return base + (" कृपया सत्यापन के लिए समस्या की असली फोटो अपलोड करें।" if needs_photo else "")
+    base = f"I prepared your grievance draft under {cat_id}: {cat_name}. Please review and confirm below."
+    return base + (" Please upload a real photo of the issue for verification." if needs_photo else "")
+
+
 @app.post("/api/intake/draft")
 def create_intake_draft(
     payload: IntakeDraftRequest, db: Session = Depends(get_db)
 ) -> dict[str, Any]:
-    """Run Agent 01 (Conversational Intake) and return structured draft + trace ID for citizen confirmation."""
+    """Run Agent 01 (Conversational Intake) and return structured draft + optional neural TTS audio."""
+    if not payload.raw_input.strip() and not payload.audio_base64 and not payload.image_base64:
+        raise HTTPException(
+            status_code=400,
+            detail="Please provide a message, voice recording, or photo.",
+        )
+
     intake_result = run_intake_agent(
         db=db,
         raw_input=payload.raw_input,
@@ -349,15 +382,32 @@ def create_intake_draft(
         conversation_history=[t.model_dump() for t in payload.conversation_history],
         image_base64=payload.image_base64,
         image_mime_type=payload.image_mime_type,
+        current_draft=payload.current_draft,
     )
+    draft = intake_result["draft"]
+    reply_text = _default_assistant_reply(draft)
+    if not draft.get("assistant_reply"):
+        draft["assistant_reply"] = reply_text
+
+    tts: dict[str, Any] = {"audio_base64": None, "mime_type": None, "voice": None}
+    if payload.voice_reply or payload.audio_base64:
+        tts = synthesize_speech_base64(reply_text, draft.get("language", "en"))
+
     return {
-        "draft": intake_result["draft"],
+        "draft": draft,
         "trace_id": intake_result["trace_id"],
         "langfuse_url": intake_result["langfuse_url"],
-        "requires_citizen_confirmation": bool(
-            intake_result["draft"].get("is_complaint", True)
-        ),
+        "requires_citizen_confirmation": bool(draft.get("is_complaint", True)),
+        "reply_audio_base64": tts.get("audio_base64"),
+        "reply_audio_mime_type": tts.get("mime_type"),
+        "tts_voice": tts.get("voice"),
     }
+
+
+@app.post("/api/intake/tts")
+def synthesize_intake_tts(payload: TTSRequest) -> dict[str, Any]:
+    """Synthesize spoken Marathi, Hindi, or English audio for an assistant reply."""
+    return synthesize_speech_base64(text=payload.text, language=payload.language)
 
 
 @app.post("/api/intake/verify-image")
@@ -397,11 +447,17 @@ def confirm_grievance(
 
     ticket_id = f"GRV-LIVE-{datetime.now(timezone.utc).strftime('%Y%m%d')}-{uuid.uuid4().hex[:6].upper()}"
 
+    combined_contact = (
+        payload.citizen_contact
+        or " | ".join(filter(None, [(payload.citizen_phone or "").strip(), (payload.citizen_email or "").strip()]))
+        or None
+    )
+
     result = run_grievance_pipeline(
         db=db,
         ticket_id=ticket_id,
         citizen_name=payload.citizen_name,
-        citizen_contact=payload.citizen_contact,
+        citizen_contact=combined_contact,
         raw_input=payload.raw_input,
         language=payload.language,
         description=payload.description,
@@ -412,6 +468,8 @@ def confirm_grievance(
         sentiment=payload.sentiment,
         confidence=payload.confidence,
         model_used=payload.model_used,
+        citizen_email=payload.citizen_email,
+        citizen_phone=payload.citizen_phone,
     )
 
     attachment_records = [a.model_dump() for a in payload.attachments]

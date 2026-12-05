@@ -181,6 +181,8 @@ def _step_execute_actions(
     cluster_info: dict[str, Any],
     similar_cases: list[dict[str, Any]],
     model_name: str,
+    citizen_email: str | None = None,
+    citizen_phone: str | None = None,
 ) -> dict[str, Any]:
     return action_executor_agent.run(
         db=db,
@@ -190,6 +192,8 @@ def _step_execute_actions(
         cluster_info=cluster_info,
         similar_cases=similar_cases,
         model_name=model_name,
+        citizen_email=citizen_email,
+        citizen_phone=citizen_phone,
     )
 
 
@@ -202,6 +206,7 @@ def run_intake_agent(
     conversation_history: list[dict[str, str]] | None = None,
     image_base64: str | None = None,
     image_mime_type: str | None = None,
+    current_draft: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Execute Agent 01 (Conversational Intake) with Langfuse + SQLite tracing."""
     lf_trace_id, langfuse_url = _current_langfuse_info()
@@ -216,6 +221,7 @@ def run_intake_agent(
             conversation_history=conversation_history,
             image_base64=image_base64,
             image_mime_type=image_mime_type,
+            current_draft=current_draft,
         )
 
     _record_span(
@@ -266,6 +272,8 @@ def run_grievance_pipeline(
     sentiment: str,
     confidence: float,
     model_used: str = "deterministic-offline-fallback",
+    citizen_email: str | None = None,
+    citizen_phone: str | None = None,
 ) -> dict[str, Any]:
     """
     Orchestrate the full pipeline:
@@ -403,6 +411,8 @@ def run_grievance_pipeline(
             cluster_info=cluster_info,
             similar_cases=similar_cases,
             model_name=f"{model_used}+paraphrase-multilingual-MiniLM-L12-v2",
+            citizen_email=citizen_email,
+            citizen_phone=citizen_phone,
         )
     _record_span(
         db,

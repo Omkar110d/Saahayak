@@ -67,6 +67,11 @@ export const api = {
       method: "POST",
       body: JSON.stringify(payload),
     }),
+  synthesizeSpeech: (payload) =>
+    request("/api/intake/tts", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
   confirmGrievance: (payload) =>
     request("/api/grievances/confirm", {
       method: "POST",

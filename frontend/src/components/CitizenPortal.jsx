@@ -10,15 +10,19 @@ import {
   Image as ImageIcon,
   Layers,
   Lock,
+  Mail,
   Menu,
   Mic,
   MicOff,
   Paperclip,
+  Phone,
   Plus,
   RotateCcw,
   ShieldAlert,
   Sparkles,
   User,
+  Volume2,
+  VolumeX,
   X,
 } from "lucide-react";
 import { api } from "../api";
@@ -43,20 +47,27 @@ export default function CitizenPortal({
   const [inputText, setInputText] = useState("");
   const [speechLang, setSpeechLang] = useState("mr-IN");
   const [listening, setListening] = useState(false);
+  const [voiceReplyEnabled, setVoiceReplyEnabled] = useState(true);
+  const [speakingIdx, setSpeakingIdx] = useState(null);
   const [loadingDraft, setLoadingDraft] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState("");
 
-  // Attachments state
+  // Attachments & media refs
   const [attachedFiles, setAttachedFiles] = useState([]); // [{ name, type, size, base64? }]
   const fileInputRef = useRef(null);
   const recognitionRef = useRef(null);
+  const mediaRecorderRef = useRef(null);
+  const audioChunksRef = useRef([]);
+  const audioStreamRef = useRef(null);
+  const audioPlayerRef = useRef(null);
   const chatEndRef = useRef(null);
 
   // Editable Pre-Submission Confirmation Draft
   const [draft, setDraft] = useState(null);
   const [citizenName, setCitizenName] = useState(user?.name || "");
   const [citizenContact, setCitizenContact] = useState(user?.contact || "");
+  const [citizenEmail, setCitizenEmail] = useState(user?.email || "");
   const [rawInputForConfirm, setRawInputForConfirm] = useState("");
   const [draftAttachments, setDraftAttachments] = useState([]);
   const [draftImage, setDraftImage] = useState(null); // { name, type, size, base64, dataUrl, verification, verifying }
@@ -71,6 +82,7 @@ export default function CitizenPortal({
   useEffect(() => {
     if (user?.name) setCitizenName(user.name);
     if (user?.contact) setCitizenContact(user.contact);
+    if (user?.email) setCitizenEmail(user.email);
   }, [user]);
 
   useEffect(() => {
@@ -142,20 +154,187 @@ export default function CitizenPortal({
     setAttachedFiles((prev) => prev.filter((_, i) => i !== idx));
   };
 
-  const handleToggleSpeech = () => {
+  const stopAudioPlayback = () => {
+    if (audioPlayerRef.current) {
+      audioPlayerRef.current.pause();
+      audioPlayerRef.current = null;
+    }
+    if (typeof window !== "undefined" && "speechSynthesis" in window) {
+      window.speechSynthesis.cancel();
+    }
+    setSpeakingIdx(null);
+  };
+
+  useEffect(() => {
+    return () => {
+      stopAudioPlayback();
+      if (audioStreamRef.current) {
+        audioStreamRef.current.getTracks().forEach((t) => t.stop());
+      }
+    };
+  }, []);
+
+  const speakWithBrowserFallback = (text, language = "en", msgIdx = null) => {
+    if (typeof window === "undefined" || !("speechSynthesis" in window) || !text) {
+      setSpeakingIdx(null);
+      return;
+    }
+    const utter = new SpeechSynthesisUtterance(text);
+    const targetBcp =
+      language === "mr"
+        ? "mr-IN"
+        : language === "hi" || language === "hinglish"
+        ? "hi-IN"
+        : "en-IN";
+    utter.lang = targetBcp;
+    const voices = window.speechSynthesis.getVoices() || [];
+    const matched =
+      voices.find((v) => v.lang.toLowerCase() === targetBcp.toLowerCase()) ||
+      voices.find((v) =>
+        v.lang.toLowerCase().startsWith(targetBcp.slice(0, 2))
+      ) ||
+      (language === "mr"
+        ? voices.find((v) => v.lang.toLowerCase().startsWith("hi"))
+        : null);
+    if (matched) utter.voice = matched;
+    utter.onend = () => setSpeakingIdx(null);
+    utter.onerror = () => setSpeakingIdx(null);
+    if (msgIdx !== null) setSpeakingIdx(msgIdx);
+    window.speechSynthesis.speak(utter);
+  };
+
+  const speakAssistantText = async (
+    text,
+    language = "en",
+    cachedAudioBase64 = null,
+    cachedMimeType = "audio/mpeg",
+    msgIdx = null
+  ) => {
+    if (!text) return;
+    stopAudioPlayback();
+    setSpeakingIdx(msgIdx !== null ? msgIdx : -1);
+
+    let b64 = cachedAudioBase64;
+    let mime = cachedMimeType || "audio/mpeg";
+    if (!b64) {
+      try {
+        const ttsRes = await api.synthesizeSpeech({ text, language });
+        b64 = ttsRes?.audio_base64 || null;
+        mime = ttsRes?.mime_type || "audio/mpeg";
+      } catch {
+        b64 = null;
+      }
+    }
+
+    if (b64) {
+      try {
+        const player = new Audio(`data:${mime};base64,${b64}`);
+        audioPlayerRef.current = player;
+        player.onended = () => setSpeakingIdx(null);
+        player.onerror = () => speakWithBrowserFallback(text, language, msgIdx);
+        await player.play();
+        return;
+      } catch {
+        // Fall back to browser speechSynthesis if autoplay/decode fails
+      }
+    }
+    speakWithBrowserFallback(text, language, msgIdx);
+  };
+
+  const handleToggleSpeech = async () => {
     setError("");
+
+    // Stop active MediaRecorder recording
+    if (listening && mediaRecorderRef.current) {
+      try {
+        mediaRecorderRef.current.stop();
+      } catch {
+        setListening(false);
+      }
+      return;
+    }
+
+    // Stop active SpeechRecognition fallback
+    if (listening && recognitionRef.current) {
+      recognitionRef.current.stop();
+      setListening(false);
+      return;
+    }
+
+    // Prefer standard browser default mic (MediaRecorder) across all browsers
+    if (
+      typeof navigator !== "undefined" &&
+      navigator.mediaDevices?.getUserMedia &&
+      typeof MediaRecorder !== "undefined"
+    ) {
+      try {
+        stopAudioPlayback();
+        const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+        audioStreamRef.current = stream;
+
+        const candidateMimes = [
+          "audio/webm;codecs=opus",
+          "audio/webm",
+          "audio/mp4",
+          "audio/ogg;codecs=opus",
+        ];
+        const mimeType =
+          candidateMimes.find((m) => MediaRecorder.isTypeSupported(m)) || "";
+        const recorder = mimeType
+          ? new MediaRecorder(stream, { mimeType })
+          : new MediaRecorder(stream);
+
+        audioChunksRef.current = [];
+        recorder.ondataavailable = (ev) => {
+          if (ev.data && ev.data.size > 0) {
+            audioChunksRef.current.push(ev.data);
+          }
+        };
+        recorder.onstop = () => {
+          setListening(false);
+          stream.getTracks().forEach((t) => t.stop());
+          audioStreamRef.current = null;
+          mediaRecorderRef.current = null;
+
+          const actualMime = recorder.mimeType || mimeType || "audio/webm";
+          const blob = new Blob(audioChunksRef.current, { type: actualMime });
+          if (blob.size < 256) return;
+
+          const reader = new FileReader();
+          reader.onload = async () => {
+            const resStr = String(reader.result || "");
+            const b64 = resStr.includes(",") ? resStr.split(",")[1] : resStr;
+            const cleanMime = actualMime.split(";")[0];
+            const voiceFile = {
+              name: "voice-recording.webm",
+              type: cleanMime,
+              size: blob.size,
+              base64: b64,
+            };
+            await runDraftExtraction("🎤 Voice message", [voiceFile], true);
+          };
+          reader.readAsDataURL(blob);
+        };
+
+        mediaRecorderRef.current = recorder;
+        recorder.start();
+        setListening(true);
+        return;
+      } catch (err) {
+        if (err?.name === "NotAllowedError" || err?.name === "PermissionDeniedError") {
+          setError("Microphone permission denied. Please allow browser mic access and try again.");
+          return;
+        }
+        // Otherwise fall back to SpeechRecognition if available
+      }
+    }
+
     const SpeechRecognition =
       window.SpeechRecognition || window.webkitSpeechRecognition;
     if (!SpeechRecognition) {
       setError(
-        "Web Speech API (webkitSpeechRecognition) is not supported in this browser. Please use Chrome/Edge or upload an audio file."
+        "Browser microphone recording is unavailable here. Please attach an audio file or type your message."
       );
-      return;
-    }
-
-    if (listening && recognitionRef.current) {
-      recognitionRef.current.stop();
-      setListening(false);
       return;
     }
 
@@ -183,7 +362,8 @@ export default function CitizenPortal({
 
   const runDraftExtraction = async (
     textToAnalyze,
-    filesForTurn = []
+    filesForTurn = [],
+    forceVoiceReply = false
   ) => {
     const cleanText = (textToAnalyze || "").trim();
     const effectiveText =
@@ -217,6 +397,7 @@ export default function CitizenPortal({
       text: m.text,
     }));
 
+    const userMsgIdx = messages.length;
     setMessages((prev) => [
       ...prev,
       {
@@ -226,40 +407,106 @@ export default function CitizenPortal({
       },
     ]);
 
+    const wantVoice = Boolean(
+      forceVoiceReply || voiceReplyEnabled || audioAttachment
+    );
+
+    const currentDraftPayload = draft
+      ? {
+          category_id: draft.category_id,
+          description: draft.description,
+          location: draft.location || "",
+          taluka: draft.taluka || "",
+          urgency: draft.urgency,
+          language: draft.language,
+          citizen_name: citizenName,
+          citizen_contact: citizenContact,
+          confidence: draft.confidence,
+        }
+      : null;
+
     try {
       const res = await api.intakeDraft({
-        raw_input: effectiveText,
+        raw_input: cleanText === "🎤 Voice message" ? "" : effectiveText,
         citizen_name: citizenName,
         citizen_contact: citizenContact,
         audio_base64: audioAttachment?.base64 || null,
         audio_mime_type: audioAttachment?.type || null,
         image_base64: imageAttachment?.base64 || null,
         image_mime_type: imageAttachment?.type || null,
+        voice_reply: wantVoice,
         attachments: attachmentMeta,
         conversation_history: historyForTurn,
+        current_draft: currentDraftPayload,
       });
       const extracted = res.draft;
       const isComplaint =
         res.requires_citizen_confirmation !== false &&
         extracted?.is_complaint !== false;
 
+      if (audioAttachment && extracted?.spoken_transcript) {
+        setMessages((prev) =>
+          prev.map((m, idx) =>
+            idx === userMsgIdx
+              ? { ...m, text: `🎤 "${extracted.spoken_transcript}"` }
+              : m
+          )
+        );
+      }
+
       if (!isComplaint) {
-        setDraft(null);
-        setDraftImage(null);
+        const replyText =
+          extracted?.assistant_reply ||
+          "Hello! Please describe your civic grievance along with your locality and taluka so I can prepare a ticket draft.";
+        if (!currentDraftPayload) {
+          setDraft(null);
+          setDraftImage(null);
+        }
+        const replyIdx = userMsgIdx + 1;
         setMessages((prev) => [
           ...prev,
           {
             role: "assistant",
-            text:
-              extracted?.assistant_reply ||
-              "Hello! Please describe your civic grievance along with your locality and taluka so I can prepare a ticket draft.",
+            text: replyText,
+            language: extracted?.language || "en",
+            audioBase64: res.reply_audio_base64 || null,
+            audioMimeType: res.reply_audio_mime_type || "audio/mpeg",
           },
         ]);
+        if (wantVoice) {
+          speakAssistantText(
+            replyText,
+            extracted?.language || "en",
+            res.reply_audio_base64,
+            res.reply_audio_mime_type,
+            replyIdx
+          );
+        }
         return;
       }
 
-      setRawInputForConfirm(effectiveText);
-      setDraftAttachments(attachmentMeta);
+      const turnText =
+        extracted?.spoken_transcript ||
+        (cleanText !== "🎤 Voice message" ? effectiveText : "");
+      setRawInputForConfirm((prev) =>
+        currentDraftPayload && prev
+          ? turnText && !prev.includes(turnText)
+            ? `${prev} | ${turnText}`
+            : prev
+          : turnText || effectiveText
+      );
+      setDraftAttachments((prev) =>
+        currentDraftPayload ? [...prev, ...attachmentMeta] : attachmentMeta
+      );
+
+      if (extracted?.citizen_name) {
+        setCitizenName(extracted.citizen_name);
+      }
+      if (extracted?.citizen_contact) {
+        setCitizenContact(extracted.citizen_contact);
+      }
+
+      const prevCategoryId = draft?.category_id;
       setDraft(extracted);
       if (imageAttachment) {
         setDraftImage({
@@ -267,24 +514,46 @@ export default function CitizenPortal({
           verification: extracted.image_verification || null,
           verifying: false,
         });
+      } else if (currentDraftPayload && draftImage) {
+        if (prevCategoryId && prevCategoryId !== extracted.category_id) {
+          runImageVerification(
+            draftImage,
+            extracted.category_id,
+            extracted.description
+          );
+        }
       } else {
         setDraftImage(null);
       }
 
       const localizedIntro =
-        extracted.language === "mr"
+        extracted.assistant_reply ||
+        (extracted.language === "mr"
           ? `तक्रार मसुदा तयार आहे (${extracted.category_id}: ${extracted.category}). कृपया खालील तपशील तपासून 'Confirm & Submit Grievance' वर क्लिक करा.`
           : extracted.language === "hi"
           ? `शिकायत ड्राफ्ट तैयार है (${extracted.category_id}: ${extracted.category})। कृपया नीचे विवरण जांचकर 'Confirm & Submit Grievance' दबाएं।`
-          : `I analyzed your grievance (${extracted.language.toUpperCase()} • ${extracted.category_id}: ${extracted.category}, confidence ${(extracted.confidence * 100).toFixed(0)}%). Please review and confirm the structured card below before I create a ticket.`;
+          : `I analyzed your grievance (${extracted.language.toUpperCase()} • ${extracted.category_id}: ${extracted.category}, confidence ${(extracted.confidence * 100).toFixed(0)}%). Please review and confirm the structured card below before I create a ticket.`);
 
+      const replyIdx = userMsgIdx + 1;
       setMessages((prev) => [
         ...prev,
         {
           role: "assistant",
           text: localizedIntro,
+          language: extracted.language || "en",
+          audioBase64: res.reply_audio_base64 || null,
+          audioMimeType: res.reply_audio_mime_type || "audio/mpeg",
         },
       ]);
+      if (wantVoice) {
+        speakAssistantText(
+          localizedIntro,
+          extracted.language || "en",
+          res.reply_audio_base64,
+          res.reply_audio_mime_type,
+          replyIdx
+        );
+      }
     } catch (err) {
       setError(err.message);
     } finally {
@@ -390,7 +659,9 @@ export default function CitizenPortal({
     try {
       const res = await api.confirmGrievance({
         citizen_name: citizenName,
-        citizen_contact: citizenContact,
+        citizen_contact: [citizenContact, citizenEmail].filter(Boolean).join(" | "),
+        citizen_email: citizenEmail,
+        citizen_phone: citizenContact,
         raw_input: rawInputForConfirm,
         language: draft.language,
         category_id: draft.category_id,
@@ -409,13 +680,25 @@ export default function CitizenPortal({
       setDraft(null);
       setDraftAttachments([]);
       setDraftImage(null);
+      const confirmLang = res.ticket?.language || "en";
+      const confirmMsg =
+        confirmLang === "mr"
+          ? `तुमची तक्रार ${res.ticket.ticket_id} यशस्वीरित्या नोंदवली गेली आहे. तुम्हाला Email आणि SMS द्वारे पुष्टी पाठवली आहे आणि लवकरच पुढील अपडेट्स मिळतील.`
+          : confirmLang === "hi"
+          ? `आपकी शिकायत ${res.ticket.ticket_id} सफलतापूर्वक दर्ज हो गई है। आपको Email और SMS के माध्यम से पुष्टि भेज दी गई है और जल्द ही आगे के अपडेट मिलेंगे।`
+          : `Ticket ${res.ticket.ticket_id} has been submitted! Email & SMS confirmations have been sent, and you will receive updates as soon as possible. (Policy Gate: ${res.policy_decision.decision} • Status: ${res.ticket.status})`;
+      const msgIdx = messages.length;
       setMessages((prev) => [
         ...prev,
         {
           role: "assistant",
-          text: `Ticket ${res.ticket.ticket_id} submitted! Policy Gate: ${res.policy_decision.decision} • Status: ${res.ticket.status} • Incident Cluster: ${res.cluster_info.incident_id} (${res.cluster_info.ticket_count} ticket(s)).`,
+          text: confirmMsg,
+          language: confirmLang,
         },
       ]);
+      if (voiceReplyEnabled) {
+        speakAssistantText(confirmMsg, confirmLang, null, "audio/mpeg", msgIdx);
+      }
       await onDataChanged();
     } catch (err) {
       setError(err.message);
@@ -655,6 +938,37 @@ export default function CitizenPortal({
                       }`}
                     >
                       <p>{msg.text}</p>
+                      {msg.role === "assistant" && (
+                        <div className="flex items-center justify-end pt-0.5">
+                          <button
+                            type="button"
+                            onClick={() =>
+                              speakingIdx === i
+                                ? stopAudioPlayback()
+                                : speakAssistantText(
+                                    msg.text,
+                                    msg.language || "en",
+                                    msg.audioBase64 || null,
+                                    msg.audioMimeType || "audio/mpeg",
+                                    i
+                                  )
+                            }
+                            className="inline-flex items-center gap-1 text-[11px] font-medium text-indigo-700 hover:text-indigo-900"
+                          >
+                            {speakingIdx === i ? (
+                              <>
+                                <VolumeX className="w-3.5 h-3.5" />
+                                <span>Stop</span>
+                              </>
+                            ) : (
+                              <>
+                                <Volume2 className="w-3.5 h-3.5" />
+                                <span>Listen</span>
+                              </>
+                            )}
+                          </button>
+                        </div>
+                      )}
                       {msg.attachments && msg.attachments.length > 0 && (
                         <div className="flex flex-wrap gap-1.5 pt-1">
                           {msg.attachments.map((f, idx) => (
@@ -699,6 +1013,9 @@ export default function CitizenPortal({
                         <h3 className="text-base font-semibold text-slate-900 mt-1.5">
                           Review &amp; Edit Details Before Creating Ticket
                         </h3>
+                        <p className="text-xs text-slate-500 mt-0.5">
+                          Edit any field below yourself, or speak / type missing details in chat and I will add them here automatically.
+                        </p>
                       </div>
                       <div className="flex items-center gap-2 text-xs">
                         <span className="px-2 py-1 rounded-md bg-slate-100 text-slate-700 font-medium">
@@ -723,19 +1040,39 @@ export default function CitizenPortal({
                       </div>
                     )}
 
-                    {draft.missing_details && draft.missing_details.length > 0 && (
-                      <div className="p-3 rounded-xl bg-amber-50 border border-amber-200 text-xs text-amber-900 space-y-1">
-                        <div className="font-semibold flex items-center gap-1.5">
-                          <AlertTriangle className="w-4 h-4 text-amber-600" />
-                          Clarifying Details Requested:
-                        </div>
-                        <ul className="list-disc pl-5 space-y-0.5">
-                          {draft.missing_details.map((q, idx) => (
-                            <li key={idx}>{q}</li>
-                          ))}
-                        </ul>
-                      </div>
-                    )}
+                    {(() => {
+                      const liveMissing = [];
+                      if (!String(draft.taluka || "").trim()) {
+                        liveMissing.push(
+                          "Which taluka in Nanded district is affected (select below or speak it in chat)?"
+                        );
+                      }
+                      if (!String(draft.location || "").trim()) {
+                        liveMissing.push(
+                          "Please add the nearest locality, ward, or landmark (type below or speak it in chat)."
+                        );
+                      }
+                      if (draft.category_id === "C028") {
+                        liveMissing.push(
+                          "Clarify the specific civic issue or select the right category below."
+                        );
+                      }
+                      return (
+                        liveMissing.length > 0 && (
+                          <div className="p-3 rounded-xl bg-amber-50 border border-amber-200 text-xs text-amber-900 space-y-1">
+                            <div className="font-semibold flex items-center gap-1.5">
+                              <AlertTriangle className="w-4 h-4 text-amber-600" />
+                              Details Still Missing (Speak via Mic or Enter Manually Below):
+                            </div>
+                            <ul className="list-disc pl-5 space-y-0.5">
+                              {liveMissing.map((q, idx) => (
+                                <li key={idx}>{q}</li>
+                              ))}
+                            </ul>
+                          </div>
+                        )
+                      );
+                    })()}
 
                     {draftAttachments.length > 0 && (
                       <div className="flex flex-wrap gap-1.5">
@@ -765,12 +1102,25 @@ export default function CitizenPortal({
                       </div>
                       <div>
                         <label className="block text-xs font-medium text-slate-600 mb-1">
-                          Contact (Phone / Email)
+                          Phone Number (for SMS updates)
                         </label>
                         <input
                           type="text"
                           value={citizenContact}
                           onChange={(e) => setCitizenContact(e.target.value)}
+                          placeholder="+91-98..."
+                          className="w-full border border-slate-300 rounded-lg px-3 py-2 text-sm"
+                        />
+                      </div>
+                      <div className="sm:col-span-2">
+                        <label className="block text-xs font-medium text-slate-600 mb-1">
+                          Email Address (for Email confirmation)
+                        </label>
+                        <input
+                          type="email"
+                          value={citizenEmail}
+                          onChange={(e) => setCitizenEmail(e.target.value)}
+                          placeholder="citizen@example.com"
                           className="w-full border border-slate-300 rounded-lg px-3 py-2 text-sm"
                         />
                       </div>
@@ -820,14 +1170,18 @@ export default function CitizenPortal({
                       </div>
                       <div>
                         <label className="block text-xs font-medium text-slate-600 mb-1">
-                          Taluka
+                          Taluka {!draft.taluka && <span className="text-amber-600 font-semibold">*</span>}
                         </label>
                         <select
                           value={draft.taluka || ""}
                           onChange={(e) =>
                             setDraft({ ...draft, taluka: e.target.value })
                           }
-                          className="w-full border border-slate-300 rounded-lg px-3 py-2 text-sm bg-white"
+                          className={`w-full border rounded-lg px-3 py-2 text-sm bg-white ${
+                            !draft.taluka
+                              ? "border-amber-400 bg-amber-50/30"
+                              : "border-slate-300"
+                          }`}
                         >
                           <option value="">Select Taluka...</option>
                           {talukas.map((t) => (
@@ -839,7 +1193,7 @@ export default function CitizenPortal({
                       </div>
                       <div>
                         <label className="block text-xs font-medium text-slate-600 mb-1">
-                          Locality / Landmark
+                          Locality / Landmark {!draft.location && <span className="text-amber-600 font-semibold">*</span>}
                         </label>
                         <input
                           type="text"
@@ -848,7 +1202,11 @@ export default function CitizenPortal({
                             setDraft({ ...draft, location: e.target.value })
                           }
                           placeholder="e.g., Vazirabad, Lahan, Ardhapur Town"
-                          className="w-full border border-slate-300 rounded-lg px-3 py-2 text-sm"
+                          className={`w-full border rounded-lg px-3 py-2 text-sm ${
+                            !draft.location
+                              ? "border-amber-400 bg-amber-50/30"
+                              : "border-slate-300"
+                          }`}
                         />
                       </div>
                       <div className="sm:col-span-2">
@@ -1145,13 +1503,45 @@ export default function CitizenPortal({
                     </option>
                   ))}
                 </select>
+
+                <button
+                  type="button"
+                  onClick={() => {
+                    if (voiceReplyEnabled) stopAudioPlayback();
+                    setVoiceReplyEnabled((v) => !v);
+                  }}
+                  title="Toggle spoken voice replies from Saahayak"
+                  className={`inline-flex items-center gap-1 px-2.5 py-1.5 rounded-xl border text-xs font-medium transition ${
+                    voiceReplyEnabled
+                      ? "bg-indigo-50 border-indigo-200 text-indigo-700"
+                      : "bg-white border-slate-200 text-slate-500 hover:bg-slate-100"
+                  }`}
+                >
+                  {voiceReplyEnabled ? (
+                    <Volume2 className="w-3.5 h-3.5" />
+                  ) : (
+                    <VolumeX className="w-3.5 h-3.5" />
+                  )}
+                  <span className="hidden sm:inline">
+                    {voiceReplyEnabled ? "Voice On" : "Voice Off"}
+                  </span>
+                </button>
               </div>
 
               <div className="flex items-center gap-2">
+                {listening && (
+                  <span className="text-[11px] font-medium text-rose-600 animate-pulse hidden sm:inline">
+                    Recording... click mic to send
+                  </span>
+                )}
                 <button
                   type="button"
                   onClick={handleToggleSpeech}
-                  title={`Voice input (${speechLang})`}
+                  title={
+                    listening
+                      ? "Stop recording and send voice message"
+                      : `Speak using browser default mic (${speechLang})`
+                  }
                   className={`p-2 rounded-xl border transition ${
                     listening
                       ? "bg-rose-600 text-white border-rose-600 animate-pulse"
@@ -1261,6 +1651,42 @@ function TicketSummaryCard({
           </p>
         )}
       </div>
+
+      {extraResult?.action_result?.notifications && (
+        <div className="rounded-xl bg-emerald-50/80 border border-emerald-200 p-3.5 space-y-2 text-xs text-emerald-950">
+          <div className="font-semibold flex items-center gap-1.5 text-emerald-800">
+            <CheckCircle2 className="w-4 h-4 text-emerald-600" />
+            Email &amp; SMS Confirmation Dispatched
+          </div>
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+            {extraResult.action_result.notifications.email && (
+              <div className="bg-white rounded-lg border border-emerald-200/80 p-2.5 space-y-1">
+                <div className="flex items-center gap-1.5 font-semibold text-slate-800">
+                  <Mail className="w-3.5 h-3.5 text-indigo-600" />
+                  <span>Email ({extraResult.action_result.notifications.email.to})</span>
+                </div>
+                <div className="text-[11px] font-medium text-slate-700">
+                  {extraResult.action_result.notifications.email.subject}
+                </div>
+                <p className="text-[11px] text-slate-600 whitespace-pre-line line-clamp-4">
+                  {extraResult.action_result.notifications.email.message}
+                </p>
+              </div>
+            )}
+            {extraResult.action_result.notifications.sms && (
+              <div className="bg-white rounded-lg border border-emerald-200/80 p-2.5 space-y-1">
+                <div className="flex items-center gap-1.5 font-semibold text-slate-800">
+                  <Phone className="w-3.5 h-3.5 text-emerald-600" />
+                  <span>SMS ({extraResult.action_result.notifications.sms.to})</span>
+                </div>
+                <p className="text-[11px] text-slate-600 leading-relaxed">
+                  {extraResult.action_result.notifications.sms.message}
+                </p>
+              </div>
+            )}
+          </div>
+        </div>
+      )}
 
       {ticket.resolution_text && (
         <div className="p-3 rounded-xl bg-emerald-50 border border-emerald-200 text-xs text-emerald-900">
