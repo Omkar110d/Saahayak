@@ -33,6 +33,187 @@ const SPEECH_LANGS = [
   { code: "en-IN", label: "English" },
 ];
 
+function getConfirmationLocale(langCode) {
+  const raw = String(langCode || "en").toLowerCase();
+  const key = raw.startsWith("mr")
+    ? "mr"
+    : raw.startsWith("hi") || raw === "hinglish"
+    ? "hi"
+    : "en";
+
+  if (key === "mr") {
+    return {
+      key: "mr",
+      badge: "Citizen Pre-Submission Confirmation / तक्रार सबमिट करण्यापूर्वी पुष्टी",
+      title: "Review & Edit Details Before Creating Ticket / तक्रार नोंदवण्यापूर्वी तपशील तपासा",
+      subtitle:
+        "Edit any field below or speak in chat to update automatically. / खालील माहिती बदला किंवा चॅटमध्ये बोलून अद्ययावत करा.",
+      langTag: "Lang / भाषा",
+      confTag: "Confidence / विश्वासार्हता",
+      sensitiveTitle:
+        "Sensitive / Identity-Protected Category Detected / संवेदनशील व ओळख-गोपनीय तक्रार:",
+      sensitiveBody:
+        "Your name and contact will be masked in the officer queue, and auto-closure is blocked. / तुमचे नाव व संपर्क अधिकारी यादीत गुप्त ठेवले जातील आणि तक्रार आपोआप बंद होणार नाही.",
+      missingTitle:
+        "Details Still Missing (Speak via Mic or Enter Below) / राहिलेला तपशील (माइकने बोला किंवा खाली भरा):",
+      missingTaluka:
+        "Which taluka in Nanded district is affected? / नांदेड जिल्ह्यातील कोणता तालुका प्रभावित आहे?",
+      missingLocation:
+        "Please add nearest locality or landmark. / कृपया जवळचा परिसर किंवा खूण (Landmark) भरा.",
+      missingCategory:
+        "Clarify or select the specific civic category. / कृपया नेमका तक्रार प्रकार निवडा.",
+      citizenName: "Citizen Name / नागरिकाचे नाव",
+      phone: "Phone Number (SMS updates) / मोबाईल नंबर (SMS अपडेटसाठी)",
+      email: "Email Address (Confirmation) / ईमेल पत्ता (ईमेल पुष्टीसाठी)",
+      category: "Category / तक्रार प्रकार",
+      urgency: "Urgency / तातडी",
+      taluka: "Taluka / तालुका",
+      selectTaluka: "Select Taluka... / तालुका निवडा...",
+      locality: "Locality / Landmark (English) / परिसर / खूण (इंग्रजी)",
+      localityLocal: "Locality in Marathi / मराठी परिसर / खूण",
+      localityPlaceholder: "e.g., Vazirabad, Near Bus Stand",
+      summary: "Normalized Summary (English) / तक्रारीचा सारांश (इंग्रजी)",
+      summaryLocal: "Summary in Marathi / मराठी सारांश",
+      urgencyLabels: {
+        CRITICAL: "CRITICAL / अतितातडीचे",
+        HIGH: "HIGH / उच्च",
+        MEDIUM: "MEDIUM / मध्यम",
+        LOW: "LOW / सामान्य",
+      },
+      photoTitle: "Real Photo Verification / छायाचित्र पडताळणी (फोटो)",
+      photoVerified: "ADVISORY MATCH / जुळणारा फोटो",
+      photoRecommended: "RECOMMENDED / शिफारस",
+      photoOptional: "OPTIONAL / ऐच्छिक",
+      reverify: "Re-verify / पुन्हा तपासा",
+      uploadPhoto: "Upload Real Photo / खरा फोटो अपलोड करा",
+      replacePhoto: "Replace Photo / फोटो बदला",
+      photoHintPrefix: "Recommended visual evidence / शिफारस केलेला पुरावा:",
+      photoAdvisoryNote:
+        "Photo check is advisory only — complaints are never rejected and unverified photos go to Human Review. / फोटो तपासणी केवळ मार्गदर्शनासाठी आहे — तक्रार कधीही नाकारली जात नाही.",
+      photoChecking: "Checking photo authenticity and issue match... / फोटो तपासला जात आहे...",
+      photoMatchLabel: "AI Recommendation: Photo Matches / AI मत: फोटो समस्येशी जुळतो",
+      photoMismatchLabel:
+        "AI Recommendation: Uncertain / Mismatch (Human Review) / AI मत: अनिश्चित (मानवी पुनरावलोकन)",
+      cancel: "Cancel / रद्द करा",
+      submit: "Confirm & Submit Grievance / तक्रार निश्चित करून सबमिट करा",
+      submitting: "Running Agent Pipeline... / तक्रार पाठवली जात आहे...",
+    };
+  }
+
+  if (key === "hi") {
+    return {
+      key: "hi",
+      badge: "Citizen Pre-Submission Confirmation / शिकायत दर्ज करने से पहले पुष्टि",
+      title: "Review & Edit Details Before Creating Ticket / टिकट बनाने से पहले विवरण जांचें",
+      subtitle:
+        "Edit any field below or speak in chat to update automatically. / नीचे कोई भी विवरण बदलें या चैट में बोलकर जोड़ें।",
+      langTag: "Lang / भाषा",
+      confTag: "Confidence / सटीकता",
+      sensitiveTitle:
+        "Sensitive / Identity-Protected Category Detected / संवेदनशील व गोपनीय श्रेणी:",
+      sensitiveBody:
+        "Your name and contact will be masked in the officer queue, and auto-closure is blocked. / आपका नाम और संपर्क अधिकारी सूची में गोपनीय रखा जाएगा और शिकायत स्वतः बंद नहीं होगी।",
+      missingTitle:
+        "Details Still Missing (Speak via Mic or Enter Below) / शेष विवरण (माइक से बोलें या नीचे भरें):",
+      missingTaluka:
+        "Which taluka in Nanded district is affected? / नांदेड़ जिले का कौन सा तालुका प्रभावित है?",
+      missingLocation:
+        "Please add nearest locality or landmark. / कृपया नजदीकी क्षेत्र या लैंडमार्क दर्ज करें।",
+      missingCategory:
+        "Clarify or select the specific civic category. / कृपया सही शिकायत श्रेणी चुनें।",
+      citizenName: "Citizen Name / नागरिक का नाम",
+      phone: "Phone Number (SMS updates) / मोबाइल नंबर (SMS अपडेट के लिए)",
+      email: "Email Address (Confirmation) / ईमेल पता (ईमेल पुष्टि के लिए)",
+      category: "Category / शिकायत श्रेणी",
+      urgency: "Urgency / तात्कालिकता",
+      taluka: "Taluka / तालुका",
+      selectTaluka: "Select Taluka... / तालुका चुनें...",
+      locality: "Locality / Landmark (English) / क्षेत्र / स्थान (अंग्रेजी)",
+      localityLocal: "Locality in Hindi / हिंदी क्षेत्र / स्थान",
+      localityPlaceholder: "e.g., Vazirabad, Near Bus Stand",
+      summary: "Normalized Summary (English) / शिकायत का सारांश (अंग्रेजी)",
+      summaryLocal: "Summary in Hindi / हिंदी सारांश",
+      urgencyLabels: {
+        CRITICAL: "CRITICAL / अति-गंभीर",
+        HIGH: "HIGH / उच्च",
+        MEDIUM: "MEDIUM / मध्यम",
+        LOW: "LOW / सामान्य",
+      },
+      photoTitle: "Real Photo Verification / फोटो सत्यापन",
+      photoVerified: "ADVISORY MATCH / फोटो मेल खाता है",
+      photoRecommended: "RECOMMENDED / अनुशंसित",
+      photoOptional: "OPTIONAL / वैकल्पिक",
+      reverify: "Re-verify / पुनः जांचें",
+      uploadPhoto: "Upload Real Photo / असली फोटो अपलोड करें",
+      replacePhoto: "Replace Photo / फोटो बदलें",
+      photoHintPrefix: "Recommended visual evidence / अनुशंसित फोटो प्रमाण:",
+      photoAdvisoryNote:
+        "Photo check is advisory only — complaints are never rejected and unverified photos go to Human Review. / फोटो जांच केवल सुझाव के लिए है — शिकायत कभी अस्वीकार नहीं होती।",
+      photoChecking: "Checking photo authenticity and issue match... / फोटो की जांच हो रही है...",
+      photoMatchLabel: "AI Recommendation: Photo Matches / AI सुझाव: फोटो मेल खाता है",
+      photoMismatchLabel:
+        "AI Recommendation: Uncertain / Mismatch (Human Review) / AI सुझाव: अनिश्चित (अधिकारी समीक्षा)",
+      cancel: "Cancel / रद्द करें",
+      submit: "Confirm & Submit Grievance / शिकायत पुष्टि कर सबमिट करें",
+      submitting: "Running Agent Pipeline... / शिकायत भेजी जा रही है...",
+    };
+  }
+
+  return {
+    key: "en",
+    badge: "Citizen Pre-Submission Confirmation",
+    title: "Review & Edit Details Before Creating Ticket",
+    subtitle:
+      "Edit any field below yourself, or speak / type missing details in chat and I will add them here automatically.",
+    langTag: "Lang",
+    confTag: "Confidence",
+    sensitiveTitle: "Sensitive / Identity-Protected Category Detected:",
+    sensitiveBody:
+      "Your name and contact will be masked in the officer queue, and auto-closure is blocked by the Policy Gate.",
+    missingTitle: "Details Still Missing (Speak via Mic or Enter Manually Below):",
+    missingTaluka:
+      "Which taluka in Nanded district is affected (select below or speak it in chat)?",
+    missingLocation:
+      "Please add the nearest locality, ward, or landmark (type below or speak it in chat).",
+    missingCategory: "Clarify the specific civic issue or select the right category below.",
+    citizenName: "Citizen Name",
+    phone: "Phone Number (for SMS updates)",
+    email: "Email Address (for Email confirmation)",
+    category: "Category",
+    urgency: "Urgency",
+    taluka: "Taluka",
+    selectTaluka: "Select Taluka...",
+    locality: "Locality / Landmark",
+    localityLocal: "",
+    localityPlaceholder: "e.g., Vazirabad, Lahan, Ardhapur Town",
+    summary: "Normalized Summary",
+    summaryLocal: "",
+    urgencyLabels: {
+      CRITICAL: "CRITICAL",
+      HIGH: "HIGH",
+      MEDIUM: "MEDIUM",
+      LOW: "LOW",
+    },
+    photoTitle: "Real Photo Verification",
+    photoVerified: "ADVISORY MATCH",
+    photoRecommended: "RECOMMENDED",
+    photoOptional: "OPTIONAL",
+    reverify: "Re-verify",
+    uploadPhoto: "Upload Real Photo",
+    replacePhoto: "Replace Photo",
+    photoHintPrefix: "Recommended visual evidence:",
+    photoAdvisoryNote:
+      "Photo verification is advisory only — complaints are never rejected if no photo is uploaded or if AI flags uncertainty (routed to Human Review).",
+    photoChecking: "Checking photo authenticity and issue match...",
+    photoMatchLabel: "AI Recommendation: Photo Matches",
+    photoMismatchLabel:
+      "AI Recommendation: Uncertain / Mismatch (Routed to Human Review)",
+    cancel: "Cancel",
+    submit: "Confirm & Submit Grievance",
+    submitting: "Running Agent Pipeline...",
+  };
+}
+
 export default function CitizenPortal({
   user,
   metadata,
@@ -1012,26 +1193,29 @@ export default function CitizenPortal({
                 )}
 
                 {/* Inline Pre-Submission Confirmation Card */}
-                {draft && (
+                {draft && (() => {
+                  const t = getConfirmationLocale(draft.language);
+                  const isBilingual = t.key !== "en";
+                  return (
                   <div className="bg-white rounded-2xl border-2 border-indigo-200 shadow-sm p-5 space-y-4">
                     <div className="flex flex-wrap items-start justify-between gap-3">
                       <div>
                         <span className="inline-flex items-center gap-1 text-xs font-semibold uppercase tracking-wide text-indigo-700 bg-indigo-50 px-2.5 py-1 rounded-full">
-                          Citizen Pre-Submission Confirmation
+                          {t.badge}
                         </span>
                         <h3 className="text-base font-semibold text-slate-900 mt-1.5">
-                          Review &amp; Edit Details Before Creating Ticket
+                          {t.title}
                         </h3>
                         <p className="text-xs text-slate-500 mt-0.5">
-                          Edit any field below yourself, or speak / type missing details in chat and I will add them here automatically.
+                          {t.subtitle}
                         </p>
                       </div>
                       <div className="flex items-center gap-2 text-xs">
                         <span className="px-2 py-1 rounded-md bg-slate-100 text-slate-700 font-medium">
-                          Lang: {draft.language}
+                          {t.langTag}: {draft.language}
                         </span>
                         <span className="px-2 py-1 rounded-md bg-slate-100 text-slate-700 font-medium">
-                          Confidence: {(draft.confidence * 100).toFixed(0)}%
+                          {t.confTag}: {(draft.confidence * 100).toFixed(0)}%
                         </span>
                       </div>
                     </div>
@@ -1041,10 +1225,9 @@ export default function CitizenPortal({
                         <Lock className="w-4 h-4 shrink-0 mt-0.5 text-rose-600" />
                         <div>
                           <span className="font-semibold">
-                            Sensitive / Identity-Protected Category Detected:
+                            {t.sensitiveTitle}
                           </span>{" "}
-                          Your name and contact will be masked in the officer queue, and
-                          auto-closure is blocked by the Policy Gate.
+                          {t.sensitiveBody}
                         </div>
                       </div>
                     )}
@@ -1052,26 +1235,20 @@ export default function CitizenPortal({
                     {(() => {
                       const liveMissing = [];
                       if (!String(draft.taluka || "").trim()) {
-                        liveMissing.push(
-                          "Which taluka in Nanded district is affected (select below or speak it in chat)?"
-                        );
+                        liveMissing.push(t.missingTaluka);
                       }
                       if (!String(draft.location || "").trim()) {
-                        liveMissing.push(
-                          "Please add the nearest locality, ward, or landmark (type below or speak it in chat)."
-                        );
+                        liveMissing.push(t.missingLocation);
                       }
                       if (draft.category_id === "C028") {
-                        liveMissing.push(
-                          "Clarify the specific civic issue or select the right category below."
-                        );
+                        liveMissing.push(t.missingCategory);
                       }
                       return (
                         liveMissing.length > 0 && (
                           <div className="p-3 rounded-xl bg-amber-50 border border-amber-200 text-xs text-amber-900 space-y-1">
                             <div className="font-semibold flex items-center gap-1.5">
                               <AlertTriangle className="w-4 h-4 text-amber-600" />
-                              Details Still Missing (Speak via Mic or Enter Manually Below):
+                              {t.missingTitle}
                             </div>
                             <ul className="list-disc pl-5 space-y-0.5">
                               {liveMissing.map((q, idx) => (
@@ -1100,7 +1277,7 @@ export default function CitizenPortal({
                     <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-sm">
                       <div>
                         <label className="block text-xs font-medium text-slate-600 mb-1">
-                          Citizen Name
+                          {t.citizenName}
                         </label>
                         <input
                           type="text"
@@ -1111,7 +1288,7 @@ export default function CitizenPortal({
                       </div>
                       <div>
                         <label className="block text-xs font-medium text-slate-600 mb-1">
-                          Phone Number (for SMS updates)
+                          {t.phone}
                         </label>
                         <input
                           type="text"
@@ -1123,7 +1300,7 @@ export default function CitizenPortal({
                       </div>
                       <div className="sm:col-span-2">
                         <label className="block text-xs font-medium text-slate-600 mb-1">
-                          Email Address (for Email confirmation)
+                          {t.email}
                         </label>
                         <input
                           type="email"
@@ -1135,7 +1312,7 @@ export default function CitizenPortal({
                       </div>
                       <div>
                         <label className="block text-xs font-medium text-slate-600 mb-1">
-                          Category
+                          {t.category}
                         </label>
                         <select
                           value={draft.category_id}
@@ -1161,7 +1338,7 @@ export default function CitizenPortal({
                       </div>
                       <div>
                         <label className="block text-xs font-medium text-slate-600 mb-1">
-                          Urgency
+                          {t.urgency}
                         </label>
                         <select
                           value={draft.urgency}
@@ -1172,14 +1349,14 @@ export default function CitizenPortal({
                         >
                           {["CRITICAL", "HIGH", "MEDIUM", "LOW"].map((u) => (
                             <option key={u} value={u}>
-                              {u}
+                              {t.urgencyLabels[u] || u}
                             </option>
                           ))}
                         </select>
                       </div>
                       <div>
                         <label className="block text-xs font-medium text-slate-600 mb-1">
-                          Taluka {!draft.taluka && <span className="text-amber-600 font-semibold">*</span>}
+                          {t.taluka} {!draft.taluka && <span className="text-amber-600 font-semibold">*</span>}
                         </label>
                         <select
                           value={draft.taluka || ""}
@@ -1192,17 +1369,17 @@ export default function CitizenPortal({
                               : "border-slate-300"
                           }`}
                         >
-                          <option value="">Select Taluka...</option>
-                          {talukas.map((t) => (
-                            <option key={t} value={t}>
-                              {t}
+                          <option value="">{t.selectTaluka}</option>
+                          {talukas.map((tal) => (
+                            <option key={tal} value={tal}>
+                              {tal}
                             </option>
                           ))}
                         </select>
                       </div>
                       <div>
                         <label className="block text-xs font-medium text-slate-600 mb-1">
-                          Locality / Landmark {!draft.location && <span className="text-amber-600 font-semibold">*</span>}
+                          {t.locality} {!draft.location && <span className="text-amber-600 font-semibold">*</span>}
                         </label>
                         <input
                           type="text"
@@ -1210,17 +1387,23 @@ export default function CitizenPortal({
                           onChange={(e) =>
                             setDraft({ ...draft, location: e.target.value })
                           }
-                          placeholder="e.g., Vazirabad, Lahan, Ardhapur Town"
+                          placeholder={t.localityPlaceholder}
                           className={`w-full border rounded-lg px-3 py-2 text-sm ${
                             !draft.location
                               ? "border-amber-400 bg-amber-50/30"
                               : "border-slate-300"
                           }`}
                         />
+                        {isBilingual && draft.location_local && (
+                          <div className="mt-1.5 text-xs text-indigo-800 bg-indigo-50/70 border border-indigo-200/80 rounded-lg px-2.5 py-1.5">
+                            <span className="font-semibold">{t.localityLocal}:</span>{" "}
+                            {draft.location_local}
+                          </div>
+                        )}
                       </div>
                       <div className="sm:col-span-2">
                         <label className="block text-xs font-medium text-slate-600 mb-1">
-                          Normalized Summary
+                          {t.summary}
                         </label>
                         <textarea
                           rows={2}
@@ -1230,10 +1413,18 @@ export default function CitizenPortal({
                           }
                           className="w-full border border-slate-300 rounded-lg px-3 py-2 text-sm"
                         />
+                        {isBilingual && (draft.description_local || draft.spoken_transcript) && (
+                          <div className="mt-2 rounded-lg border border-indigo-200/80 bg-indigo-50/60 px-3 py-2 text-xs text-slate-800">
+                            <div className="font-semibold text-indigo-800 mb-0.5">
+                              {t.summaryLocal}:
+                            </div>
+                            <div>{draft.description_local || draft.spoken_transcript}</div>
+                          </div>
+                        )}
                       </div>
                     </div>
 
-                    {/* Mandatory Photo Verification Gate for Physical Issues */}
+                    {/* Photo Verification Recommendation Box */}
                     {(() => {
                       const imgRequired =
                         (metadata?.image_required_categories || []).includes(
@@ -1260,7 +1451,7 @@ export default function CitizenPortal({
                           <div className="flex flex-wrap items-center justify-between gap-2">
                             <div className="flex items-center gap-2 font-semibold text-slate-800">
                               <ImageIcon className="w-4 h-4 text-indigo-600" />
-                              <span>Real Photo Verification</span>
+                              <span>{t.photoTitle}</span>
                               <span
                                 className={`px-2 py-0.5 rounded-full text-[10px] font-bold ${
                                   isVerified
@@ -1271,10 +1462,10 @@ export default function CitizenPortal({
                                 }`}
                               >
                                 {isVerified
-                                  ? "ADVISORY MATCH"
+                                  ? t.photoVerified
                                   : imgRequired
-                                  ? "RECOMMENDED"
-                                  : "OPTIONAL"}
+                                  ? t.photoRecommended
+                                  : t.photoOptional}
                               </span>
                             </div>
 
@@ -1299,7 +1490,7 @@ export default function CitizenPortal({
                                   }
                                   className="px-2.5 py-1 rounded-lg border border-slate-300 bg-white hover:bg-slate-50 text-slate-700 font-medium disabled:opacity-50"
                                 >
-                                  Re-verify
+                                  {t.reverify}
                                 </button>
                               )}
                               <button
@@ -1312,7 +1503,7 @@ export default function CitizenPortal({
                               >
                                 <ImageIcon className="w-3.5 h-3.5" />
                                 <span>
-                                  {draftImage ? "Replace Photo" : "Upload Real Photo"}
+                                  {draftImage ? t.replacePhoto : t.uploadPhoto}
                                 </span>
                               </button>
                             </div>
@@ -1320,7 +1511,7 @@ export default function CitizenPortal({
 
                           {imgRequired && expectedHint && (
                             <p className="text-slate-600">
-                              Recommended visual evidence: <strong>{expectedHint}</strong>. Photo verification is advisory only — complaints are never rejected if no photo is uploaded or if AI flags uncertainty (routed to Human Review).
+                              {t.photoHintPrefix} <strong>{expectedHint}</strong>. {t.photoAdvisoryNote}
                             </p>
                           )}
 
@@ -1337,7 +1528,7 @@ export default function CitizenPortal({
                                 </div>
                                 {isVerifying && (
                                   <div className="text-indigo-700 font-medium">
-                                    Checking photo authenticity and issue match...
+                                    {t.photoChecking}
                                   </div>
                                 )}
                                 {vr && !isVerifying && (
@@ -1350,10 +1541,10 @@ export default function CitizenPortal({
                                   >
                                     <div className="font-semibold">
                                       {vr.verified
-                                        ? `AI Recommendation: Photo Matches (${((vr.confidence || 0) * 100).toFixed(0)}%)`
-                                        : "AI Recommendation: Uncertain / Mismatch (Routed to Human Review)"}
+                                        ? `${t.photoMatchLabel} (${((vr.confidence || 0) * 100).toFixed(0)}%)`
+                                        : t.photoMismatchLabel}
                                       {vr.detected_subject
-                                        ? ` — Detected: ${vr.detected_subject}`
+                                        ? ` — ${vr.detected_subject}`
                                         : ""}
                                     </div>
                                     <div>{vr.reason}</div>
@@ -1375,7 +1566,7 @@ export default function CitizenPortal({
                         }}
                         className="px-4 py-2 rounded-xl border border-slate-300 text-sm text-slate-700 hover:bg-slate-50"
                       >
-                        Cancel
+                        {t.cancel}
                       </button>
                       <button
                         type="button"
@@ -1385,14 +1576,13 @@ export default function CitizenPortal({
                       >
                         <CheckCircle2 className="w-4 h-4" />
                         <span>
-                          {submitting
-                            ? "Running Agent Pipeline..."
-                            : "Confirm & Submit Grievance"}
+                          {submitting ? t.submitting : t.submit}
                         </span>
                       </button>
                     </div>
                   </div>
-                )}
+                  );
+                })()}
 
                 {/* Inline Submitted Ticket Result Card */}
                 {activeDisplayedTicket && !draft && (

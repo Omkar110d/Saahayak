@@ -575,9 +575,17 @@ class IntakeDraft(BaseModel):
     description: str = Field(
         description="Concise normalized summary of the grievance written STRICTLY in clear English (translate from Marathi/Hindi/Hinglish into English for the confirmation card)."
     )
+    description_local: str = Field(
+        default="",
+        description="When language is 'mr' or 'hi', write the exact same complaint summary naturally in Marathi ('mr') or Hindi ('hi') Devanagari for bilingual confirmation display. Leave empty for 'en'.",
+    )
     location: str = Field(
         default="",
         description="Specific locality, street, or landmark written in English / Roman script (translate or transliterate from Marathi/Hindi if needed, e.g. 'Near Bus Stand').",
+    )
+    location_local: str = Field(
+        default="",
+        description="When language is 'mr' or 'hi', write the locality / landmark in Marathi ('mr') or Hindi ('hi') Devanagari alongside English location. Leave empty for 'en'.",
     )
     taluka: str = Field(default="", description="Matched taluka name in English from Nanded district")
     citizen_name: str = Field(
@@ -690,23 +698,29 @@ def _lookup_ticket_or_cluster_context(db: Session, text: str) -> str:
 
 
 def _answer_question_offline(
-    db: Session, text: str, categories: list[CategoryMaster]
+    db: Session, text: str, categories: list[CategoryMaster], preferred_lang: str | None = None
 ) -> IntakeDraft | None:
     """Answer citizen questions deterministically using database records when offline."""
     cleaned = (text or "").strip()
     if not cleaned:
         return None
     lowered = cleaned.lower()
-    lang = _detect_language(cleaned)
+    detected = _detect_language(cleaned)
+    lang = preferred_lang if (preferred_lang in {"mr", "hi"} and detected == "en" and not re.search(r"[a-z]{4,}", lowered)) else detected
+    if lang == "hinglish":
+        lang = "hi"
 
     # Direct ticket / incident status lookup always answers regardless of wording
     if re.search(r"\b(?:GRV|INC)-[A-Z0-9-]+\b", cleaned, re.IGNORECASE):
         lookup = _lookup_ticket_or_cluster_context(db, cleaned)
-        reply = (
-            lookup
-            if lookup
-            else "I could not find that Ticket ID or Incident ID. Please double-check the reference number (e.g., GRV-LIVE-...)."
-        )
+        if lookup:
+            reply = lookup
+        elif lang == "mr":
+            reply = "दिलेला तक्रार क्रमांक (Ticket ID / Incident ID) सापडला नाही. कृपया क्रमांक तपासून पुन्हा प्रयत्न करा (उदा. GRV-LIVE-...)."
+        elif lang == "hi":
+            reply = "दिया गया टिकट नंबर (Ticket ID / Incident ID) नहीं मिला। कृपया नंबर जांचकर दोबारा प्रयास करें (उदा. GRV-LIVE-...)."
+        else:
+            reply = "I could not find that Ticket ID or Incident ID. Please double-check the reference number (e.g., GRV-LIVE-...)."
         return IntakeDraft(
             is_complaint=False,
             assistant_reply=reply,
@@ -746,38 +760,68 @@ def _answer_question_offline(
         "कहाँ",
         "कितने",
         "कोण",
+        "कोणते",
         "कसे",
         "काय",
         "किती",
+        "कुठे",
     )
     is_question = any(m in lowered for m in question_markers)
     if not is_question:
         return None
 
     # First check explicit meta-topics about Saahayak, SLAs, departments, privacy, languages, or tracking
-    if any(w in lowered for w in ("taluka", "area", "district", "coverage", "taluke", "तालुका", "तालुके")):
-        reply = (
-            f"Saahayak covers all {len(TALUKA_LIST)} talukas in Nanded district: "
-            + ", ".join(TALUKA_LIST)
-            + "."
-        )
-    elif any(w in lowered for w in ("language", "marathi", "hindi", "english", "hinglish", "voice", "speak", "भाषा")):
-        reply = (
-            "You can write or speak in Marathi (मराठी), Hindi (हिंदी), Hinglish, or English. "
-            "Voice input works via the microphone button or attached audio clips."
-        )
-    elif any(w in lowered for w in ("anonymous", "identity", "privacy", "safe", "confidential", "protect", "गोपनीय", "पहचान", "ओळख")):
-        reply = (
-            "Sensitive grievances (such as women safety, child protection, bribery/corruption, "
-            "or private medical issues) enforce identity protection automatically: personal details "
-            "are redacted (`[REDACTED - IDENTITY PROTECTED]`), and sensitive cases always go to human review — never auto-closed."
-        )
-    elif any(w in lowered for w in ("track", "status", "dispute", "reopen", "ticket", "ट्रैक", "स्टेटस", "तक्रार स्टेटस")):
-        reply = (
-            "You can view every submitted ticket in the Citizen Ticket Tracker sidebar (search by GRV-... ID, "
-            "INC-... cluster, or taluka), or paste a Ticket ID (e.g., GRV-LIVE-...) right here in chat for its live status. "
-            "If you disagree with a resolution, you can also dispute and reopen the ticket."
-        )
+    if any(w in lowered for w in ("taluka", "area", "district", "coverage", "taluke", "तालुका", "तालुके", "जिल्हा", "जिला")):
+        if lang == "mr":
+            reply = f"सहाय्यक नांदेड जिल्ह्यातील सर्व {len(TALUKA_LIST)} तालुक्यांमध्ये कार्यरत आहे: " + ", ".join(TALUKA_LIST) + "."
+        elif lang == "hi":
+            reply = f"सहायक नांदेड़ जिले के सभी {len(TALUKA_LIST)} तालुकों को कवर करता है: " + ", ".join(TALUKA_LIST) + "."
+        else:
+            reply = f"Saahayak covers all {len(TALUKA_LIST)} talukas in Nanded district: " + ", ".join(TALUKA_LIST) + "."
+    elif any(w in lowered for w in ("language", "marathi", "hindi", "english", "hinglish", "voice", "speak", "भाषा", "मराठी", "हिंदी", "बोल")):
+        if lang == "mr":
+            reply = "तुम्ही मराठी, हिंदी, हिंग्लिश किंवा इंग्रजीमध्ये लिहून किंवा माइकद्वारे बोलून तक्रार नोंदवू शकता."
+        elif lang == "hi":
+            reply = "आप मराठी, हिंदी, हिंग्लिश या अंग्रेजी में लिखकर या माइक से बोलकर अपनी शिकायत दर्ज कर सकते हैं।"
+        else:
+            reply = (
+                "You can write or speak in Marathi (मराठी), Hindi (हिंदी), Hinglish, or English. "
+                "Voice input works via the microphone button or attached audio clips."
+            )
+    elif any(w in lowered for w in ("anonymous", "identity", "privacy", "safe", "confidential", "protect", "गोपनीय", "पहचान", "ओळख", "सुरक्षित")):
+        if lang == "mr":
+            reply = (
+                "संवेदनशील तक्रारींमध्ये (उदा. महिला सुरक्षा, बाल संरक्षण, भ्रष्टाचार) तुमचे नाव आणि संपर्क आपोआप गुप्त ठेवले जातात "
+                "आणि अशा तक्रारी मानवी अधिकाऱ्यांच्या पुनरावलोकनाशिवाय बंद केल्या जात नाहीत."
+            )
+        elif lang == "hi":
+            reply = (
+                "संवेदनशील शिकायतों (जैसे महिला सुरक्षा, बाल संरक्षण, भ्रष्टाचार) में आपका नाम और संपर्क अपने आप गोपनीय रखा जाता है "
+                "और ऐसी शिकायतें बिना अधिकारी की समीक्षा के कभी स्वतः बंद नहीं होतीं।"
+            )
+        else:
+            reply = (
+                "Sensitive grievances (such as women safety, child protection, bribery/corruption, "
+                "or private medical issues) enforce identity protection automatically: personal details "
+                "are redacted (`[REDACTED - IDENTITY PROTECTED]`), and sensitive cases always go to human review — never auto-closed."
+            )
+    elif any(w in lowered for w in ("track", "status", "dispute", "reopen", "ticket", "ट्रैक", "स्टेटस", "तक्रार स्टेटस", "स्थिती")):
+        if lang == "mr":
+            reply = (
+                "तुम्ही तुमच्या सर्व तक्रारी डाव्या बाजूच्या Ticket Tracker मध्ये पाहू शकता किंवा थेट तक्रार क्रमांक (GRV-LIVE-...) "
+                "इथे टाकून स्थिती जाणून घेऊ शकता. समाधानावर असमाधानी असल्यास तुम्ही तक्रार पुन्हा उघडू (Dispute) शकता."
+            )
+        elif lang == "hi":
+            reply = (
+                "आप अपनी सभी शिकायतें बाईं ओर Ticket Tracker में देख सकते हैं या सीधे अपना टिकट नंबर (GRV-LIVE-...) "
+                "यहाँ लिखकर स्थिति जान सकते हैं। समाधान से असंतुष्ट होने पर आप शिकायत को फिर से खोल (Dispute) सकते हैं।"
+            )
+        else:
+            reply = (
+                "You can view every submitted ticket in the Citizen Ticket Tracker sidebar (search by GRV-... ID, "
+                "INC-... cluster, or taluka), or paste a Ticket ID (e.g., GRV-LIVE-...) right here in chat for its live status. "
+                "If you disagree with a resolution, you can also dispute and reopen the ticket."
+            )
     elif any(
         w in lowered
         for w in (
@@ -791,9 +835,9 @@ def _answer_question_offline(
             "विभाग",
             "कितने दिन",
             "किती दिवस",
+            "वेळ",
         )
     ):
-        # Check if asking about a specific category keyword
         matched_cat = None
         for cat_id, _urg, keywords in CATEGORY_KEYWORD_RULES:
             if any(_keyword_matches(kw, cleaned, lowered) for kw in keywords):
@@ -801,28 +845,50 @@ def _answer_question_offline(
                 if matched_cat:
                     break
         if matched_cat:
-            reply = (
-                f"{matched_cat.category_id} ({matched_cat.category} — {matched_cat.subcategory}) is handled by "
-                f"{matched_cat.responsible_department} with a configured SLA of {matched_cat.sla_days} day(s)"
-                + (" [Sensitive: mandatory human review]." if matched_cat.sensitive else ".")
-            )
+            if lang == "mr":
+                reply = (
+                    f"{matched_cat.category_id} ({matched_cat.category} — {matched_cat.subcategory}) ही तक्रार "
+                    f"{matched_cat.responsible_department} विभागाकडे {matched_cat.sla_days} दिवसांच्या डेमो SLA सह पाठवली जाते"
+                    + (" [संवेदनशील: मानवी पुनरावलोकन अनिवार्य]." if matched_cat.sensitive else ".")
+                )
+            elif lang == "hi":
+                reply = (
+                    f"{matched_cat.category_id} ({matched_cat.category} — {matched_cat.subcategory}) की शिकायत "
+                    f"{matched_cat.responsible_department} विभाग को {matched_cat.sla_days} दिन के डेमो SLA के साथ भेजी जाती है"
+                    + (" [संवेदनशील: मानवीय समीक्षा अनिवार्य]।" if matched_cat.sensitive else "।")
+                )
+            else:
+                reply = (
+                    f"{matched_cat.category_id} ({matched_cat.category} — {matched_cat.subcategory}) is handled by "
+                    f"{matched_cat.responsible_department} with a configured SLA of {matched_cat.sla_days} day(s)"
+                    + (" [Sensitive: mandatory human review]." if matched_cat.sensitive else ".")
+                )
         else:
             dept_count = db.query(Department).count()
             sample_cats = ", ".join(f"{c.category} ({c.sla_days}d)" for c in categories[:6])
-            reply = (
-                f"Saahayak routes complaints across {len(categories)} grievance categories and {dept_count} Nanded district departments "
-                f"(for example: {sample_cats}, plus health, police liaison, electricity, and sanitation). "
-                "Ask about a specific issue or share your complaint to file a ticket."
-            )
+            if lang == "mr":
+                reply = f"सहाय्यक नांदेड जिल्ह्यातील {len(categories)} प्रकारच्या तक्रारी आणि {dept_count} विभागांशी जोडलेले आहे. कृपया तुमची नेमकी समस्या किंवा प्रश्न सांगा."
+            elif lang == "hi":
+                reply = f"सहायक नांदेड़ जिले की {len(categories)} शिकायत श्रेणियों और {dept_count} विभागों से जुड़ा है। कृपया अपनी समस्या या सवाल बताएं।"
+            else:
+                reply = (
+                    f"Saahayak routes complaints across {len(categories)} grievance categories and {dept_count} Nanded district departments "
+                    f"(for example: {sample_cats}, plus health, police liaison, electricity, and sanitation). "
+                    "Ask about a specific issue or share your complaint to file a ticket."
+                )
     else:
-        # Could be a complaint phrased as a question (e.g. "Why is water not coming in Ardhapur?")
         for _cat_id, _urg, keywords in CATEGORY_KEYWORD_RULES:
             if any(_keyword_matches(kw, cleaned, lowered) for kw in keywords):
                 return None
-        reply = (
-            "I can answer questions about categories, SLAs, Nanded talukas, identity protection, "
-            "or live ticket status (paste a GRV-... ID), or help you file a new civic grievance—just describe the issue and your taluka."
-        )
+        if lang == "mr":
+            reply = "मी तुम्हाला तक्रार प्रकार, SLA, नांदेड तालुके, गोपनीयता किंवा तक्रारीची स्थिती (GRV-... आयडी) याबद्दल मदत करू शकतो, किंवा नवीन तक्रार नोंदवण्यासाठी समस्या व तालुका सांगा."
+        elif lang == "hi":
+            reply = "मैं आपको शिकायत श्रेणियों, SLA, नांदेड़ तालुकों, गोपनीयता या टिकट स्थिति (GRV-... नंबर) में मदद कर सकता हूँ, या नई शिकायत दर्ज करने के लिए समस्या व तालुका बताएं।"
+        else:
+            reply = (
+                "I can answer questions about categories, SLAs, Nanded talukas, identity protection, "
+                "or live ticket status (paste a GRV-... ID), or help you file a new civic grievance—just describe the issue and your taluka."
+            )
 
     return IntakeDraft(
         is_complaint=False,
@@ -865,21 +931,60 @@ def _detect_language(text: str) -> str:
     if re.search(r"[\u0900-\u097F]", text):
         marathi_markers = (
             "आहे",
+            "आहेत",
             "नाही",
+            "नाहीत",
             "येथे",
             "माझ्या",
+            "आमच्या",
             "रस्ता",
             "पाणी",
             "खड्डा",
+            "खड्डे",
             "कचरा",
             "कृपया",
             "तात्काळ",
             "पासून",
+            "दिवसांपासून",
             "मध्ये",
             "शाळा",
             "गाव",
+            "गटार",
+            "नाला",
+            "तक्रार",
+            "दिवा",
+            "वीज",
+            "तालुका",
+            "तालुक्यात",
+            "जवळ",
+            "झाले",
+            "होत",
+            "करा",
+            "किती",
+            "कसे",
+            "कोणते",
         )
-        if any(tok in text for tok in marathi_markers):
+        hindi_only_markers = (
+            " है",
+            " हैं",
+            "नहीं है",
+            "रहा है",
+            "रही है",
+            "मेरा ",
+            "हमारे ",
+            "मेरे ",
+            "सड़क",
+            "गड्ढे",
+            "बिजली",
+            "शिकायत",
+            "कृपया ",
+            "कितने",
+            "कैसे",
+            "क्या ",
+        )
+        mr_hits = sum(1 for tok in marathi_markers if tok in text)
+        hi_hits = sum(1 for tok in hindi_only_markers if tok in text)
+        if mr_hits > hi_hits or any(tok in text for tok in ("आहे", "आहेत", "पासून", "दिवसांपासून", "माझ्या", "आमच्या", "तालुक्यात", "तक्रार", "झाले", "खड्डा")):
             return "mr"
         return "hi"
 
@@ -906,6 +1011,41 @@ def _detect_language(text: str) -> str:
     if any(re.search(rf"\b{tok}\b", lowered) for tok in hinglish_markers):
         return "hinglish"
     return "en"
+
+
+def _resolve_sticky_language(
+    current_draft: dict[str, Any] | None,
+    raw_input: str,
+    conversation_history: list[dict[str, str]] | None = None,
+) -> str | None:
+    """Keep active Marathi/Hindi session sticky when user adds short English place names/details."""
+    prev_lang = None
+    if current_draft and current_draft.get("language"):
+        prev_lang = str(current_draft.get("language")).strip().lower()
+    elif conversation_history:
+        for turn in reversed(conversation_history[-6:]):
+            txt = str(turn.get("text") or "").strip()
+            if txt and turn.get("role") == "user":
+                cand = _detect_language(txt)
+                if cand in {"mr", "hi"}:
+                    prev_lang = cand
+                    break
+    if prev_lang == "hinglish":
+        prev_lang = "hi"
+    if prev_lang not in {"mr", "hi"}:
+        return None
+
+    clean = (raw_input or "").strip()
+    if not clean or clean == "🎤 Voice message":
+        return prev_lang
+    detected = _detect_language(clean)
+    if detected in {"mr", "hi"}:
+        return detected
+    # Keep sticky mr/hi if latest reply is short or mostly place/taluka/location text
+    words = re.findall(r"[A-Za-z]+", clean)
+    if len(words) <= 5:
+        return prev_lang
+    return None
 
 
 DEVANAGARI_TALUKA_MAP = {
@@ -1257,7 +1397,9 @@ def _deterministic_fallback(
         language=language,
         category_id=matched_cat_id,
         description=description,
+        description_local=(text if (language in {"mr", "hi"} and re.search(r"[\u0900-\u097F]", text)) else ""),
         location=location,
+        location_local="",
         taluka=taluka,
         urgency=matched_urgency,
         sentiment=sentiment,
@@ -1326,6 +1468,14 @@ def _merge_with_current_draft(
     else:
         merged_desc = new_desc or prev_desc
 
+    prev_desc_local = str(current_draft.get("description_local") or "").strip()
+    new_desc_local = (new_draft.description_local or "").strip()
+    merged_desc_local = new_desc_local or prev_desc_local
+
+    prev_loc_local = str(current_draft.get("location_local") or "").strip()
+    new_loc_local = (new_draft.location_local or "").strip()
+    merged_loc_local = new_loc_local or prev_loc_local
+
     prev_urg = str(current_draft.get("urgency") or "MEDIUM")
     urg_rank = {"LOW": 1, "MEDIUM": 2, "HIGH": 3, "CRITICAL": 4}
     lowered_new = (new_text or "").lower()
@@ -1342,7 +1492,11 @@ def _merge_with_current_draft(
             else prev_urg
         )
 
-    lang = new_draft.language or str(current_draft.get("language") or "en")
+    prev_lang = str(current_draft.get("language") or "en").strip().lower()
+    if prev_lang == "hinglish":
+        prev_lang = "hi"
+    sticky_lang = _resolve_sticky_language(current_draft, new_text)
+    lang = sticky_lang or (new_draft.language if new_draft.language != "hinglish" else "hi") or prev_lang or "en"
     missing: list[str] = []
     if not merged_taluka:
         missing.append(
@@ -1409,7 +1563,9 @@ def _merge_with_current_draft(
         assistant_reply=reply,
         category_id=merged_cat,
         description=merged_desc,
+        description_local=merged_desc_local,
         location=merged_location,
+        location_local=merged_loc_local,
         taluka=merged_taluka,
         citizen_name=merged_name,
         citizen_contact=merged_contact,
@@ -1448,6 +1604,7 @@ def extract_intake_draft(
 
     ticket_lookup_context = _lookup_ticket_or_cluster_context(db, raw_input or "")
     effective_fallback_text = _merge_unsubmitted_context(raw_input, conversation_history)
+    sticky_lang = _resolve_sticky_language(current_draft, raw_input, conversation_history)
 
     api_key = (os.getenv("GEMINI_API_KEY") or "").strip()
     if api_key and not api_key.startswith("your_"):
@@ -1474,8 +1631,14 @@ def extract_intake_draft(
             draft_block = (
                 "Current open confirmation card draft (citizen may be speaking/typing missing details like taluka, locality, urgency, name, contact, or extra description):\n"
                 f"{json.dumps(current_draft, ensure_ascii=False)}\n"
-                "CRITICAL MERGE RULE: Keep existing valid details from the open draft, UPDATE any newly supplied details, write the updated confirmation card fields (description, location, taluka, citizen_name) strictly in clean English (translating/transliterating from Marathi/Hindi if needed), keep is_complaint=true unless they explicitly ask a general FAQ question, and remove answered items from missing_details.\n\n"
+                "CRITICAL MERGE RULE: Keep existing valid details from the open draft, UPDATE any newly supplied details, keep `description`, `location`, `taluka`, `citizen_name` in clean English AND populate/update `description_local` & `location_local` in Marathi ('mr') or Hindi ('hi') when active language is 'mr' or 'hi', keep is_complaint=true unless they explicitly ask a general FAQ question, and remove answered items from missing_details.\n\n"
             )
+
+        sticky_hint = (
+            f"STICKY CONVERSATION LANGUAGE: The active conversation language is '{sticky_lang}'. Keep `language='{sticky_lang}'` and keep `assistant_reply`, `description_local`, `location_local`, and `missing_details` in that same language unless the user writes a full multi-sentence turn in a clearly different language.\n\n"
+            if sticky_lang
+            else ""
+        )
 
         ticket_block = (
             f"Live database lookup for IDs mentioned:\n{ticket_lookup_context}\n\n"
@@ -1489,12 +1652,15 @@ def extract_intake_draft(
             "You understand Marathi (mr), Hindi (hi), Hinglish, and English in both text and spoken audio.\n"
             "CRITICAL LANGUAGE SPLIT RULE:\n"
             "1) CHAT & VOICE FIELDS (`spoken_transcript`, `assistant_reply`, `missing_details`): Match the citizen's language FIRST:\n"
-            "   * English speaker/text -> language='en'. Write `assistant_reply` and `missing_details` ONLY in English.\n"
+            "   * English speaker/text -> language='en'. Write `assistant_reply` and `missing_details` ONLY in English, and leave `description_local` and `location_local` empty ''.\n"
             "   * Hindi speaker/text ('में', 'है', 'हैं', 'की', 'का', 'के', 'नहीं', 'रहा', 'रही', 'दिनों से', 'बंद है') -> language='hi'. Write `spoken_transcript`, `assistant_reply`, and `missing_details` ONLY in Hindi Devanagari. NEVER mix Marathi words like 'आहे', 'तालुक्यात', 'पासून', 'पाण्याची' into Hindi!\n"
             "   * Marathi speaker/text ('आहे', 'नाही', 'पासून', 'येथे', 'माझ्या', 'झाले', 'करा') -> language='mr'. Write `spoken_transcript`, `assistant_reply`, and `missing_details` ONLY in Marathi Devanagari.\n"
-            "2) CONFIRMATION CARD FIELDS (`description`, `location`, `taluka`, `citizen_name`): ALWAYS write ALL of these strictly in clean English (translate Marathi/Hindi summaries & landmarks to English, and transliterate names like 'ओमकार' -> 'Omkar', 'बस स्टँड जवळ' -> 'Near Bus Stand').\n"
+            "2) BILINGUAL CONFIRMATION CARD FIELDS:\n"
+            "   * `description`, `location`, `taluka`, `citizen_name`: ALWAYS write ALL of these in clean English (translate Marathi/Hindi summaries & landmarks to English, e.g. 'बस स्टँड जवळ' -> 'Near Bus Stand', transliterate names like 'ओमकार' -> 'Omkar').\n"
+            "   * `description_local`, `location_local`: When `language` is 'mr' or 'hi', ALSO write the natural Marathi ('mr') or Hindi ('hi') Devanagari translation/form of `description` in `description_local` and `location` in `location_local` so the citizen confirmation box displays both English & Marathi/Hindi side-by-side.\n"
             "- Even if Maharashtra place names (Nanded, Ardhapur, Bhokar) appear in English or Hindi, keep `language` as 'en' or 'hi' matching the speaker's language.\n"
             "- If voice audio is attached, listen to the audio directly as the primary input and put the verbatim transcription in `spoken_transcript`.\n\n"
+            f"{sticky_hint}"
             "You serve TWO roles depending on the citizen's message:\n"
             "1) QUESTION / GUIDANCE / GREETING / TICKET LOOKUP (is_complaint=false): If the citizen is greeting you or asking a question "
             "(e.g., how Saahayak works, categories, SLAs, talukas, privacy/anonymity rules, checking a GRV-/INC- ticket status) "
@@ -1544,34 +1710,53 @@ def extract_intake_draft(
                 continue
 
         if parsed_draft is not None:
-            # Guard against accidental language drift (e.g. responding in Marathi to English or Hindi speech)
+            # Guard against accidental language drift across en / hi / mr while respecting sticky language
             transcript_src = (parsed_draft.spoken_transcript or raw_input or "").strip()
-            if transcript_src and transcript_src != "🎤 Voice message":
-                detected_src_lang = _detect_language(transcript_src)
-                if detected_src_lang == "en" and parsed_draft.language != "en":
-                    parsed_draft.language = "en"
-                    if re.search(r"[\u0900-\u097F]", parsed_draft.assistant_reply or ""):
-                        offline_qa = _answer_question_offline(db, transcript_src, categories)
-                        if offline_qa is not None:
-                            parsed_draft.assistant_reply = offline_qa.assistant_reply
-                        else:
-                            parsed_draft.assistant_reply = (
-                                "I understood your grievance. Please review and confirm the structured details below."
-                            )
-                elif detected_src_lang == "hi" and any(
-                    tok in transcript_src for tok in ("में", "है", "की ", "के ", "दिनों से", "बंद है")
-                ):
-                    parsed_draft.language = "hi"
-                    marathi_drift = ("आहे", "तालुक्यात", "पाण्याची", "पासून", "पाठवण्यात", "खंडित")
-                    if any(m in (parsed_draft.assistant_reply or "") for m in marathi_drift):
-                        offline_qa = _answer_question_offline(db, transcript_src, categories)
-                        if offline_qa is not None and not parsed_draft.is_complaint:
-                            parsed_draft.assistant_reply = offline_qa.assistant_reply
-                        else:
-                            parsed_draft.assistant_reply = (
-                                f"आपकी शिकायत ({parsed_draft.category_id}) का ड्राफ्ट तैयार है। "
-                                "कृपया नीचे विवरण जांचकर सबमिट करें।"
-                            )
+            detected_src_lang = _detect_language(transcript_src) if (transcript_src and transcript_src != "🎤 Voice message") else None
+            effective_lang = sticky_lang or detected_src_lang or parsed_draft.language
+            if effective_lang == "hinglish":
+                effective_lang = "hi"
+
+            if effective_lang == "en" and parsed_draft.language != "en":
+                parsed_draft.language = "en"
+                parsed_draft.description_local = ""
+                parsed_draft.location_local = ""
+                if re.search(r"[\u0900-\u097F]", parsed_draft.assistant_reply or ""):
+                    offline_qa = _answer_question_offline(db, transcript_src, categories, preferred_lang="en")
+                    if offline_qa is not None:
+                        parsed_draft.assistant_reply = offline_qa.assistant_reply
+                    else:
+                        parsed_draft.assistant_reply = (
+                            "I understood your grievance. Please review and confirm the structured details below."
+                        )
+            elif effective_lang == "hi":
+                parsed_draft.language = "hi"
+                marathi_drift = ("आहे", "आहेत", "तालुक्यात", "पाण्याची", "पासून", "पाठवण्यात", "खंडित", "माझ्या")
+                reply_str = parsed_draft.assistant_reply or ""
+                has_devanagari = bool(re.search(r"[\u0900-\u097F]", reply_str))
+                if not has_devanagari or any(m in reply_str for m in marathi_drift):
+                    offline_qa = _answer_question_offline(db, transcript_src, categories, preferred_lang="hi")
+                    if offline_qa is not None and not parsed_draft.is_complaint:
+                        parsed_draft.assistant_reply = offline_qa.assistant_reply
+                    else:
+                        parsed_draft.assistant_reply = (
+                            f"आपकी शिकायत ({parsed_draft.category_id}) का ड्राफ्ट तैयार है। "
+                            "कृपया नीचे विवरण जांचकर सबमिट करें।"
+                        )
+            elif effective_lang == "mr":
+                parsed_draft.language = "mr"
+                hindi_drift = ("आपकी शिकायत", "है।", "कृपया नीचे", "करें।")
+                reply_str = parsed_draft.assistant_reply or ""
+                has_devanagari = bool(re.search(r"[\u0900-\u097F]", reply_str))
+                if not has_devanagari or any(h in reply_str for h in hindi_drift):
+                    offline_qa = _answer_question_offline(db, transcript_src, categories, preferred_lang="mr")
+                    if offline_qa is not None and not parsed_draft.is_complaint:
+                        parsed_draft.assistant_reply = offline_qa.assistant_reply
+                    else:
+                        parsed_draft.assistant_reply = (
+                            f"तुमच्या तक्रारीचा मसुदा तयार आहे ({parsed_draft.category_id}). "
+                            "कृपया खालील तपशील तपासून सबमिट करा."
+                        )
 
             if not parsed_draft.is_complaint:
                 is_explicit_faq = bool(
@@ -1589,12 +1774,12 @@ def extract_intake_draft(
                 parsed_draft.confidence = min(parsed_draft.confidence, 0.70)
             draft, model_used = parsed_draft, used_model
         else:
-            qa_draft = None if (audio_base64 or current_draft) else _answer_question_offline(db, raw_input, categories)
+            qa_draft = None if (audio_base64 or current_draft) else _answer_question_offline(db, raw_input, categories, preferred_lang=sticky_lang)
             if qa_draft is not None:
                 return _build_non_complaint_response(qa_draft, "deterministic-qa-fallback")
             draft, model_used = _deterministic_fallback(db, effective_fallback_text, categories)
     else:
-        qa_draft = None if (audio_base64 or current_draft) else _answer_question_offline(db, raw_input, categories)
+        qa_draft = None if (audio_base64 or current_draft) else _answer_question_offline(db, raw_input, categories, preferred_lang=sticky_lang)
         if qa_draft is not None:
             return _build_non_complaint_response(qa_draft, "deterministic-qa-fallback")
         draft, model_used = _deterministic_fallback(db, effective_fallback_text, categories)
