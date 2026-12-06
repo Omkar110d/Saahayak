@@ -67,20 +67,28 @@ export default function LandingPage({ onNavigateAuth }) {
             </div>
           </div>
 
-          <div className="flex items-center gap-2.5">
+          <div className="flex items-center gap-2 sm:gap-2.5">
             <button
               type="button"
               onClick={() => onNavigateAuth("login", "citizen")}
-              className="px-4 py-2 rounded-xl text-xs sm:text-sm font-medium text-slate-300 hover:text-white hover:bg-slate-800 transition"
+              className="px-3.5 py-2 rounded-xl text-xs sm:text-sm font-medium text-slate-300 hover:text-white hover:bg-slate-800 transition"
             >
-              Sign In
+              Citizen Sign In
+            </button>
+            <button
+              type="button"
+              onClick={() => onNavigateAuth("login", "officer")}
+              className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl border border-amber-500/40 bg-amber-950/30 hover:bg-amber-900/40 text-xs sm:text-sm font-medium text-amber-200 transition"
+            >
+              <Lock className="w-3.5 h-3.5 text-amber-400" />
+              <span>Officer Sign In</span>
             </button>
             <button
               type="button"
               onClick={() => onNavigateAuth("signup", "citizen")}
               className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white text-xs sm:text-sm font-semibold shadow-lg shadow-indigo-600/25 transition"
             >
-              <span>Get Started</span>
+              <span>Citizen Sign Up</span>
               <ArrowRight className="w-4 h-4" />
             </button>
           </div>
@@ -118,16 +126,16 @@ export default function LandingPage({ onNavigateAuth }) {
                 className="inline-flex items-center gap-2 px-6 py-3.5 rounded-2xl bg-indigo-600 hover:bg-indigo-500 text-white text-sm font-semibold shadow-xl shadow-indigo-600/30 transition"
               >
                 <Bot className="w-4 h-4" />
-                <span>Launch Citizen Chatbot</span>
+                <span>Citizen Portal • File Grievance</span>
                 <ArrowRight className="w-4 h-4" />
               </button>
               <button
                 type="button"
                 onClick={() => onNavigateAuth("login", "officer")}
-                className="inline-flex items-center gap-2 px-5 py-3.5 rounded-2xl bg-slate-900 hover:bg-slate-800 border border-slate-700 text-slate-200 text-sm font-semibold transition"
+                className="inline-flex items-center gap-2 px-5 py-3.5 rounded-2xl bg-slate-900 hover:bg-slate-800 border border-amber-500/40 text-amber-100 text-sm font-semibold transition"
               >
                 <Lock className="w-4 h-4 text-amber-400" />
-                <span>Officer Command Centre</span>
+                <span>Officer Portal • Command Centre</span>
               </button>
             </div>
 

@@ -1,6 +1,7 @@
-import React, { useState } from "react";
+import React, { useEffect, useState } from "react";
 import {
   ArrowLeft,
+  ArrowRight,
   Lock,
   Mail,
   MapPin,
@@ -15,6 +16,7 @@ export default function AuthPage({
   initialRole = "citizen",
   talukas = [],
   onAuthenticated,
+  onSwitchPortal,
   onBackToLanding,
 }) {
   const [mode, setMode] = useState(initialMode); // "login" | "signup"
@@ -26,6 +28,17 @@ export default function AuthPage({
   const [password, setPassword] = useState("");
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState("");
+
+  useEffect(() => {
+    setMode(initialMode);
+  }, [initialMode]);
+
+  useEffect(() => {
+    setRole(initialRole);
+    setError("");
+  }, [initialRole]);
+
+  const isOfficer = role === "officer";
 
   const handleSubmit = async (e) => {
     e.preventDefault();
@@ -42,7 +55,7 @@ export default function AuthPage({
               role,
               taluka,
             })
-          : await api.login({ email, password });
+          : await api.login({ email, password, expected_role: role });
       onAuthenticated(res.user, res.token);
     } catch (err) {
       setError(err.message);
@@ -51,9 +64,23 @@ export default function AuthPage({
     }
   };
 
+  const handlePortalSwitch = () => {
+    const nextRole = isOfficer ? "citizen" : "officer";
+    setRole(nextRole);
+    setMode("login");
+    setError("");
+    if (onSwitchPortal) onSwitchPortal(nextRole);
+  };
+
   return (
     <div className="min-h-screen bg-slate-950 text-slate-100 flex flex-col justify-center items-center px-4 py-10 relative">
-      <div className="absolute inset-0 bg-[radial-gradient(circle_at_top,_rgba(79,70,229,0.18),_transparent_55%)] pointer-events-none" />
+      <div
+        className={`absolute inset-0 pointer-events-none ${
+          isOfficer
+            ? "bg-[radial-gradient(circle_at_top,_rgba(217,119,6,0.16),_transparent_55%)]"
+            : "bg-[radial-gradient(circle_at_top,_rgba(79,70,229,0.20),_transparent_55%)]"
+        }`}
+      />
 
       <div className="w-full max-w-md relative z-10 space-y-5">
         <button
@@ -65,19 +92,48 @@ export default function AuthPage({
           Back to Saahayak Home
         </button>
 
-        <div className="bg-slate-900 border border-slate-800 rounded-3xl p-6 sm:p-8 shadow-2xl space-y-6">
-          {/* Brand Header */}
-          <div className="flex items-center gap-3">
-            <div className="w-10 h-10 rounded-xl bg-indigo-600 flex items-center justify-center shadow-lg shadow-indigo-600/30">
-              <ShieldCheck className="w-5 h-5 text-white" />
-            </div>
-            <div>
-              <h1 className="text-xl font-bold text-white">Saahayak Portal</h1>
-              <p className="text-xs text-slate-400">
-                {mode === "login"
-                  ? "Sign in to submit or review civic grievances"
-                  : "Create your Citizen or Officer account"}
-              </p>
+        <div
+          className={`bg-slate-900 border rounded-3xl p-6 sm:p-8 shadow-2xl space-y-6 ${
+            isOfficer ? "border-amber-500/30" : "border-slate-800"
+          }`}
+        >
+          {/* Dedicated Portal Header */}
+          <div className="space-y-2.5">
+            <span
+              className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[11px] font-semibold uppercase tracking-wider ${
+                isOfficer
+                  ? "bg-amber-950/70 border border-amber-500/40 text-amber-300"
+                  : "bg-indigo-950/80 border border-indigo-500/40 text-indigo-300"
+              }`}
+            >
+              {isOfficer ? <Lock className="w-3 h-3" /> : <User className="w-3 h-3" />}
+              {isOfficer ? "Authorized Officer Access" : "Citizen Self-Service"}
+            </span>
+
+            <div className="flex items-center gap-3">
+              <div
+                className={`w-10 h-10 rounded-xl flex items-center justify-center shadow-lg ${
+                  isOfficer
+                    ? "bg-amber-600 shadow-amber-600/25"
+                    : "bg-indigo-600 shadow-indigo-600/30"
+                }`}
+              >
+                {isOfficer ? (
+                  <Lock className="w-5 h-5 text-white" />
+                ) : (
+                  <ShieldCheck className="w-5 h-5 text-white" />
+                )}
+              </div>
+              <div>
+                <h1 className="text-xl font-bold text-white">
+                  {isOfficer ? "Saahayak Officer Portal" : "Saahayak Citizen Portal"}
+                </h1>
+                <p className="text-xs text-slate-400">
+                  {isOfficer
+                    ? "Triage queue, policy-gate audit, SLA & trace console"
+                    : "File voice/text complaints & track your ticket updates"}
+                </p>
+              </div>
             </div>
           </div>
 
@@ -91,11 +147,13 @@ export default function AuthPage({
               }}
               className={`py-2 rounded-lg text-xs font-semibold transition ${
                 mode === "login"
-                  ? "bg-indigo-600 text-white"
+                  ? isOfficer
+                    ? "bg-amber-600 text-white"
+                    : "bg-indigo-600 text-white"
                   : "text-slate-400 hover:text-white"
               }`}
             >
-              Sign In
+              {isOfficer ? "Officer Sign In" : "Citizen Sign In"}
             </button>
             <button
               type="button"
@@ -105,11 +163,13 @@ export default function AuthPage({
               }}
               className={`py-2 rounded-lg text-xs font-semibold transition ${
                 mode === "signup"
-                  ? "bg-indigo-600 text-white"
+                  ? isOfficer
+                    ? "bg-amber-600 text-white"
+                    : "bg-indigo-600 text-white"
                   : "text-slate-400 hover:text-white"
               }`}
             >
-              Sign Up
+              {isOfficer ? "Officer Sign Up" : "Citizen Sign Up"}
             </button>
           </div>
 
@@ -122,29 +182,9 @@ export default function AuthPage({
           <form onSubmit={handleSubmit} className="space-y-3.5">
             {mode === "signup" && (
               <>
-                <div className="grid grid-cols-2 gap-2 text-xs">
-                  {[
-                    { id: "citizen", label: "Citizen Account" },
-                    { id: "officer", label: "Officer Account" },
-                  ].map((r) => (
-                    <button
-                      key={r.id}
-                      type="button"
-                      onClick={() => setRole(r.id)}
-                      className={`py-2 rounded-xl border font-medium transition ${
-                        role === r.id
-                          ? "border-indigo-500 bg-indigo-950/60 text-indigo-200"
-                          : "border-slate-800 bg-slate-950/60 text-slate-400 hover:text-slate-200"
-                      }`}
-                    >
-                      {r.label}
-                    </button>
-                  ))}
-                </div>
-
                 <div>
                   <label className="block text-xs font-medium text-slate-400 mb-1">
-                    Full Name
+                    {isOfficer ? "Officer Full Name" : "Full Name"}
                   </label>
                   <div className="relative">
                     <User className="w-4 h-4 text-slate-500 absolute left-3 top-2.5" />
@@ -153,7 +193,9 @@ export default function AuthPage({
                       required
                       value={name}
                       onChange={(e) => setName(e.target.value)}
-                      placeholder="Enter your full name"
+                      placeholder={
+                        isOfficer ? "e.g., District Duty Officer" : "Enter your full name"
+                      }
                       className="w-full bg-slate-950 border border-slate-800 rounded-xl pl-9 pr-3 py-2 text-sm text-white placeholder:text-slate-600 focus:outline-none focus:ring-2 focus:ring-indigo-500"
                     />
                   </div>
@@ -162,7 +204,7 @@ export default function AuthPage({
                 <div className="grid grid-cols-2 gap-2.5">
                   <div>
                     <label className="block text-xs font-medium text-slate-400 mb-1">
-                      Phone / Contact
+                      {isOfficer ? "Desk Phone / Ext." : "Phone / Contact"}
                     </label>
                     <div className="relative">
                       <Phone className="w-4 h-4 text-slate-500 absolute left-3 top-2.5" />
@@ -177,7 +219,7 @@ export default function AuthPage({
                   </div>
                   <div>
                     <label className="block text-xs font-medium text-slate-400 mb-1">
-                      Taluka
+                      {isOfficer ? "Jurisdiction Taluka" : "Taluka"}
                     </label>
                     <div className="relative">
                       <MapPin className="w-4 h-4 text-slate-500 absolute left-3 top-2.5" />
@@ -203,7 +245,7 @@ export default function AuthPage({
 
             <div>
               <label className="block text-xs font-medium text-slate-400 mb-1">
-                Email Address
+                {isOfficer ? "Official / Officer Email" : "Email Address"}
               </label>
               <div className="relative">
                 <Mail className="w-4 h-4 text-slate-500 absolute left-3 top-2.5" />
@@ -212,7 +254,9 @@ export default function AuthPage({
                   required
                   value={email}
                   onChange={(e) => setEmail(e.target.value)}
-                  placeholder="Enter your email address"
+                  placeholder={
+                    isOfficer ? "officer@saahayak.local" : "Enter your email address"
+                  }
                   className="w-full bg-slate-950 border border-slate-800 rounded-xl pl-9 pr-3 py-2 text-sm text-white placeholder:text-slate-600 focus:outline-none focus:ring-2 focus:ring-indigo-500"
                 />
               </div>
@@ -239,15 +283,39 @@ export default function AuthPage({
             <button
               type="submit"
               disabled={loading}
-              className="w-full py-2.5 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white text-sm font-semibold shadow-lg shadow-indigo-600/25 transition disabled:opacity-50"
+              className={`w-full py-2.5 rounded-xl text-white text-sm font-semibold shadow-lg transition disabled:opacity-50 ${
+                isOfficer
+                  ? "bg-amber-600 hover:bg-amber-500 shadow-amber-600/25"
+                  : "bg-indigo-600 hover:bg-indigo-500 shadow-indigo-600/25"
+              }`}
             >
               {loading
                 ? "Please wait..."
                 : mode === "login"
-                ? "Sign In to Saahayak"
-                : "Create Account & Continue"}
+                ? isOfficer
+                  ? "Sign In to Officer Command Centre"
+                  : "Sign In to Citizen Portal"
+                : isOfficer
+                ? "Register Officer Account"
+                : "Create Citizen Account"}
             </button>
           </form>
+
+          {/* Portal Switcher Footer */}
+          <div className="pt-3 border-t border-slate-800 text-center">
+            <button
+              type="button"
+              onClick={handlePortalSwitch}
+              className="inline-flex items-center gap-1.5 text-xs font-medium text-slate-400 hover:text-white transition"
+            >
+              <span>
+                {isOfficer
+                  ? "Citizen reporting an issue? Open Citizen Portal"
+                  : "Department Officer? Open Officer Portal Login"}
+              </span>
+              <ArrowRight className="w-3.5 h-3.5" />
+            </button>
+          </div>
         </div>
       </div>
     </div>

@@ -72,6 +72,7 @@ export default function CitizenPortal({
   const [draftAttachments, setDraftAttachments] = useState([]);
   const [draftImage, setDraftImage] = useState(null); // { name, type, size, base64, dataUrl, verification, verifying }
   const [lastSubmittedResult, setLastSubmittedResult] = useState(null);
+  const [sessionTicketIds, setSessionTicketIds] = useState([]);
   const draftImageInputRef = useRef(null);
 
   // Dispute UI state
@@ -90,15 +91,18 @@ export default function CitizenPortal({
   }, [messages, draft, lastSubmittedResult, loadingDraft]);
 
   const filteredTrackerTickets = useMemo(() => {
+    const ownOnly = grievances.filter(
+      (t) => t.is_owner || sessionTicketIds.includes(t.ticket_id)
+    );
     const q = ticketSearch.trim().toLowerCase();
-    if (!q) return grievances;
-    return grievances.filter(
+    if (!q) return ownOnly;
+    return ownOnly.filter(
       (t) =>
         (t.ticket_id || "").toLowerCase().includes(q) ||
         (t.incident_id || "").toLowerCase().includes(q) ||
         (t.taluka || "").toLowerCase().includes(q)
     );
-  }, [grievances, ticketSearch]);
+  }, [grievances, ticketSearch, sessionTicketIds]);
 
   const startNewChat = () => {
     setSelectedTicket(null);
@@ -677,6 +681,11 @@ export default function CitizenPortal({
         attachments: mergedAttachments,
       });
       setLastSubmittedResult(res);
+      if (res?.ticket?.ticket_id) {
+        setSessionTicketIds((prev) =>
+          prev.includes(res.ticket.ticket_id) ? prev : [res.ticket.ticket_id, ...prev]
+        );
+      }
       setDraft(null);
       setDraftAttachments([]);
       setDraftImage(null);

@@ -16,6 +16,8 @@ from typing import Any
 
 from fastapi import Depends, FastAPI, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse
+from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 
@@ -47,6 +49,7 @@ from app.database import (  # noqa: E402
     IncidentCluster,
     User,
     WebhookReceipt,
+    SessionLocal,
     get_db,
     init_db,
 )
@@ -59,6 +62,11 @@ CLOSED_STATUSES = {"Resolved", "Closed", "AUTO_RESOLVED", "CLOSED"}
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
     init_db()
+    with SessionLocal() as db:
+        if db.query(Department).count() == 0:
+            from app.seed import seed_sqlite
+
+            seed_sqlite()
     yield
 
 
@@ -68,10 +76,18 @@ app = FastAPI(
     lifespan=lifespan,
 )
 
+_default_origins = ["http://localhost:5173", "http://127.0.0.1:5173"]
+_extra_origins = [
+    o.strip().rstrip("/")
+    for o in (os.getenv("CORS_ORIGINS") or "").split(",")
+    if o.strip()
+]
+_allow_origins = list(dict.fromkeys(_default_origins + _extra_origins))
+
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["http://localhost:5173", "http://127.0.0.1:5173"],
-    allow_credentials=True,
+    allow_origins=_allow_origins,
+    allow_credentials=("*" not in _allow_origins),
     allow_methods=["*"],
     allow_headers=["*"],
 )
@@ -147,6 +163,7 @@ class SignupRequest(BaseModel):
 class LoginRequest(BaseModel):
     email: str = Field(..., min_length=4)
     password: str = Field(..., min_length=4)
+    expected_role: str | None = None
 
 
 class DemoAuthRequest(BaseModel):
@@ -232,6 +249,7 @@ def _serialize_grievance(
     cluster_map: dict[str, IncidentCluster],
     *,
     include_pii: bool = False,
+    is_owner: bool = False,
 ) -> dict[str, Any]:
     cat = cat_map.get(g.category_id or "")
     dept = dept_map.get(g.department_id or "")
@@ -299,6 +317,7 @@ def _serialize_grievance(
         "escalation_alert_sent": g.escalation_alert_sent,
         "resolution_text": g.resolution_text,
         "attachments": attachments,
+        "is_owner": is_owner,
         "created_at": g.created_at.isoformat() if g.created_at else None,
     }
 
@@ -355,6 +374,12 @@ def login_user(payload: LoginRequest, db: Session = Depends(get_db)) -> dict[str
     user = db.query(User).filter(User.email == email).first()
     if user is None or not _verify_password(payload.password, user.password_hash):
         raise HTTPException(status_code=401, detail="Invalid email or password.")
+    if payload.expected_role in {"citizen", "officer"} and user.role != payload.expected_role:
+        target_portal = "Officer Command Portal" if user.role == "officer" else "Citizen Portal"
+        raise HTTPException(
+            status_code=403,
+            detail=f"This account is registered as '{user.role}'. Please sign in through the {target_portal}.",
+        )
     return {"user": _serialize_user(user), "token": f"saahayak-{uuid.uuid4().hex}"}
 
 
@@ -582,7 +607,9 @@ def confirm_grievance(
     cluster_map = {cl.incident_id: cl for cl in db.query(IncidentCluster).all()}
 
     return {
-        "ticket": _serialize_grievance(result["ticket"], cat_map, dept_map, cluster_map, include_pii=True),
+        "ticket": _serialize_grievance(
+            result["ticket"], cat_map, dept_map, cluster_map, include_pii=True, is_owner=True
+        ),
         "trace_id": result["trace_id"],
         "langfuse_url": result["langfuse_url"],
         "evidence_rationale": result.get("evidence_rationale"),
@@ -639,6 +666,7 @@ def list_grievances(
                 dept_map,
                 cluster_map,
                 include_pii=is_officer or is_own_ticket,
+                is_owner=is_own_ticket,
             )
         )
     return {"count": len(items), "grievances": items}
@@ -1113,3 +1141,19 @@ def list_audit_logs(
             for a in rows
         ],
     }
+
+
+FRONTEND_DIST_DIR = BACKEND_DIR.parent / "frontend" / "dist"
+if (FRONTEND_DIST_DIR / "index.html").exists():
+    assets_dir = FRONTEND_DIST_DIR / "assets"
+    if assets_dir.exists():
+        app.mount("/assets", StaticFiles(directory=str(assets_dir)), name="frontend-assets")
+
+    @app.get("/{full_path:path}", include_in_schema=False)
+    def serve_frontend_spa(full_path: str):
+        if full_path.startswith("api/") or full_path == "api":
+            raise HTTPException(status_code=404, detail="API route not found")
+        candidate = (FRONTEND_DIST_DIR / full_path).resolve()
+        if full_path and candidate.is_file() and FRONTEND_DIST_DIR.resolve() in candidate.parents:
+            return FileResponse(str(candidate))
+        return FileResponse(str(FRONTEND_DIST_DIR / "index.html"))

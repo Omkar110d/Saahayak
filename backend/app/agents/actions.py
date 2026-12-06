@@ -7,9 +7,12 @@ import html as html_lib
 import json
 import os
 import re
+import smtplib
 import subprocess
 import urllib.request
 from datetime import datetime, timezone
+from email.message import EmailMessage
+from email.utils import make_msgid
 from typing import Any
 
 from sqlalchemy.orm import Session
@@ -21,15 +24,78 @@ from app.database import BASE_DIR, AuditLog, CategoryMaster, Department, Grievan
 MAILER_SCRIPT = BASE_DIR.parent / "mailer" / "send_email.mjs"
 
 
+def _dispatch_smtp_python(
+    to: str,
+    subject: str,
+    text: str,
+    html: str | None = None,
+) -> dict[str, Any]:
+    """Pure-Python SMTP fallback when Node.js or node_modules/nodemailer is unavailable."""
+    clean_to = (to or "").strip()
+    smtp_host = (os.getenv("SMTP_HOST") or "").strip()
+    smtp_port = int((os.getenv("SMTP_PORT") or "587").strip() or 587)
+    smtp_user = (os.getenv("SMTP_USER") or "").strip()
+    smtp_pass = (os.getenv("SMTP_PASS") or "").strip()
+    smtp_from = (os.getenv("SMTP_FROM") or "").strip() or smtp_user or "saahayak-noreply@example.invalid"
+
+    is_mock = not clean_to or clean_to.endswith(".invalid")
+    if is_mock or not (smtp_host and smtp_user and smtp_pass):
+        return {
+            "ok": True,
+            "provider": "python-smtplib",
+            "transport": "simulated",
+            "simulated": True,
+            "messageId": make_msgid(domain="example.invalid"),
+            "envelope": {"from": smtp_from, "to": [clean_to or "demo-grievance@example.invalid"]},
+        }
+
+    msg = EmailMessage()
+    msg["From"] = smtp_from
+    msg["To"] = clean_to
+    msg["Subject"] = subject
+    msg_id = make_msgid(domain=smtp_user.split("@")[-1] if "@" in smtp_user else "saahayak.local")
+    msg["Message-ID"] = msg_id
+    msg.set_content(text or "")
+    if html:
+        msg.add_alternative(html, subtype="html")
+
+    try:
+        if smtp_port == 465:
+            with smtplib.SMTP_SSL(smtp_host, smtp_port, timeout=15) as server:
+                server.login(smtp_user, smtp_pass)
+                server.send_message(msg)
+        else:
+            with smtplib.SMTP(smtp_host, smtp_port, timeout=15) as server:
+                server.starttls()
+                server.login(smtp_user, smtp_pass)
+                server.send_message(msg)
+        return {
+            "ok": True,
+            "provider": "python-smtplib",
+            "transport": "smtp",
+            "simulated": False,
+            "messageId": msg_id,
+            "accepted": [clean_to],
+            "envelope": {"from": smtp_from, "to": [clean_to]},
+        }
+    except Exception as exc:
+        return {
+            "ok": False,
+            "provider": "python-smtplib",
+            "simulated": True,
+            "error": str(exc),
+        }
+
+
 def _dispatch_nodemailer(
     to: str,
     subject: str,
     text: str,
     html: str | None = None,
 ) -> dict[str, Any]:
-    """Send or simulate an email via Node.js Nodemailer worker."""
+    """Send or simulate an email via Node.js Nodemailer worker, falling back to Python smtplib."""
     if not MAILER_SCRIPT.exists():
-        return {"ok": False, "provider": "nodemailer", "simulated": True, "error": "mailer script missing"}
+        return _dispatch_smtp_python(to=to, subject=subject, text=text, html=html)
     try:
         payload: dict[str, Any] = {"to": to, "subject": subject, "text": text}
         if html:
@@ -44,13 +110,21 @@ def _dispatch_nodemailer(
         )
         if proc.returncode == 0 and proc.stdout.strip():
             return json.loads(proc.stdout.strip().splitlines()[-1])
+        py_res = _dispatch_smtp_python(to=to, subject=subject, text=text, html=html)
+        if not py_res.get("simulated", True):
+            return py_res
         return {
             "ok": False,
             "provider": "nodemailer",
             "simulated": True,
             "error": proc.stderr.strip() or f"exit {proc.returncode}",
         }
+    except FileNotFoundError:
+        return _dispatch_smtp_python(to=to, subject=subject, text=text, html=html)
     except Exception as exc:
+        py_res = _dispatch_smtp_python(to=to, subject=subject, text=text, html=html)
+        if not py_res.get("simulated", True):
+            return py_res
         return {"ok": False, "provider": "nodemailer", "simulated": True, "error": str(exc)}
 
 

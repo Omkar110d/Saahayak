@@ -65,7 +65,9 @@ hackfusion-grievance/
 ### 1. Configure Environment (`backend/.env`)
 Copy `backend/.env.example` to `backend/.env` and set keys:
 - **Required for live AI & Tracing:** `GEMINI_API_KEY`, `LANGFUSE_PUBLIC_KEY`, `LANGFUSE_SECRET_KEY`, `LANGFUSE_BASE_URL` / `LANGFUSE_HOST`
-- **Optional Live Email (Nodemailer SMTP):** `SMTP_HOST`, `SMTP_PORT`, `SMTP_USER`, `SMTP_PASS`, `SMTP_FROM` (leave empty for simulated `jsonTransport`; `.invalid` demo emails always stay simulated)
+- **Optional Shared Cloud Database:** `DATABASE_URL` (`postgresql://...` from Supabase / Neon; empty tables auto-seed from the 3 CSVs on startup; leave empty for local SQLite)
+- **Optional Public HTTPS CORS & Single-Server SPA:** `CORS_ORIGINS` (comma-separated allowed origins). If `frontend/dist` is built (`npm run build`), FastAPI also serves `/`, `/citizen`, and `/officer` directly on one URL.
+- **Optional Live Email (Nodemailer + Python `smtplib` fallback):** `SMTP_HOST`, `SMTP_PORT`, `SMTP_USER`, `SMTP_PASS`, `SMTP_FROM` (falls back to Python `smtplib` if Node isn't installed; `.invalid` demo emails always stay simulated)
 - **Optional Live SMS (Traccar / Android SMS Gateway / Webhook):** `SMS_WEBHOOK_URL`, `SMS_WEBHOOK_TOKEN` (or `SMS_WEBHOOK_USER` / `SMS_WEBHOOK_PASS`), `SMS_WEBHOOK_FORMAT`, `SMS_DEFAULT_COUNTRY_CODE`
 
 ### 2. Install & Run

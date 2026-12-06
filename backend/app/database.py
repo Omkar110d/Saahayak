@@ -2,7 +2,11 @@
 
 from __future__ import annotations
 
+import json
 import os
+import socket
+import urllib.parse
+import urllib.request
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -17,6 +21,7 @@ from sqlalchemy import (
     String,
     Text,
     create_engine,
+    inspect,
     text,
 )
 from sqlalchemy.orm import declarative_base, relationship, sessionmaker
@@ -26,11 +31,52 @@ DATA_DIR = BASE_DIR / "data"
 load_dotenv(BASE_DIR / ".env", override=True)
 
 DEFAULT_DB_PATH = BASE_DIR / "grievances.db"
-DATABASE_URL = os.getenv("DATABASE_URL", f"sqlite:///{DEFAULT_DB_PATH}")
+DATABASE_URL = (os.getenv("DATABASE_URL") or "").strip() or f"sqlite:///{DEFAULT_DB_PATH}"
+if DATABASE_URL.startswith("postgres://"):
+    DATABASE_URL = "postgresql+psycopg2://" + DATABASE_URL[len("postgres://") :]
+elif DATABASE_URL.startswith("postgresql://"):
+    DATABASE_URL = "postgresql+psycopg2://" + DATABASE_URL[len("postgresql://") :]
+
+def _pg_connect_args(db_url: str) -> dict[str, str]:
+    """Resolve IPv4 via DNS-over-HTTPS fallback if local hotspot DNS refuses deep CNAME lookups."""
+    parsed = urllib.parse.urlsplit(db_url)
+    host = parsed.hostname
+    port = parsed.port or 5432
+    if not host or "hostaddr=" in (parsed.query or ""):
+        return {}
+    try:
+        socket.getaddrinfo(host, port, socket.AF_INET)
+        return {}
+    except socket.gaierror:
+        pass
+
+    for doh_url, headers in (
+        (f"https://dns.google/resolve?name={urllib.parse.quote(host)}&type=A", {}),
+        (
+            f"https://cloudflare-dns.com/dns-query?name={urllib.parse.quote(host)}&type=A",
+            {"Accept": "application/dns-json"},
+        ),
+    ):
+        try:
+            req = urllib.request.Request(doh_url, headers=headers)
+            with urllib.request.urlopen(req, timeout=4) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+            for ans in data.get("Answer") or []:
+                if ans.get("type") == 1 and ans.get("data"):
+                    return {"hostaddr": str(ans["data"])}
+        except Exception:
+            continue
+    return {}
+
 
 engine = create_engine(
     DATABASE_URL,
-    connect_args={"check_same_thread": False} if DATABASE_URL.startswith("sqlite") else {},
+    connect_args=(
+        {"check_same_thread": False}
+        if DATABASE_URL.startswith("sqlite")
+        else _pg_connect_args(DATABASE_URL)
+    ),
+    pool_pre_ping=True,
 )
 SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
 Base = declarative_base()
@@ -235,12 +281,14 @@ class AgentTrace(Base):
 
 
 def init_db() -> None:
-    """Create all SQLite tables if they do not exist and apply safe column migrations."""
+    """Create all DB tables if they do not exist and apply safe column migrations."""
     Base.metadata.create_all(bind=engine)
-    with engine.begin() as conn:
-        cols = [row[1] for row in conn.execute(text("PRAGMA table_info(grievances)")).fetchall()]
-        if cols and "attachments_json" not in cols:
-            conn.execute(text("ALTER TABLE grievances ADD COLUMN attachments_json TEXT"))
+    inspector = inspect(engine)
+    if inspector.has_table("grievances"):
+        cols = [col["name"] for col in inspector.get_columns("grievances")]
+        if "attachments_json" not in cols:
+            with engine.begin() as conn:
+                conn.execute(text("ALTER TABLE grievances ADD COLUMN attachments_json TEXT"))
 
 
 def get_db():

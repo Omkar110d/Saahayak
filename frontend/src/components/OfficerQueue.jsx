@@ -18,10 +18,12 @@ import { StatusPill } from "./CitizenPortal";
 export default function OfficerQueue({
   user,
   grievances,
+  departments = [],
   observability,
   onDataChanged,
 }) {
   const [statusFilter, setStatusFilter] = useState("ALL");
+  const [departmentFilter, setDepartmentFilter] = useState("ALL");
   const [sensitiveOnly, setSensitiveOnly] = useState(false);
   const [selectedTicket, setSelectedTicket] = useState(null);
   const [resolutionNote, setResolutionNote] = useState("");
@@ -40,13 +42,29 @@ export default function OfficerQueue({
     return { total, autoResolved, humanReview, slaAlerts };
   }, [grievances]);
 
+  const departmentOptions = useMemo(() => {
+    if (departments.length > 0) return departments;
+    const seen = new Map();
+    grievances.forEach((g) => {
+      if (g.department_id && !seen.has(g.department_id)) {
+        seen.set(g.department_id, {
+          department_id: g.department_id,
+          department_name: g.department_name || g.department_id,
+        });
+      }
+    });
+    return Array.from(seen.values());
+  }, [departments, grievances]);
+
   const filteredGrievances = useMemo(() => {
     return grievances.filter((g) => {
       if (statusFilter !== "ALL" && g.status !== statusFilter) return false;
+      if (departmentFilter !== "ALL" && g.department_id !== departmentFilter)
+        return false;
       if (sensitiveOnly && !g.sensitive) return false;
       return true;
     });
-  }, [grievances, statusFilter, sensitiveOnly]);
+  }, [grievances, statusFilter, departmentFilter, sensitiveOnly]);
 
   const duplicateGroups = useMemo(() => {
     return (observability?.incident_clusters || []).filter(
@@ -220,6 +238,25 @@ export default function OfficerQueue({
               Sensitive Only
             </label>
             <select
+              aria-label="Filter by Department"
+              value={departmentFilter}
+              onChange={(e) => setDepartmentFilter(e.target.value)}
+              className="text-xs border border-slate-300 rounded-lg px-2.5 py-1.5 bg-white max-w-[220px]"
+            >
+              <option value="ALL">All Departments ({grievances.length})</option>
+              {departmentOptions.map((d) => {
+                const count = grievances.filter(
+                  (g) => g.department_id === d.department_id
+                ).length;
+                return (
+                  <option key={d.department_id} value={d.department_id}>
+                    {d.department_id} • {d.department_name} ({count})
+                  </option>
+                );
+              })}
+            </select>
+            <select
+              aria-label="Filter by Status"
               value={statusFilter}
               onChange={(e) => setStatusFilter(e.target.value)}
               className="text-xs border border-slate-300 rounded-lg px-2.5 py-1.5 bg-white"

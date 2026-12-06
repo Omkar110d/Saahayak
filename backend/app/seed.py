@@ -52,10 +52,15 @@ def seed_sqlite() -> dict[str, int]:
 
     session = SessionLocal()
     try:
+        existing_depts = {r[0] for r in session.query(Department.department_id).all()}
+        new_depts = []
         for row in dept_df.to_dict(orient="records"):
-            session.merge(
+            did = row["department_id"].strip()
+            if did in existing_depts:
+                continue
+            new_depts.append(
                 Department(
-                    department_id=row["department_id"].strip(),
+                    department_id=did,
                     department_name=row["department_name"].strip(),
                     service_scope=_clean_str(row["service_scope"]),
                     jurisdiction_type=_clean_str(row["jurisdiction_type"]),
@@ -67,12 +72,19 @@ def seed_sqlite() -> dict[str, int]:
                     notes=_clean_str(row["notes"]),
                 )
             )
-        session.flush()
+        if new_depts:
+            session.add_all(new_depts)
+            session.flush()
 
+        existing_cats = {r[0] for r in session.query(CategoryMaster.category_id).all()}
+        new_cats = []
         for row in cat_df.to_dict(orient="records"):
-            session.merge(
+            cid = row["category_id"].strip()
+            if cid in existing_cats:
+                continue
+            new_cats.append(
                 CategoryMaster(
-                    category_id=row["category_id"].strip(),
+                    category_id=cid,
                     category=row["category"].strip(),
                     subcategory=row["subcategory"].strip(),
                     responsible_department_id=row["responsible_department_id"].strip(),
@@ -86,12 +98,19 @@ def seed_sqlite() -> dict[str, int]:
                     policy_note=_clean_str(row["policy_note"]),
                 )
             )
-        session.flush()
+        if new_cats:
+            session.add_all(new_cats)
+            session.flush()
 
+        existing_hist = {r[0] for r in session.query(HistoricalGrievance.grievance_id).all()}
+        new_hist = []
         for row in hist_df.to_dict(orient="records"):
-            session.merge(
+            gid = row["grievance_id"].strip()
+            if gid in existing_hist:
+                continue
+            new_hist.append(
                 HistoricalGrievance(
-                    grievance_id=row["grievance_id"].strip(),
+                    grievance_id=gid,
                     complaint_text=row["complaint_text"].strip(),
                     category_id=row["category_id"].strip(),
                     category=_clean_str(row["category"]),
@@ -113,6 +132,8 @@ def seed_sqlite() -> dict[str, int]:
                     data_origin=_clean_str(row["data_origin"]),
                 )
             )
+        if new_hist:
+            session.add_all(new_hist)
 
         session.commit()
 

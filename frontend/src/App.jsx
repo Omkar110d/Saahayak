@@ -17,6 +17,14 @@ import OfficerQueue from "./components/OfficerQueue";
 
 const AUTH_STORAGE_KEY = "saahayak_auth";
 
+function getInitialPortalFromPath() {
+  if (typeof window === "undefined") return null;
+  const p = window.location.pathname.toLowerCase();
+  if (p.startsWith("/officer")) return "officer";
+  if (p.startsWith("/citizen")) return "citizen";
+  return null;
+}
+
 export default function App() {
   const [auth, setAuth] = useState(() => {
     try {
@@ -26,9 +34,12 @@ export default function App() {
       return null;
     }
   });
-  const [screen, setScreen] = useState(() => (auth ? "app" : "landing")); // "landing" | "auth" | "app"
+  const initialPortal = getInitialPortalFromPath();
+  const [screen, setScreen] = useState(() =>
+    auth ? "app" : initialPortal ? "auth" : "landing"
+  ); // "landing" | "auth" | "app"
   const [authMode, setAuthMode] = useState("login");
-  const [authRole, setAuthRole] = useState("citizen");
+  const [authRole, setAuthRole] = useState(() => initialPortal || "citizen");
 
   const [activeView, setActiveView] = useState(() =>
     auth?.user?.role === "officer" ? "officer" : "citizen"
@@ -39,6 +50,14 @@ export default function App() {
   const [scanResult, setScanResult] = useState(null);
   const [scanning, setScanning] = useState(false);
   const [backendError, setBackendError] = useState("");
+
+  const isOfficer = auth?.user?.role === "officer";
+
+  const syncPath = (nextPath) => {
+    if (typeof window !== "undefined" && window.location.pathname !== nextPath) {
+      window.history.replaceState(null, "", nextPath);
+    }
+  };
 
   const refreshAll = useCallback(async () => {
     try {
@@ -51,18 +70,18 @@ export default function App() {
       const [metaRes, grvRes, obsRes] = await Promise.all([
         metadata ? Promise.resolve(metadata) : api.metadata(),
         api.listGrievances(grievanceParams),
-        api.observabilityTraces(),
+        isOfficer ? api.observabilityTraces() : Promise.resolve(null),
       ]);
       if (!metadata) setMetadata(metaRes);
       setGrievances(grvRes.grievances || []);
-      setObservability(obsRes);
+      if (isOfficer) setObservability(obsRes);
     } catch (err) {
       const target = API_BASE || (typeof window !== "undefined" ? `${window.location.origin}/api` : "http://127.0.0.1:8000");
       setBackendError(
         `Unable to reach backend via ${target} (${err.message}). Make sure you started both servers using "npm run dev" in the project root.`
       );
     }
-  }, [metadata, auth]);
+  }, [metadata, auth, isOfficer]);
 
   useEffect(() => {
     refreshAll();
@@ -80,13 +99,18 @@ export default function App() {
     const nextAuth = { user, token };
     setAuth(nextAuth);
     localStorage.setItem(AUTH_STORAGE_KEY, JSON.stringify(nextAuth));
+    const rolePath = user?.role === "officer" ? "/officer" : "/citizen";
+    syncPath(rolePath);
     setActiveView(user?.role === "officer" ? "officer" : "citizen");
     setScreen("app");
   };
 
   const handleLogout = () => {
     setAuth(null);
+    setObservability(null);
+    setScanResult(null);
     localStorage.removeItem(AUTH_STORAGE_KEY);
+    syncPath("/");
     setScreen("landing");
   };
 
@@ -109,6 +133,7 @@ export default function App() {
         onNavigateAuth={(mode, role) => {
           setAuthMode(mode);
           setAuthRole(role);
+          syncPath(role === "officer" ? "/officer" : "/citizen");
           setScreen("auth");
         }}
       />
@@ -122,67 +147,86 @@ export default function App() {
         initialRole={authRole}
         talukas={metadata?.talukas || []}
         onAuthenticated={handleAuthenticated}
-        onBackToLanding={() => setScreen("landing")}
+        onSwitchPortal={(nextRole) => {
+          setAuthRole(nextRole);
+          syncPath(nextRole === "officer" ? "/officer" : "/citizen");
+        }}
+        onBackToLanding={() => {
+          syncPath("/");
+          setScreen("landing");
+        }}
       />
     );
   }
 
   return (
     <div className="min-h-screen bg-slate-50 flex flex-col">
-      {/* Top Navigation Bar */}
+      {/* Top Navigation Bar (Role-Isolated) */}
       <header className="sticky top-0 z-40 bg-white border-b border-slate-200 shadow-xs">
         <div className="max-w-7xl mx-auto px-4 sm:px-6 py-2.5 flex flex-wrap items-center justify-between gap-3">
           <button
             type="button"
-            onClick={() => setScreen("landing")}
+            onClick={() => {
+              syncPath("/");
+              setScreen("landing");
+            }}
             className="flex items-center gap-2.5 text-left"
           >
-            <div className="w-9 h-9 rounded-xl bg-indigo-600 text-white flex items-center justify-center shadow-sm">
+            <div
+              className={`w-9 h-9 rounded-xl text-white flex items-center justify-center shadow-sm ${
+                isOfficer ? "bg-amber-600" : "bg-indigo-600"
+              }`}
+            >
               <ShieldCheck className="w-5 h-5" />
             </div>
             <div>
               <h1 className="text-sm sm:text-base font-bold text-slate-900 leading-tight">
-                Saahayak
+                Saahayak {isOfficer ? "• Officer Portal" : "• Citizen Portal"}
               </h1>
               <p className="text-[11px] text-slate-500">
-                Agentic AI Civic Grievance Redressal • Nanded District
+                {isOfficer
+                  ? "District Triage, Policy Audit & Observability Console • Nanded"
+                  : "Multilingual Civic Grievance Assistant & Ticket Tracker • Nanded"}
               </p>
             </div>
           </button>
 
-          {/* View Switcher */}
-          <nav className="flex flex-wrap items-center gap-1.5 bg-slate-100 p-1 rounded-xl">
-            <NavTab
-              active={activeView === "citizen"}
-              onClick={() => setActiveView("citizen")}
-              icon={<MessageSquarePlus className="w-4 h-4" />}
-              label="Citizen Chatbot"
-            />
-            <NavTab
-              active={activeView === "officer"}
-              onClick={() => setActiveView("officer")}
-              icon={<LayoutDashboard className="w-4 h-4" />}
-              label="Officer Command Centre"
-            />
-            <NavTab
-              active={activeView === "observability"}
-              onClick={() => setActiveView("observability")}
-              icon={<Activity className="w-4 h-4" />}
-              label="Observability & Trace Explorer"
-            />
-          </nav>
+          {/* Role-Specific Navigation */}
+          {isOfficer ? (
+            <nav className="flex flex-wrap items-center gap-1.5 bg-slate-100 p-1 rounded-xl">
+              <NavTab
+                active={activeView !== "observability"}
+                onClick={() => setActiveView("officer")}
+                icon={<LayoutDashboard className="w-4 h-4" />}
+                label="Officer Command Centre"
+              />
+              <NavTab
+                active={activeView === "observability"}
+                onClick={() => setActiveView("observability")}
+                icon={<Activity className="w-4 h-4" />}
+                label="Observability & Trace Explorer"
+              />
+            </nav>
+          ) : (
+            <div className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-indigo-50 border border-indigo-200 text-xs font-semibold text-indigo-700">
+              <MessageSquarePlus className="w-4 h-4" />
+              <span>Citizen Grievance Chatbot &amp; My Tickets</span>
+            </div>
+          )}
 
           {/* Actions + User Logout */}
           <div className="flex items-center gap-2">
-            <button
-              type="button"
-              disabled={scanning}
-              onClick={handleRunSlaScan}
-              className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl bg-amber-500 hover:bg-amber-600 text-white text-xs font-semibold shadow-sm transition disabled:opacity-50"
-            >
-              <AlertTriangle className="w-3.5 h-3.5" />
-              <span>{scanning ? "Scanning..." : "Run Proactive SLA Scan"}</span>
-            </button>
+            {isOfficer && (
+              <button
+                type="button"
+                disabled={scanning}
+                onClick={handleRunSlaScan}
+                className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl bg-amber-500 hover:bg-amber-600 text-white text-xs font-semibold shadow-sm transition disabled:opacity-50"
+              >
+                <AlertTriangle className="w-3.5 h-3.5" />
+                <span>{scanning ? "Scanning..." : "Run Proactive SLA Scan"}</span>
+              </button>
+            )}
             <button
               type="button"
               onClick={refreshAll}
@@ -234,7 +278,7 @@ export default function App() {
           </div>
         )}
 
-        {activeView === "citizen" && (
+        {!isOfficer && (
           <CitizenPortal
             user={auth?.user}
             metadata={metadata}
@@ -242,15 +286,16 @@ export default function App() {
             onDataChanged={refreshAll}
           />
         )}
-        {activeView === "officer" && (
+        {isOfficer && activeView !== "observability" && (
           <OfficerQueue
             user={auth?.user}
             grievances={grievances}
+            departments={metadata?.departments || []}
             observability={observability}
             onDataChanged={refreshAll}
           />
         )}
-        {activeView === "observability" && (
+        {isOfficer && activeView === "observability" && (
           <ObservabilityExplorer observability={observability} />
         )}
       </main>
