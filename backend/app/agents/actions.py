@@ -228,6 +228,30 @@ def _utcnow() -> datetime:
     return datetime.now(timezone.utc)
 
 
+def _extract_citizen_contacts(
+    raw_contact: str | None,
+    citizen_email: str | None = None,
+    citizen_phone: str | None = None,
+) -> tuple[str, str]:
+    """Parse explicit or pipe-delimited citizen email and phone safely."""
+    raw = (raw_contact or "").strip()
+    resolved_email = (citizen_email or "").strip()
+    if not resolved_email and "@" in raw:
+        for part in raw.split("|"):
+            if "@" in part:
+                resolved_email = part.strip()
+                break
+
+    resolved_phone = (citizen_phone or "").strip()
+    if not resolved_phone and raw:
+        for part in raw.split("|"):
+            p = part.strip()
+            if p and "@" not in p:
+                resolved_phone = p
+                break
+    return resolved_email, resolved_phone
+
+
 def _build_citizen_confirmation_html(
     *,
     citizen_display: str,
@@ -240,13 +264,24 @@ def _build_citizen_confirmation_html(
     status: str,
     sla_str: str,
     summary_text: str,
+    header_title: str = "Complaint Submission Confirmation",
+    intro_text: str = (
+        "Thank you for reaching out to Saahayak. Your complaint has been successfully logged "
+        "and assigned for action. Below is a summary of your ticket:"
+    ),
+    footer_banner: str = (
+        "Our team is reviewing your grievance, and you will receive status updates as soon as "
+        "possible via <strong>Email and SMS</strong>."
+    ),
+    officer_update_note: str | None = None,
+    resolution_text: str | None = None,
 ) -> str:
-    """Render a clean tabular HTML confirmation email compatible with Gmail light/dark modes."""
+    """Render a clean tabular HTML notification email compatible with Gmail light/dark modes."""
     esc = html_lib.escape
     status_lower = (status or "").lower()
     if "resolved" in status_lower:
         status_bg, status_fg = "#dcfce7", "#166534"
-    elif "review" in status_lower:
+    elif "review" in status_lower or "disputed" in status_lower:
         status_bg, status_fg = "#fef3c7", "#92400e"
     else:
         status_bg, status_fg = "#dbeafe", "#1e40af"
@@ -284,6 +319,10 @@ def _build_citizen_confirmation_html(
             ("Complaint Summary", esc(summary_text)),
         ]
     )
+    if officer_update_note:
+        rows.append(("Officer Update Notes", esc(officer_update_note)))
+    if resolution_text:
+        rows.append(("Official Resolution", f"<strong>{esc(resolution_text)}</strong>"))
 
     row_html_parts: list[str] = []
     for idx, (label, val_html) in enumerate(rows):
@@ -301,11 +340,11 @@ def _build_citizen_confirmation_html(
         '<table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="max-width:620px;margin:0 auto;background:#ffffff;border:1px solid #cbd5e1;border-radius:12px;overflow:hidden;">'
         '<tr><td style="background:#312e81;padding:20px 24px;color:#ffffff;">'
         '<div style="font-size:11px;letter-spacing:1.2px;text-transform:uppercase;color:#c7d2fe;font-weight:700;">Saahayak Grievance Portal</div>'
-        '<div style="font-size:19px;font-weight:700;margin-top:4px;color:#ffffff;">Complaint Submission Confirmation</div>'
+        f'<div style="font-size:19px;font-weight:700;margin-top:4px;color:#ffffff;">{esc(header_title)}</div>'
         '</td></tr>'
         '<tr><td style="padding:22px 24px;color:#0f172a;background:#ffffff;">'
         f'<p style="margin:0 0 10px 0;font-size:14px;color:#0f172a;">Dear <strong>{esc(citizen_display)}</strong>,</p>'
-        '<p style="margin:0 0 18px 0;font-size:14px;color:#334155;line-height:1.5;">Thank you for reaching out to Saahayak. Your complaint has been successfully logged and assigned for action. Below is a summary of your ticket:</p>'
+        f'<p style="margin:0 0 18px 0;font-size:14px;color:#334155;line-height:1.5;">{esc(intro_text)}</p>'
         '<table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="border-collapse:collapse;border:1px solid #e2e8f0;border-radius:8px;overflow:hidden;">'
         '<thead><tr style="background:#eef2ff;">'
         '<th align="left" style="padding:10px 14px;font-size:12px;text-transform:uppercase;letter-spacing:0.6px;color:#312e81;border-bottom:1px solid #cbd5e1;">Field</th>'
@@ -314,13 +353,143 @@ def _build_citizen_confirmation_html(
         f"<tbody>{table_rows}</tbody>"
         "</table>"
         '<div style="margin-top:18px;padding:12px 14px;background:#ecfdf5;border:1px solid #a7f3d0;border-radius:8px;font-size:13px;color:#065f46;line-height:1.5;">'
-        "Our team is reviewing your grievance, and you will receive status updates as soon as possible via <strong>Email and SMS</strong>."
+        f"{footer_banner}"
         "</div>"
         '<p style="margin:18px 0 0 0;font-size:13px;color:#475569;line-height:1.5;">Warm regards,<br/><strong style="color:#0f172a;">Saahayak Citizen Grievance Redressal Team</strong></p>'
         "</td></tr>"
         "</table>"
         "</body></html>"
     )
+
+
+def _dispatch_citizen_notifications(
+    *,
+    db: Session,
+    ticket_id: str,
+    identity_hiding: bool,
+    resolved_email: str,
+    resolved_phone: str,
+    citizen_subject: str,
+    citizen_email_body: str,
+    citizen_email_html: str,
+    citizen_sms_body: str,
+    status: str,
+    now: datetime,
+) -> tuple[str, str, dict[str, Any]]:
+    """Send Email + SMS to citizen unless protected/invalid, and record WebhookReceipts."""
+    email_target_masked = (
+        "REDACTED_IDENTITY_HIDING"
+        if identity_hiding
+        else (resolved_email or "not-provided@example.invalid")
+    )
+    phone_target_masked = (
+        "REDACTED_IDENTITY_HIDING"
+        if identity_hiding
+        else (resolved_phone or "not-provided")
+    )
+
+    can_email = (
+        not identity_hiding
+        and bool(resolved_email)
+        and "@" in resolved_email
+        and ".invalid" not in resolved_email.lower()
+    )
+    if can_email:
+        citizen_mail_res = _dispatch_nodemailer(
+            to=resolved_email,
+            subject=citizen_subject,
+            text=citizen_email_body,
+            html=citizen_email_html,
+        )
+    else:
+        citizen_mail_res = {
+            "ok": True,
+            "provider": "nodemailer",
+            "simulated": True,
+            "transport": "identity-protected" if identity_hiding else "not-provided",
+            "messageId": f"<mock-{ticket_id}@saahayak.local>",
+        }
+
+    email_channel = (
+        "NODEMAILER_SMTP"
+        if not citizen_mail_res.get("simulated", True)
+        else "MOCK_EMAIL"
+    )
+    citizen_email_receipt = {
+        "simulated": bool(citizen_mail_res.get("simulated", True)),
+        "provider": "nodemailer",
+        "transport": citizen_mail_res.get("transport", "jsonTransport"),
+        "message_id": citizen_mail_res.get("messageId"),
+        "to": email_target_masked,
+        "subject": citizen_subject,
+        "message": citizen_email_body,
+        "nodemailer_result": citizen_mail_res,
+    }
+    db.add(
+        WebhookReceipt(
+            ticket_id=ticket_id,
+            webhook_id=email_target_masked,
+            channel=email_channel,
+            payload=json.dumps(citizen_email_receipt, ensure_ascii=False),
+            timestamp=now,
+        )
+    )
+
+    can_sms = (
+        not identity_hiding
+        and bool(resolved_phone)
+        and ".invalid" not in resolved_phone.lower()
+    )
+    sms_res = (
+        _dispatch_sms(resolved_phone, citizen_sms_body)
+        if can_sms
+        else {
+            "ok": True,
+            "provider": "mock-sms-gateway",
+            "simulated": True,
+            "to": phone_target_masked,
+        }
+    )
+    sms_channel = (
+        "SMS_WEBHOOK"
+        if not sms_res.get("simulated", True)
+        else "MOCK_SMS"
+    )
+    citizen_sms_receipt = {
+        "simulated": bool(sms_res.get("simulated", True)),
+        "provider": sms_res.get("provider", "mock-sms-gateway"),
+        "to": phone_target_masked,
+        "ticket_id": ticket_id,
+        "status": status,
+        "message": citizen_sms_body,
+        "sms_result": sms_res,
+    }
+    db.add(
+        WebhookReceipt(
+            ticket_id=ticket_id,
+            webhook_id=phone_target_masked,
+            channel=sms_channel,
+            payload=json.dumps(citizen_sms_receipt, ensure_ascii=False),
+            timestamp=now,
+        )
+    )
+
+    return email_channel, sms_channel, {
+        "email": {
+            "channel": email_channel,
+            "to": email_target_masked,
+            "subject": citizen_subject,
+            "message": citizen_email_body,
+            "message_id": citizen_mail_res.get("messageId"),
+            "simulated": bool(citizen_mail_res.get("simulated", True)),
+        },
+        "sms": {
+            "channel": sms_channel,
+            "to": phone_target_masked,
+            "message": citizen_sms_body,
+            "simulated": bool(sms_res.get("simulated", True)),
+        },
+    }
 
 
 def _derive_ticket_status(decision: PolicyDecision) -> str:
@@ -516,21 +685,11 @@ def execute_grievance_actions(
         db.add(receipt)
 
     # Also send citizen acknowledgment via Email (Nodemailer) and SMS
-    raw_contact = (grievance.citizen_contact or "").strip()
-    resolved_email = (citizen_email or "").strip()
-    if not resolved_email and "@" in raw_contact:
-        for part in raw_contact.split("|"):
-            if "@" in part:
-                resolved_email = part.strip()
-                break
-
-    resolved_phone = (citizen_phone or "").strip()
-    if not resolved_phone and raw_contact:
-        for part in raw_contact.split("|"):
-            p = part.strip()
-            if p and "@" not in p:
-                resolved_phone = p
-                break
+    resolved_email, resolved_phone = _extract_citizen_contacts(
+        grievance.citizen_contact,
+        citizen_email=citizen_email,
+        citizen_phone=citizen_phone,
+    )
 
     dept_label = dept.department_name if dept else (policy_decision.responsible_department or dept_id)
     cat_label = (
@@ -581,90 +740,18 @@ def execute_grievance_actions(
         f"Status: {status}. You will receive updates as soon as possible."
     )
 
-    email_target_masked = (
-        "REDACTED_IDENTITY_HIDING"
-        if policy_decision.identity_hiding
-        else (resolved_email or "not-provided@example.invalid")
-    )
-    phone_target_masked = (
-        "REDACTED_IDENTITY_HIDING"
-        if policy_decision.identity_hiding
-        else (resolved_phone or "not-provided")
-    )
-
-    if not policy_decision.identity_hiding and resolved_email and "@" in resolved_email:
-        citizen_mail_res = _dispatch_nodemailer(
-            to=resolved_email,
-            subject=citizen_subject,
-            text=citizen_email_body,
-            html=citizen_email_html,
-        )
-    else:
-        citizen_mail_res = {
-            "ok": True,
-            "provider": "nodemailer",
-            "simulated": True,
-            "transport": "identity-protected" if policy_decision.identity_hiding else "not-provided",
-            "messageId": f"<mock-{grievance.ticket_id}@saahayak.local>",
-        }
-
-    email_channel = (
-        "NODEMAILER_SMTP"
-        if not citizen_mail_res.get("simulated", True)
-        else "MOCK_EMAIL"
-    )
-    citizen_email_receipt = {
-        "simulated": bool(citizen_mail_res.get("simulated", True)),
-        "provider": "nodemailer",
-        "transport": citizen_mail_res.get("transport", "jsonTransport"),
-        "message_id": citizen_mail_res.get("messageId"),
-        "to": email_target_masked,
-        "subject": citizen_subject,
-        "message": citizen_email_body,
-        "nodemailer_result": citizen_mail_res,
-    }
-    db.add(
-        WebhookReceipt(
-            ticket_id=grievance.ticket_id,
-            webhook_id=email_target_masked,
-            channel=email_channel,
-            payload=json.dumps(citizen_email_receipt, ensure_ascii=False),
-            timestamp=now,
-        )
-    )
-
-    sms_res = (
-        _dispatch_sms(resolved_phone, citizen_sms_body)
-        if (not policy_decision.identity_hiding and resolved_phone)
-        else {
-            "ok": True,
-            "provider": "mock-sms-gateway",
-            "simulated": True,
-            "to": phone_target_masked,
-        }
-    )
-    sms_channel = (
-        "SMS_WEBHOOK"
-        if not sms_res.get("simulated", True)
-        else "MOCK_SMS"
-    )
-    citizen_sms_receipt = {
-        "simulated": bool(sms_res.get("simulated", True)),
-        "provider": sms_res.get("provider", "mock-sms-gateway"),
-        "to": phone_target_masked,
-        "ticket_id": grievance.ticket_id,
-        "status": status,
-        "message": citizen_sms_body,
-        "sms_result": sms_res,
-    }
-    db.add(
-        WebhookReceipt(
-            ticket_id=grievance.ticket_id,
-            webhook_id=phone_target_masked,
-            channel=sms_channel,
-            payload=json.dumps(citizen_sms_receipt, ensure_ascii=False),
-            timestamp=now,
-        )
+    email_channel, sms_channel, notifications = _dispatch_citizen_notifications(
+        db=db,
+        ticket_id=grievance.ticket_id,
+        identity_hiding=policy_decision.identity_hiding,
+        resolved_email=resolved_email,
+        resolved_phone=resolved_phone,
+        citizen_subject=citizen_subject,
+        citizen_email_body=citizen_email_body,
+        citizen_email_html=citizen_email_html,
+        citizen_sms_body=citizen_sms_body,
+        status=status,
+        now=now,
     )
 
     db.commit()
@@ -678,23 +765,111 @@ def execute_grievance_actions(
         "status": grievance.status,
         "escalation_alert_sent": grievance.escalation_alert_sent,
         "dispatched_channels": ["MOCK_WEBHOOK", email_channel, sms_channel, "MOCK_WHATSAPP"],
-        "notifications": {
-            "email": {
-                "channel": email_channel,
-                "to": email_target_masked,
-                "subject": citizen_subject,
-                "message": citizen_email_body,
-                "message_id": citizen_mail_res.get("messageId"),
-                "simulated": bool(citizen_mail_res.get("simulated", True)),
-            },
-            "sms": {
-                "channel": sms_channel,
-                "to": phone_target_masked,
-                "message": citizen_sms_body,
-                "simulated": bool(sms_res.get("simulated", True)),
-            },
-        },
+        "notifications": notifications,
     }
+
+
+def notify_citizen_status_update(
+    db: Session,
+    grievance: Grievance,
+    officer_name: str,
+    notes: str,
+) -> dict[str, Any]:
+    """Notify the citizen via Email and SMS when an officer updates or resolves a grievance."""
+    cat = (
+        db.query(CategoryMaster)
+        .filter(CategoryMaster.category_id == grievance.category_id)
+        .first()
+    )
+    dept = (
+        db.query(Department)
+        .filter(Department.department_id == grievance.department_id)
+        .first()
+    )
+    identity_hiding = bool(getattr(cat, "identity_hiding", False))
+    resolved_email, resolved_phone = _extract_citizen_contacts(grievance.citizen_contact)
+
+    dept_label = dept.department_name if dept else (grievance.department_id or "Assigned Department")
+    cat_label = (
+        f"{cat.category} — {cat.subcategory}"
+        if cat
+        else (grievance.category_id or "Civic Grievance")
+    )
+    citizen_display = (
+        "Citizen"
+        if identity_hiding
+        else ((grievance.citizen_name or "").strip() or "Citizen")
+    )
+    sla_str = str(grievance.sla_deadline or "As per department SLA")[:10]
+    loc_parts = [p for p in [grievance.location, grievance.taluka] if p]
+    location_label = ", ".join(loc_parts) if loc_parts else "Nanded District"
+    summary_text = (grievance.description or grievance.raw_input or "").strip() or "Submitted civic grievance"
+    status = grievance.status or "In Progress"
+    is_resolved = status.lower() == "resolved"
+
+    header_title = "Complaint Resolved Notice" if is_resolved else "Complaint Status Update"
+    intro_text = (
+        f"Your grievance ({grievance.ticket_id}) has been marked Resolved by {officer_name}."
+        if is_resolved
+        else f"An update has been recorded on your grievance ({grievance.ticket_id}) by {officer_name}."
+    )
+    footer_banner = (
+        "If the issue remains unresolved, you may reopen or dispute this ticket anytime from the Citizen Portal."
+        if is_resolved
+        else "Our team continues to track your grievance against target service levels."
+    )
+    subject = (
+        f"Saahayak Update: Ticket {grievance.ticket_id} Marked {status}"
+    )
+    email_body = (
+        f"Dear {citizen_display},\n\n"
+        f"{intro_text}\n\n"
+        f"Ticket Reference ID: {grievance.ticket_id}\n"
+        f"Category: {cat_label}\n"
+        f"Assigned Department: {dept_label}\n"
+        f"Current Status: {status}\n"
+        f"Officer Notes: {notes}\n"
+        + (f"Official Resolution: {grievance.resolution_text}\n" if grievance.resolution_text else "")
+        + f"\n{footer_banner}\n\nWarm regards,\nSaahayak Citizen Grievance Redressal Team"
+    )
+    email_html = _build_citizen_confirmation_html(
+        citizen_display=citizen_display,
+        ticket_id=grievance.ticket_id,
+        incident_id=grievance.incident_id,
+        cat_label=cat_label,
+        dept_label=dept_label,
+        urgency=grievance.urgency or "MEDIUM",
+        location_label=location_label,
+        status=status,
+        sla_str=sla_str,
+        summary_text=summary_text,
+        header_title=header_title,
+        intro_text=intro_text,
+        footer_banner=footer_banner,
+        officer_update_note=f"{officer_name}: {notes}" if notes else officer_name,
+        resolution_text=grievance.resolution_text,
+    )
+    sms_body = (
+        f"Saahayak Update ({grievance.ticket_id}): Status changed to {status} by {dept_label}."
+        + (f" Note: {notes[:80]}" if notes else "")
+    )
+
+    now = _utcnow()
+    _, _, notifications = _dispatch_citizen_notifications(
+        db=db,
+        ticket_id=grievance.ticket_id,
+        identity_hiding=identity_hiding,
+        resolved_email=resolved_email,
+        resolved_phone=resolved_phone,
+        citizen_subject=subject,
+        citizen_email_body=email_body,
+        citizen_email_html=email_html,
+        citizen_sms_body=sms_body,
+        status=status,
+        now=now,
+    )
+    db.commit()
+    return notifications
 
 
 def record_status_transition(
@@ -740,10 +915,10 @@ class ActionExecutorAgent(BaseAgent):
         capability="Autonomous Backend Execution",
         tagline="AGENTIC TOOLS",
         description=(
-            "Applies SQLite status & assignee mutations, logs immutable AI_SYSTEM audit trails, "
-            "sends emails via Nodemailer, simulates WhatsApp updates, and dispatches webhooks."
+            "Applies database status & assignee mutations, logs immutable AI_SYSTEM audit trails, "
+            "sends Email/SMS updates, simulates WhatsApp, and dispatches webhooks."
         ),
-        tools=("sqlite_ticket_mutator", "audit_logger", "nodemailer_worker", "whatsapp_notifier", "webhook_dispatcher"),
+        tools=("db_ticket_mutator", "audit_logger", "nodemailer_worker", "sms_notifier", "whatsapp_notifier", "webhook_dispatcher"),
     )
 
     def run(

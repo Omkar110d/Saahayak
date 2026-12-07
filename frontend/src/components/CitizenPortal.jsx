@@ -260,6 +260,7 @@ export default function CitizenPortal({
   const [disputeTicketId, setDisputeTicketId] = useState(null);
   const [disputeReason, setDisputeReason] = useState("");
   const [disputing, setDisputing] = useState(false);
+  const [confirmingResolution, setConfirmingResolution] = useState(false);
 
   useEffect(() => {
     if (user?.name) setCitizenName(user.name);
@@ -928,6 +929,30 @@ export default function CitizenPortal({
     }
   };
 
+  const handleConfirmResolution = async (ticketId) => {
+    if (confirmingResolution) return;
+    setError("");
+    setConfirmingResolution(true);
+    try {
+      const res = await api.confirmResolution(ticketId, {
+        citizen_feedback: "Confirmed resolved by citizen.",
+      });
+      if (selectedTicket?.ticket_id === ticketId) {
+        setSelectedTicket(res.ticket);
+      }
+      if (lastSubmittedResult?.ticket?.ticket_id === ticketId) {
+        setLastSubmittedResult((prev) =>
+          prev ? { ...prev, ticket: res.ticket } : prev
+        );
+      }
+      await onDataChanged();
+    } catch (err) {
+      setError(err.message);
+    } finally {
+      setConfirmingResolution(false);
+    }
+  };
+
   const categories = metadata?.categories || [];
   const talukas = metadata?.talukas || [];
 
@@ -1079,12 +1104,14 @@ export default function CitizenPortal({
                 disputeTicketId={disputeTicketId}
                 disputeReason={disputeReason}
                 disputing={disputing}
+                confirmingResolution={confirmingResolution}
                 onStartDispute={(tid) => {
                   setDisputeTicketId(disputeTicketId === tid ? null : tid);
                   setDisputeReason("");
                 }}
                 onDisputeReasonChange={setDisputeReason}
                 onSubmitDispute={handleDisputeSubmit}
+                onConfirmResolution={handleConfirmResolution}
                 onSimulateDuplicate={handleSimulateDuplicateReport}
               />
             ) : (
@@ -1592,12 +1619,14 @@ export default function CitizenPortal({
                     disputeTicketId={disputeTicketId}
                     disputeReason={disputeReason}
                     disputing={disputing}
+                    confirmingResolution={confirmingResolution}
                     onStartDispute={(tid) => {
                       setDisputeTicketId(disputeTicketId === tid ? null : tid);
                       setDisputeReason("");
                     }}
                     onDisputeReasonChange={setDisputeReason}
                     onSubmitDispute={handleDisputeSubmit}
+                    onConfirmResolution={handleConfirmResolution}
                     onSimulateDuplicate={handleSimulateDuplicateReport}
                   />
                 )}
@@ -1772,9 +1801,11 @@ function TicketSummaryCard({
   disputeTicketId,
   disputeReason,
   disputing,
+  confirmingResolution,
   onStartDispute,
   onDisputeReasonChange,
   onSubmitDispute,
+  onConfirmResolution,
   onSimulateDuplicate,
 }) {
   return (
@@ -1892,6 +1923,17 @@ function TicketSummaryCard({
       )}
 
       <div className="flex flex-wrap items-center gap-2 pt-1">
+        {ticket.status === "Resolved" && (
+          <button
+            type="button"
+            disabled={confirmingResolution}
+            onClick={() => onConfirmResolution(ticket.ticket_id)}
+            className="inline-flex items-center gap-1.5 text-xs font-semibold text-emerald-800 px-3 py-1.5 rounded-xl bg-emerald-50 hover:bg-emerald-100 border border-emerald-200 transition disabled:opacity-50"
+          >
+            <CheckCircle2 className="w-3.5 h-3.5" />
+            {confirmingResolution ? "Confirming..." : "Confirm Resolution"}
+          </button>
+        )}
         {ticket.status !== "DISPUTED_REOPENED" && (
           <button
             type="button"
@@ -1949,6 +1991,7 @@ function TicketSummaryCard({
 export function StatusPill({ status }) {
   const styles = {
     Resolved: "bg-emerald-100 text-emerald-800 border-emerald-200",
+    Closed: "bg-teal-100 text-teal-800 border-teal-200",
     "Human Review Required": "bg-rose-100 text-rose-800 border-rose-200",
     DISPUTED_REOPENED: "bg-purple-100 text-purple-800 border-purple-200",
     "In Progress": "bg-sky-100 text-sky-800 border-sky-200",

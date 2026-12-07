@@ -166,7 +166,7 @@ export default function LandingPage({ onNavigateAuth }) {
               6 Coordinated Agentic Capabilities
             </h2>
             <p className="text-sm text-slate-400 mt-1">
-              Built on SQLite, FAISS vector memory, Gemini Intake, and Langfuse Observability
+              Built on PostgreSQL (Neon) / SQLite, FAISS vector memory, Gemini Intake, and Langfuse Observability
             </p>
           </div>
           <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-5">

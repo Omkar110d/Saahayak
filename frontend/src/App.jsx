@@ -291,6 +291,7 @@ export default function App() {
             user={auth?.user}
             grievances={grievances}
             departments={metadata?.departments || []}
+            talukas={metadata?.talukas || []}
             observability={observability}
             onDataChanged={refreshAll}
           />

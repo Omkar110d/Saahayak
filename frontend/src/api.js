@@ -90,8 +90,23 @@ export const api = {
       method: "POST",
       body: JSON.stringify(payload),
     }),
+  confirmResolution: (ticketId, payload = {}) =>
+    request(`/api/grievances/${encodeURIComponent(ticketId)}/confirm-resolution`, {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
   officerAction: (ticketId, payload) =>
     request(`/api/grievances/${encodeURIComponent(ticketId)}/officer-action`, {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  reassignGrievance: (ticketId, payload) =>
+    request(`/api/grievances/${encodeURIComponent(ticketId)}/assign`, {
+      method: "PATCH",
+      body: JSON.stringify(payload),
+    }),
+  createWorkOrder: (payload) =>
+    request("/api/work-orders", {
       method: "POST",
       body: JSON.stringify(payload),
     }),

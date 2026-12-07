@@ -26,7 +26,12 @@ if str(BACKEND_DIR) not in sys.path:
     sys.path.insert(0, str(BACKEND_DIR))
 
 from app.agents import get_agent_catalog  # noqa: E402
-from app.agents.actions import record_status_transition  # noqa: E402
+from app.agents.actions import (  # noqa: E402
+    _dispatch_webhook,
+    _utcnow,
+    notify_citizen_status_update,
+    record_status_transition,
+)
 from app.agents.intake import (  # noqa: E402
     IMAGE_REQUIRED_CATEGORIES,
     TALUKA_LIST,
@@ -175,6 +180,10 @@ class DisputeRequest(BaseModel):
     citizen_feedback: str | None = None
 
 
+class ConfirmResolutionRequest(BaseModel):
+    citizen_feedback: str | None = None
+
+
 class ClusterConfirmRequest(BaseModel):
     officer_name: str = "District Duty Officer"
     notes: str = "Human officer confirmed suggested incident cluster."
@@ -185,6 +194,22 @@ class OfficerActionRequest(BaseModel):
     resolution_text: str | None = None
     officer_name: str = "Duty Officer (Demo)"
     notes: str = "Reviewed by human officer."
+
+
+class ReassignRequest(BaseModel):
+    department_id: str | None = None
+    assignee: str | None = None
+    officer_name: str = "District Duty Officer"
+    notes: str = "Reassigned via Officer Command Centre."
+
+
+class WorkOrderRequest(BaseModel):
+    ticket_id: str = Field(..., min_length=3)
+    department_id: str | None = None
+    title: str | None = None
+    instructions: str = Field(..., min_length=3)
+    priority: str = Field(default="HIGH")
+    officer_name: str = "District Duty Officer"
 
 
 def _mask_email(email: str) -> str:
@@ -672,6 +697,50 @@ def list_grievances(
     return {"count": len(items), "grievances": items}
 
 
+def _record_department_webhook_event(
+    db: Session,
+    grievance: Grievance,
+    event_name: str,
+    extra_payload: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Dispatch department webhook (mock or configured WEBHOOK_TARGET_URL) and store receipt."""
+    dept = (
+        db.query(Department)
+        .filter(Department.department_id == grievance.department_id)
+        .first()
+        if grievance.department_id
+        else None
+    )
+    webhook_id = (
+        dept.mock_webhook_id
+        if dept and dept.mock_webhook_id
+        else f"MOCK-WEBHOOK-{grievance.department_id or 'D020'}"
+    )
+    payload: dict[str, Any] = {
+        "event": event_name,
+        "ticket_id": grievance.ticket_id,
+        "incident_id": grievance.incident_id,
+        "department_id": grievance.department_id,
+        "department_name": dept.department_name if dept else grievance.department_id,
+        "status": grievance.status,
+    }
+    if extra_payload:
+        payload.update(extra_payload)
+    dispatch_res = _dispatch_webhook(payload)
+    payload["simulated"] = bool(dispatch_res.get("simulated", True))
+    payload["dispatch"] = dispatch_res
+    db.add(
+        WebhookReceipt(
+            ticket_id=grievance.ticket_id,
+            webhook_id=webhook_id,
+            channel="MOCK_WEBHOOK",
+            payload=json.dumps(payload, ensure_ascii=False),
+            timestamp=_utcnow(),
+        )
+    )
+    return dispatch_res
+
+
 @app.post("/api/grievances/{ticket_id}/dispute")
 def dispute_grievance(
     ticket_id: str, payload: DisputeRequest, db: Session = Depends(get_db)
@@ -701,48 +770,80 @@ def dispute_grievance(
         model="citizen-dispute-policy-gate",
         confidence=1.0,
     )
-
-    dept = (
-        db.query(Department)
-        .filter(Department.department_id == updated.department_id)
-        .first()
-    )
-    db.add(
-        WebhookReceipt(
-            ticket_id=updated.ticket_id,
-            webhook_id=dept.mock_webhook_id if dept and dept.mock_webhook_id else "MOCK-WEBHOOK-D020",
-            channel="MOCK_WEBHOOK",
-            payload=json.dumps(
-                {
-                    "simulated": True,
-                    "event": "DISPUTED_REOPENED",
-                    "ticket_id": updated.ticket_id,
-                    "routed_to": "HUMAN_REVIEW",
-                    "reason": payload.reason,
-                },
-                ensure_ascii=False,
-            ),
-            timestamp=datetime.now(timezone.utc),
-        )
+    _record_department_webhook_event(
+        db=db,
+        grievance=updated,
+        event_name="DISPUTED_REOPENED",
+        extra_payload={"routed_to": "HUMAN_REVIEW", "reason": payload.reason},
     )
     db.commit()
 
-    cat_map = {c.category_id: c for c in db.query(CategoryMaster).all()}
-    dept_map = {d.department_id: d for d in db.query(Department).all()}
-    cluster_map = {cl.incident_id: cl for cl in db.query(IncidentCluster).all()}
-
     return {
-        "ticket": _serialize_grievance(updated, cat_map, dept_map, cluster_map, include_pii=True),
+        "ticket": _serialize_single_grievance(db, updated, include_pii=True),
         "routing_state": "HUMAN_REVIEW",
         "message": "Ticket reopened into DISPUTED_REOPENED and escalated to HUMAN_REVIEW.",
     }
+
+
+@app.post("/api/grievances/{ticket_id}/confirm-resolution")
+def confirm_resolution(
+    ticket_id: str,
+    payload: ConfirmResolutionRequest,
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    """Allow citizen to confirm a resolution and close the grievance cleanly."""
+    grievance = db.query(Grievance).filter(Grievance.ticket_id == ticket_id).first()
+    if grievance is None:
+        raise HTTPException(status_code=404, detail=f"Ticket {ticket_id} not found")
+
+    feedback = (payload.citizen_feedback or "").strip() or "Confirmed resolved by citizen."
+    existing_res = (grievance.resolution_text or "").strip()
+    next_res = (
+        f"{existing_res} [Confirmed by Citizen: {feedback}]"
+        if existing_res
+        else f"Confirmed by Citizen: {feedback}"
+    )
+    grievance.escalation_alert_sent = False
+
+    updated = record_status_transition(
+        db=db,
+        grievance=grievance,
+        new_status="Closed",
+        actor="CITIZEN",
+        reasoning=f"Citizen confirmed resolution: {feedback}",
+        action_type="CITIZEN_CONFIRMED_RESOLUTION",
+        resolution_text=next_res,
+        model="citizen-portal",
+        confidence=1.0,
+    )
+    _record_department_webhook_event(
+        db=db,
+        grievance=updated,
+        event_name="CITIZEN_CONFIRMED_RESOLUTION",
+        extra_payload={"citizen_feedback": feedback},
+    )
+    db.commit()
+
+    return {
+        "ticket": _serialize_single_grievance(db, updated, include_pii=True),
+        "message": "Resolution confirmed by citizen and ticket marked Closed.",
+    }
+
+
+def _serialize_single_grievance(
+    db: Session, grievance: Grievance, *, include_pii: bool = True
+) -> dict[str, Any]:
+    cat_map = {c.category_id: c for c in db.query(CategoryMaster).all()}
+    dept_map = {d.department_id: d for d in db.query(Department).all()}
+    cluster_map = {cl.incident_id: cl for cl in db.query(IncidentCluster).all()}
+    return _serialize_grievance(grievance, cat_map, dept_map, cluster_map, include_pii=include_pii)
 
 
 @app.post("/api/grievances/{ticket_id}/officer-action")
 def officer_action(
     ticket_id: str, payload: OfficerActionRequest, db: Session = Depends(get_db)
 ) -> dict[str, Any]:
-    """Allow human officer to update status or resolve a ticket with an audit entry."""
+    """Allow human officer to update status or resolve a ticket with audit + citizen notification."""
     grievance = db.query(Grievance).filter(Grievance.ticket_id == ticket_id).first()
     if grievance is None:
         raise HTTPException(status_code=404, detail=f"Ticket {ticket_id} not found")
@@ -758,11 +859,141 @@ def officer_action(
         model="human-officer-console",
         confidence=1.0,
     )
+    notifications = notify_citizen_status_update(
+        db=db,
+        grievance=updated,
+        officer_name=payload.officer_name,
+        notes=payload.notes,
+    )
+    webhook_res = _record_department_webhook_event(
+        db=db,
+        grievance=updated,
+        event_name="OFFICER_RESOLVED" if updated.status == "Resolved" else "OFFICER_STATUS_UPDATE",
+        extra_payload={
+            "officer_name": payload.officer_name,
+            "notes": payload.notes,
+            "resolution_text": updated.resolution_text,
+        },
+    )
+    db.commit()
 
-    cat_map = {c.category_id: c for c in db.query(CategoryMaster).all()}
-    dept_map = {d.department_id: d for d in db.query(Department).all()}
-    cluster_map = {cl.incident_id: cl for cl in db.query(IncidentCluster).all()}
-    return {"ticket": _serialize_grievance(updated, cat_map, dept_map, cluster_map, include_pii=True)}
+    return {
+        "ticket": _serialize_single_grievance(db, updated, include_pii=True),
+        "notifications": notifications,
+        "webhook": webhook_res,
+    }
+
+
+@app.patch("/api/grievances/{ticket_id}/assign")
+def reassign_grievance(
+    ticket_id: str, payload: ReassignRequest, db: Session = Depends(get_db)
+) -> dict[str, Any]:
+    """Allow an officer to reassign department and/or assignee with an audit entry."""
+    grievance = db.query(Grievance).filter(Grievance.ticket_id == ticket_id).first()
+    if grievance is None:
+        raise HTTPException(status_code=404, detail=f"Ticket {ticket_id} not found")
+
+    prev_dept = grievance.department_id
+    prev_assignee = grievance.assignee
+    if payload.department_id:
+        dept = db.query(Department).filter(Department.department_id == payload.department_id).first()
+        if dept is None:
+            raise HTTPException(status_code=404, detail=f"Department {payload.department_id} not found")
+        grievance.department_id = dept.department_id
+        if not payload.assignee:
+            cat_match = (
+                db.query(CategoryMaster)
+                .filter(CategoryMaster.responsible_department_id == dept.department_id)
+                .first()
+            )
+            grievance.assignee = (
+                (cat_match.default_assignee if cat_match and cat_match.default_assignee else None)
+                or f"{dept.department_name} Duty Officer"
+            )
+    if payload.assignee is not None and payload.assignee.strip():
+        grievance.assignee = payload.assignee.strip()
+
+    db.add(
+        AuditLog(
+            ticket_id=grievance.ticket_id,
+            actor="HUMAN_OFFICER",
+            model="human-officer-console",
+            confidence=1.0,
+            timestamp=_utcnow(),
+            reasoning=(
+                f"{payload.officer_name}: Reassigned department {prev_dept} -> {grievance.department_id}, "
+                f"assignee {prev_assignee} -> {grievance.assignee}. {payload.notes}"
+            ),
+            action_type="HUMAN_OFFICER_REASSIGN",
+        )
+    )
+    db.commit()
+    db.refresh(grievance)
+    return {"ticket": _serialize_single_grievance(db, grievance, include_pii=True)}
+
+
+@app.post("/api/work-orders")
+def dispatch_work_order(
+    payload: WorkOrderRequest, db: Session = Depends(get_db)
+) -> dict[str, Any]:
+    """Create a synthetic field work-order dispatch receipt and audit entry for officers."""
+    grievance = db.query(Grievance).filter(Grievance.ticket_id == payload.ticket_id).first()
+    if grievance is None:
+        raise HTTPException(status_code=404, detail=f"Ticket {payload.ticket_id} not found")
+
+    target_dept_id = payload.department_id or grievance.department_id
+    dept = (
+        db.query(Department).filter(Department.department_id == target_dept_id).first()
+        if target_dept_id
+        else None
+    )
+    if payload.department_id and dept is None:
+        raise HTTPException(status_code=404, detail=f"Department {payload.department_id} not found")
+
+    work_order_id = f"WO-{uuid.uuid4().hex[:8].upper()}"
+    dept_name = dept.department_name if dept else (target_dept_id or "District Field Team")
+    title = (payload.title or f"Field Inspection & Action: {grievance.ticket_id}").strip()
+    now = _utcnow()
+
+    work_order_payload = {
+        "work_order_id": work_order_id,
+        "ticket_id": grievance.ticket_id,
+        "incident_id": grievance.incident_id,
+        "department_id": target_dept_id,
+        "department_name": dept_name,
+        "taluka": grievance.taluka,
+        "title": title,
+        "instructions": payload.instructions.strip(),
+        "priority": (payload.priority or "HIGH").upper(),
+        "dispatched_by": payload.officer_name,
+        "simulated": True,
+        "created_at": now.isoformat(),
+    }
+    db.add(
+        WebhookReceipt(
+            ticket_id=grievance.ticket_id,
+            webhook_id=(dept.mock_webhook_id if dept and dept.mock_webhook_id else "mock://work-orders"),
+            channel="MOCK_WORK_ORDER",
+            payload=json.dumps(work_order_payload, ensure_ascii=False),
+            timestamp=now,
+        )
+    )
+    db.add(
+        AuditLog(
+            ticket_id=grievance.ticket_id,
+            actor="HUMAN_OFFICER",
+            model="human-officer-console",
+            confidence=1.0,
+            timestamp=now,
+            reasoning=(
+                f"{payload.officer_name} dispatched work order {work_order_id} to {dept_name} "
+                f"({work_order_payload['priority']}): {payload.instructions.strip()}"
+            ),
+            action_type="WORK_ORDER_DISPATCHED",
+        )
+    )
+    db.commit()
+    return {"work_order": _sanitize_trace_value(work_order_payload), "ticket_id": grievance.ticket_id}
 
 
 @app.post("/api/predictive/scan")
@@ -976,6 +1207,8 @@ def get_observability_traces(
             }
             for c in clusters
         ],
+        "recurring_hotspots": _sanitize_trace_value(detect_recurring_hotspots(db)),
+        "bottlenecks": _sanitize_trace_value(get_supervisor_bottlenecks(db)),
         "agents": _serialize_agent_catalog(db),
     }
 
