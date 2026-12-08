@@ -1,19 +1,16 @@
 import React, { useMemo, useState } from "react";
 import {
   AlertOctagon,
-  Bot,
   Briefcase,
   CheckCircle2,
   ClipboardList,
   Clock,
-  ExternalLink,
   FileSearch,
   Flame,
   Layers,
   Lock,
   Search,
   ShieldAlert,
-  Webhook,
   X,
 } from "lucide-react";
 import { api } from "../api";
@@ -184,23 +181,6 @@ export default function OfficerQueue({
     () => observability?.bottlenecks || [],
     [observability]
   );
-
-  const drawerDetails = useMemo(() => {
-    if (!selectedTicket) return null;
-    const tid = selectedTicket.ticket_id;
-    return {
-      audits: (observability?.audit_logs || []).filter(
-        (a) => a.ticket_id === tid
-      ),
-      webhooks: (observability?.webhook_receipts || []).filter(
-        (w) => w.ticket_id === tid
-      ),
-      traces: (observability?.traces || [])
-        .filter((t) => t.ticket_id === tid)
-        .slice()
-        .reverse(),
-    };
-  }, [selectedTicket, observability]);
 
   const handleConfirmCluster = async (incidentId) => {
     if (!incidentId || confirmingClusterId) return;
@@ -571,7 +551,7 @@ export default function OfficerQueue({
                 Officer Triage Queue ({filteredGrievances.length})
               </h2>
               <p className="text-xs text-slate-500">
-                Click any grievance row to inspect Policy Gate reasoning, RAG precedents, Audit Logs, and Traces
+                Click any grievance row to inspect Policy Gate reasoning, past precedents, and take action
               </p>
             </div>
             {clusterFilter && (
@@ -820,7 +800,7 @@ export default function OfficerQueue({
       </div>
 
       {/* Slide-Over Explainability Drawer */}
-      {selectedTicket && drawerDetails && (
+      {selectedTicket && (
         <div className="fixed inset-0 z-50 flex justify-end bg-slate-900/40 backdrop-blur-xs">
           <div className="w-full max-w-2xl bg-white h-full shadow-2xl overflow-y-auto p-6 space-y-6">
             <div className="flex items-start justify-between gap-4 border-b border-slate-200 pb-4">
@@ -1037,62 +1017,6 @@ export default function OfficerQueue({
                 </button>
               </form>
             </div>
-
-            {/* Agent Step Traces */}
-            <section className="space-y-2">
-              <h4 className="text-xs font-bold uppercase tracking-wider text-slate-500 flex items-center gap-1.5">
-                <Bot className="w-4 h-4 text-emerald-600" />
-                Agent Execution Step Traces ({drawerDetails.traces.length})
-              </h4>
-              <div className="space-y-2">
-                {drawerDetails.traces.map((tr) => (
-                  <div
-                    key={tr.id}
-                    className="p-2.5 rounded-lg border border-slate-200 bg-slate-50 text-xs"
-                  >
-                    <div className="flex items-center justify-between font-medium text-slate-800">
-                      <span>
-                        {tr.agent_name} ({tr.step_name})
-                      </span>
-                      <span className="text-slate-500">
-                        {tr.duration_ms} ms
-                      </span>
-                    </div>
-                    {tr.langfuse_url && (
-                      <a
-                        href={tr.langfuse_url}
-                        target="_blank"
-                        rel="noreferrer"
-                        className="inline-flex items-center gap-1 text-indigo-600 hover:underline mt-1"
-                      >
-                        Open in Langfuse <ExternalLink className="w-3 h-3" />
-                      </a>
-                    )}
-                  </div>
-                ))}
-              </div>
-            </section>
-
-            {/* AI_SYSTEM Audit Logs (JSON) */}
-            <section className="space-y-2">
-              <h4 className="text-xs font-bold uppercase tracking-wider text-slate-500">
-                AI_SYSTEM &amp; Officer Audit Logs (JSON)
-              </h4>
-              <pre className="p-3 rounded-xl bg-slate-900 text-slate-100 text-[11px] overflow-x-auto">
-                {JSON.stringify(drawerDetails.audits, null, 2)}
-              </pre>
-            </section>
-
-            {/* Simulated Webhook / WhatsApp / Email Payloads */}
-            <section className="space-y-2">
-              <h4 className="text-xs font-bold uppercase tracking-wider text-slate-500 flex items-center gap-1.5">
-                <Webhook className="w-4 h-4 text-amber-600" />
-                Simulated Webhook / Email / WhatsApp Payloads
-              </h4>
-              <pre className="p-3 rounded-xl bg-slate-900 text-emerald-200 text-[11px] overflow-x-auto">
-                {JSON.stringify(drawerDetails.webhooks, null, 2)}
-              </pre>
-            </section>
           </div>
         </div>
       )}

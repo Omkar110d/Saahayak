@@ -1,6 +1,5 @@
 import React, { useCallback, useEffect, useState } from "react";
 import {
-  Activity,
   AlertTriangle,
   LayoutDashboard,
   LogOut,
@@ -12,7 +11,6 @@ import { API_BASE, api } from "./api";
 import AuthPage from "./components/AuthPage";
 import CitizenPortal from "./components/CitizenPortal";
 import LandingPage from "./components/LandingPage";
-import ObservabilityExplorer from "./components/ObservabilityExplorer";
 import OfficerQueue from "./components/OfficerQueue";
 
 const AUTH_STORAGE_KEY = "saahayak_auth";
@@ -41,9 +39,6 @@ export default function App() {
   const [authMode, setAuthMode] = useState("login");
   const [authRole, setAuthRole] = useState(() => initialPortal || "citizen");
 
-  const [activeView, setActiveView] = useState(() =>
-    auth?.user?.role === "officer" ? "officer" : "citizen"
-  );
   const [metadata, setMetadata] = useState(null);
   const [grievances, setGrievances] = useState([]);
   const [observability, setObservability] = useState(null);
@@ -101,7 +96,6 @@ export default function App() {
     localStorage.setItem(AUTH_STORAGE_KEY, JSON.stringify(nextAuth));
     const rolePath = user?.role === "officer" ? "/officer" : "/citizen";
     syncPath(rolePath);
-    setActiveView(user?.role === "officer" ? "officer" : "citizen");
     setScreen("app");
   };
 
@@ -185,7 +179,7 @@ export default function App() {
               </h1>
               <p className="text-[11px] text-slate-500">
                 {isOfficer
-                  ? "District Triage, Policy Audit & Observability Console • Nanded"
+                  ? "District Grievance Triage, Policy & SLA Console • Nanded"
                   : "Multilingual Civic Grievance Assistant & Ticket Tracker • Nanded"}
               </p>
             </div>
@@ -193,20 +187,10 @@ export default function App() {
 
           {/* Role-Specific Navigation */}
           {isOfficer ? (
-            <nav className="flex flex-wrap items-center gap-1.5 bg-slate-100 p-1 rounded-xl">
-              <NavTab
-                active={activeView !== "observability"}
-                onClick={() => setActiveView("officer")}
-                icon={<LayoutDashboard className="w-4 h-4" />}
-                label="Officer Command Centre"
-              />
-              <NavTab
-                active={activeView === "observability"}
-                onClick={() => setActiveView("observability")}
-                icon={<Activity className="w-4 h-4" />}
-                label="Observability & Trace Explorer"
-              />
-            </nav>
+            <div className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-amber-50 border border-amber-200 text-xs font-semibold text-amber-800">
+              <LayoutDashboard className="w-4 h-4" />
+              <span>Officer Command Centre</span>
+            </div>
           ) : (
             <div className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-indigo-50 border border-indigo-200 text-xs font-semibold text-indigo-700">
               <MessageSquarePlus className="w-4 h-4" />
@@ -286,7 +270,7 @@ export default function App() {
             onDataChanged={refreshAll}
           />
         )}
-        {isOfficer && activeView !== "observability" && (
+        {isOfficer && (
           <OfficerQueue
             user={auth?.user}
             grievances={grievances}
@@ -296,27 +280,7 @@ export default function App() {
             onDataChanged={refreshAll}
           />
         )}
-        {isOfficer && activeView === "observability" && (
-          <ObservabilityExplorer observability={observability} />
-        )}
       </main>
     </div>
-  );
-}
-
-function NavTab({ active, onClick, icon, label }) {
-  return (
-    <button
-      type="button"
-      onClick={onClick}
-      className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold transition ${
-        active
-          ? "bg-white text-indigo-700 shadow-sm"
-          : "text-slate-600 hover:text-slate-900"
-      }`}
-    >
-      {icon}
-      <span>{label}</span>
-    </button>
   );
 }

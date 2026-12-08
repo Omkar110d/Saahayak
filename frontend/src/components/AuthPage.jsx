@@ -130,7 +130,7 @@ export default function AuthPage({
                 </h1>
                 <p className="text-xs text-slate-400">
                   {isOfficer
-                    ? "Triage queue, policy-gate audit, SLA & trace console"
+                    ? "Triage queue, policy-gate audit & SLA command centre"
                     : "File voice/text complaints & track your ticket updates"}
                 </p>
               </div>
