@@ -287,27 +287,24 @@ def run_grievance_pipeline(
     now = datetime.now(timezone.utc)
 
     query_text = (description or raw_input).strip()
+    buffered_spans: list[tuple[str, str, Any, Any, float]] = []
 
     # 1. RAG Case Memory (Agent 03)
     with _timed_step() as t1:
         rag_result = _step_rag_retrieval(query_text=query_text, category_id=category_id, k=3)
         similar_cases = rag_result["similar_cases"]
         evidence_rationale = rag_result["evidence_rationale"]
-    _record_span(
-        db,
-        trace_id,
-        ticket_id,
-        langfuse_url,
-        step_name="rag_retrieval",
-        agent_name=case_memory_agent.display_name,
-        input_data={"query_text": query_text, "category_id": category_id, "k": 3},
-        output_data={
+    buffered_spans.append((
+        "rag_retrieval",
+        case_memory_agent.display_name,
+        {"query_text": query_text, "category_id": category_id, "k": 3},
+        {
             "match_count": len(similar_cases),
             "evidence_rationale": evidence_rationale,
             "top_matches": similar_cases,
         },
-        duration_ms=t1["ms"],
-    )
+        t1["ms"],
+    ))
 
     # 2. Duplicate Clustering (Agent 04)
     with _timed_step() as t2:
@@ -319,17 +316,13 @@ def run_grievance_pipeline(
             urgency=urgency,
             summary=description or raw_input,
         )
-    _record_span(
-        db,
-        trace_id,
-        ticket_id,
-        langfuse_url,
-        step_name="duplicate_clustering",
-        agent_name=duplicate_detector_agent.display_name,
-        input_data={"taluka": taluka, "category_id": category_id, "urgency": urgency},
-        output_data=cluster_info,
-        duration_ms=t2["ms"],
-    )
+    buffered_spans.append((
+        "duplicate_clustering",
+        duplicate_detector_agent.display_name,
+        {"taluka": taluka, "category_id": category_id, "urgency": urgency},
+        cluster_info,
+        t2["ms"],
+    ))
 
     # 3. Policy Gate (Agent 02)
     with _timed_step() as t3:
@@ -340,22 +333,18 @@ def run_grievance_pipeline(
             similar_cases=similar_cases,
             image_advisory_note=image_advisory_note,
         )
-    _record_span(
-        db,
-        trace_id,
-        ticket_id,
-        langfuse_url,
-        step_name="policy_gate",
-        agent_name=policy_gate_agent.display_name,
-        input_data={
+    buffered_spans.append((
+        "policy_gate",
+        policy_gate_agent.display_name,
+        {
             "category_id": category_id,
             "confidence": confidence,
             "top_precedent_similarity": similar_cases[0]["similarity_score"] if similar_cases else 0.0,
             "image_advisory_note": image_advisory_note,
         },
-        output_data=policy_decision.to_dict(),
-        duration_ms=t3["ms"],
-    )
+        policy_decision.to_dict(),
+        t3["ms"],
+    ))
 
     # 4. Predictive SLA (Agent 05)
     is_auto_resolved = policy_decision.decision == "AUTO_RESOLVE" and policy_decision.allow_auto_close
@@ -375,19 +364,16 @@ def run_grievance_pipeline(
             created_at=now,
             is_resolved=is_auto_resolved,
         )
-    _record_span(
-        db,
-        trace_id,
-        ticket_id,
-        langfuse_url,
-        step_name="predictive_sla",
-        agent_name=predictive_agent.display_name,
-        input_data={"category_id": category_id, "taluka": taluka, "sla_days": sla_days},
-        output_data=sla_prediction,
-        duration_ms=t4["ms"],
-    )
+    buffered_spans.append((
+        "predictive_sla",
+        predictive_agent.display_name,
+        {"category_id": category_id, "taluka": taluka, "sla_days": sla_days},
+        sla_prediction,
+        t4["ms"],
+    ))
 
-    # Create Grievance record before Action Executor mutates & links it
+    # Create and flush Grievance BEFORE writing AgentTrace rows with ticket_id FK
+    # (PostgreSQL enforces foreign key constraints immediately on flush).
     grievance = Grievance(
         ticket_id=ticket_id,
         citizen_name=citizen_name,
@@ -405,6 +391,19 @@ def run_grievance_pipeline(
     )
     db.add(grievance)
     db.flush()
+
+    for step_name, agent_name, input_data, output_data, duration_ms in buffered_spans:
+        _record_span(
+            db,
+            trace_id,
+            ticket_id,
+            langfuse_url,
+            step_name=step_name,
+            agent_name=agent_name,
+            input_data=input_data,
+            output_data=output_data,
+            duration_ms=duration_ms,
+        )
 
     # 5. Action Executor (Agent 06)
     with _timed_step() as t5:
