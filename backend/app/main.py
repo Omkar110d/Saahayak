@@ -570,9 +570,18 @@ def confirm_grievance(
             image_mime_type=payload.image_mime_type,
         )
         if not img_verification["verified"]:
-            image_advisory_note = (
-                "AI image assessment flagged uncertainty/mismatch (recommendation only, never auto-rejected)"
-            )
+            if img_verification.get("is_ai_generated"):
+                image_advisory_note = (
+                    "AI image forensics flagged synthetic/AI-generated cues (advisory only; routed to Human Review)"
+                )
+            elif img_verification.get("has_watermark_or_stock"):
+                image_advisory_note = (
+                    "Stock/watermarked image cues detected (advisory only; routed to Human Review)"
+                )
+            else:
+                image_advisory_note = (
+                    "AI image assessment flagged uncertainty/mismatch (recommendation only, never auto-rejected)"
+                )
     elif category_requires_image(payload.category_id):
         image_advisory_note = (
             "Physical evidence photo omitted (advisory recommendation only; requires field/human verification)"

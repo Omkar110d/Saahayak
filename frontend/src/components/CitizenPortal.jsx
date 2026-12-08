@@ -1574,7 +1574,26 @@ export default function CitizenPortal({
                                         ? ` — ${vr.detected_subject}`
                                         : ""}
                                     </div>
+                                    {(vr.is_ai_generated || vr.has_watermark_or_stock) && (
+                                      <div className="flex flex-wrap gap-1.5 pt-0.5">
+                                        {vr.is_ai_generated && (
+                                          <span className="px-2 py-0.5 rounded bg-rose-100 border border-rose-300 text-rose-800 text-[10px] font-bold">
+                                            AI-Generated Image Cues
+                                          </span>
+                                        )}
+                                        {vr.has_watermark_or_stock && (
+                                          <span className="px-2 py-0.5 rounded bg-amber-100 border border-amber-300 text-amber-900 text-[10px] font-bold">
+                                            Stock / Watermarked Photo
+                                          </span>
+                                        )}
+                                      </div>
+                                    )}
                                     <div>{vr.reason}</div>
+                                    {vr.forensic_notes && (
+                                      <div className="text-[11px] opacity-85">
+                                        Forensics: {vr.forensic_notes}
+                                      </div>
+                                    )}
                                   </div>
                                 )}
                               </div>

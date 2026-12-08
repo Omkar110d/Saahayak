@@ -13,7 +13,7 @@ from typing import Any
 from dotenv import load_dotenv
 from google import genai
 from google.genai import types
-from PIL import Image, ImageStat, UnidentifiedImageError
+from PIL import ExifTags, Image, ImageStat, UnidentifiedImageError
 from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 
@@ -1113,11 +1113,101 @@ def expected_visual_evidence_for(category_id: str | None) -> str:
     return IMAGE_REQUIRED_CATEGORIES.get((category_id or "").strip(), "")
 
 
+_AI_METADATA_MARKERS = (
+    "midjourney",
+    "dall-e",
+    "dall·e",
+    "imagen",
+    "synthid",
+    "stable diffusion",
+    "automatic1111",
+    "comfyui",
+    "invokeai",
+    "novelai",
+    "adobe firefly",
+    "leonardo.ai",
+    "ideogram",
+    "black forest labs",
+    "c2pa",
+    "trainedalgorithmicmedia",
+    "made with google ai",
+    "ai-generated",
+    "ai generated",
+)
+
+_STOCK_METADATA_MARKERS = (
+    "shutterstock",
+    "dreamstime",
+    "istockphoto",
+    "getty images",
+    "alamy",
+    "adobe stock",
+    "123rf",
+    "depositphotos",
+    "vecteezy",
+)
+
+
+def _inspect_image_metadata(im: Image.Image, img_bytes: bytes) -> dict[str, Any]:
+    """Extract lightweight EXIF/XMP camera cues and explicit AI/stock metadata signatures."""
+    exif_map: dict[str, str] = {}
+    try:
+        raw_exif = im.getexif()
+        for tag_id, val in raw_exif.items():
+            tag_name = str(ExifTags.TAGS.get(tag_id, tag_id))
+            s_val = str(val).strip()
+            if s_val and len(s_val) <= 200:
+                exif_map[tag_name] = s_val
+    except Exception:
+        pass
+
+    info_parts: list[str] = []
+    for k, v in (im.info or {}).items():
+        if isinstance(v, (str, bytes)):
+            txt = v.decode("latin-1", "ignore") if isinstance(v, bytes) else v
+            info_parts.append(f"{k}={txt[:300]}")
+    for k in ("Make", "Model", "Software", "ImageDescription", "Artist", "Copyright"):
+        if k in exif_map:
+            info_parts.append(f"{k}={exif_map[k]}")
+
+    header_scan = img_bytes[:131072].decode("latin-1", "ignore").lower()
+    combined_meta = (" | ".join(info_parts)).lower() + " " + header_scan
+
+    ai_hits = [m for m in _AI_METADATA_MARKERS if m in combined_meta]
+    stock_hits = [m for m in _STOCK_METADATA_MARKERS if m in combined_meta]
+    make = exif_map.get("Make", "")
+    model = exif_map.get("Model", "")
+    software = exif_map.get("Software", "")
+
+    return {
+        "has_camera_exif": bool(make or model),
+        "camera": f"{make} {model}".strip() or None,
+        "software": software or None,
+        "ai_marker": ai_hits[0] if ai_hits else None,
+        "stock_marker": stock_hits[0] if stock_hits else None,
+    }
+
+
 class ImageVerificationResult(BaseModel):
     """Structured Gemini Vision verification output for uploaded citizen photos."""
 
     is_real_photo: bool = Field(
-        description="True only if authentic real-world photograph (not blank, cartoon, meme, AI art, or app screenshot)."
+        description=(
+            "True ONLY if this is an authentic real-world street/field camera photograph. "
+            "Must be False if AI-generated (even photorealistic), stock-watermarked, cartoon, CGI, meme, or screenshot."
+        )
+    )
+    is_ai_generated: bool = Field(
+        description=(
+            "True if the image exhibits photorealistic AI generation cues (synthetic asphalt/gravel texture, "
+            "CGI lighting/depth-of-field, overly symmetrical composition, warped background signs/shapes, or AI tags)."
+        )
+    )
+    has_watermark_or_stock: bool = Field(
+        description=(
+            "True if any stock-photo watermark, agency logo/text (Dreamstime, Shutterstock, iStock, Getty, Alamy, Adobe Stock), "
+            "or screenshot/social UI overlay appears."
+        )
     )
     matches_complaint: bool = Field(
         description="True only if the photo visually depicts the claimed civic issue (e.g. bad road/potholes for road complaints)."
@@ -1125,9 +1215,12 @@ class ImageVerificationResult(BaseModel):
     detected_subject: str = Field(
         description="Concise factual description of what is visible in the uploaded image."
     )
+    forensic_notes: str = Field(
+        description="Brief note on camera authenticity signals, lighting/texture realism, AI artifacts, or watermarks observed."
+    )
     confidence: float = Field(ge=0.0, le=1.0)
     reason: str = Field(
-        description="Clear citizen-facing explanation of why the photo passed or failed verification."
+        description="Clear citizen-facing explanation of why the photo passed or was flagged for human review."
     )
 
 
@@ -1203,6 +1296,7 @@ def verify_grievance_image(
             img_format = (im.format or "JPEG").upper()
             rgb = im.convert("RGB")
             stddev = ImageStat.Stat(rgb).stddev
+            meta_info = _inspect_image_metadata(im, img_bytes)
     except (UnidentifiedImageError, Exception):
         return {
             "required": required,
@@ -1256,21 +1350,36 @@ def verify_grievance_image(
             api_key=api_key,
             http_options=types.HttpOptions(timeout=18000),
         )
+        meta_notes: list[str] = [
+            f"Resolution={width}x{height}",
+            f"CameraEXIF={'present (' + meta_info['camera'] + ')' if meta_info['has_camera_exif'] else 'absent (normal if WhatsApp-compressed, check visual realism closely)'}",
+        ]
+        if meta_info["software"]:
+            meta_notes.append(f"SoftwareTag={meta_info['software']}")
+        if meta_info["ai_marker"]:
+            meta_notes.append(f"ALERT_AI_METADATA_TAG={meta_info['ai_marker']}")
+        if meta_info["stock_marker"]:
+            meta_notes.append(f"ALERT_STOCK_METADATA_TAG={meta_info['stock_marker']}")
+
         vision_prompt = (
-            "You are a strict Civic Grievance Photo Verification Agent.\n"
+            "You are a strict Civic Grievance Photo Forensics & Verification Agent.\n"
             f"Citizen Claimed Category: {cat_id} ({cat_label})\n"
             f"Citizen Claimed Description: {description or '(none provided)'}\n"
             + (f"Expected Visual Evidence: {expected_scene}\n" if expected_scene else "")
-            + "\nAnalyze the attached image carefully:\n"
-            "1) is_real_photo: Return true ONLY if this is an authentic real-world photograph "
-            "(camera/phone photo of an actual outdoor/indoor place or object). Return false for "
-            "cartoons, illustrations, AI-generated fantasy art, memes, UI/chat screenshots, black frames, or unrelated portraits/selfies.\n"
-            "2) matches_complaint: Return true ONLY if the visible scene genuinely matches the citizen's "
-            "claimed grievance and category (for example, if they reported 'bad road' or 'potholes', "
-            "the image MUST clearly show damaged roads, potholes, cracks, or broken street surface — "
-            "NOT a clean spotless road, indoor room, unrelated wall, selfie, or garbage heap).\n"
-            "3) detected_subject: State plainly what is actually visible in the image.\n"
-            "4) reason: Give a clear 1-sentence citizen-facing explanation."
+            + "Image Metadata Signals: " + "; ".join(meta_notes) + "\n"
+            + "\nExamine the image like a forensic analyst:\n"
+            "1) is_ai_generated: Modern AI models (Imagen, Midjourney, Flux, DALL-E) create photorealistic road/pothole/pipe photos. "
+            "Set `is_ai_generated=true` if you detect ANY synthetic clues: unnaturally smooth/waxy/painterly asphalt or gravel, overly dramatic "
+            "HDR/cinematic studio lighting or shallow bokeh depth-of-field focused neatly on one central pothole, suspiciously clean/pristine "
+            "surrounding lanes or repeating textures, distorted background vehicle plates/text/shop signs/wires, unnatural puddle reflections, "
+            "or an AI metadata tag.\n"
+            "2) has_watermark_or_stock: Set `true` if you see ANY watermark text/grid, agency logo/overlay (Dreamstime, Shutterstock, Getty, "
+            "iStock, Adobe Stock, Alamy), or mobile/browser screenshot UI chrome.\n"
+            "3) is_real_photo: Set `true` ONLY if this looks like a genuine casual street/field photograph (natural smartphone optics, "
+            "ordinary uneven Indian road clutter/lighting/grain, zero AI artifacts and zero stock watermarks). "
+            "If `is_ai_generated` OR `has_watermark_or_stock` is true, you MUST set `is_real_photo=false`.\n"
+            "4) matches_complaint: True ONLY if the visible scene genuinely depicts the citizen's claimed issue.\n"
+            "5) detected_subject, forensic_notes, confidence, and reason: Be specific and transparent."
         )
         contents: list[Any] = [
             vision_prompt,
@@ -1284,22 +1393,37 @@ def verify_grievance_image(
                     config=types.GenerateContentConfig(
                         response_mime_type="application/json",
                         response_schema=ImageVerificationResult,
-                        temperature=0.1,
+                        temperature=0.05,
                     ),
                 )
                 vr = ImageVerificationResult(**json.loads(response.text))
+                ai_flag = bool(vr.is_ai_generated or meta_info["ai_marker"])
+                stock_flag = bool(vr.has_watermark_or_stock or meta_info["stock_marker"])
+                effective_real = bool(vr.is_real_photo and not ai_flag and not stock_flag)
                 is_verified = bool(
-                    vr.is_real_photo and vr.matches_complaint and vr.confidence >= 0.65
+                    effective_real
+                    and vr.matches_complaint
+                    and vr.confidence >= 0.70
                 )
+                reason_text = vr.reason
+                if meta_info["ai_marker"] and "ai" not in reason_text.lower():
+                    reason_text = f"Metadata detected AI signature ({meta_info['ai_marker']}). {reason_text}"
+                elif meta_info["stock_marker"] and "stock" not in reason_text.lower() and "watermark" not in reason_text.lower():
+                    reason_text = f"Metadata detected stock agency marker ({meta_info['stock_marker']}). {reason_text}"
+
                 return {
                     "required": required,
                     "verified": is_verified,
-                    "is_real_photo": vr.is_real_photo,
+                    "is_real_photo": effective_real,
+                    "is_ai_generated": ai_flag,
+                    "has_watermark_or_stock": stock_flag,
+                    "has_camera_exif": meta_info["has_camera_exif"],
                     "matches_complaint": vr.matches_complaint,
                     "detected_subject": vr.detected_subject,
+                    "forensic_notes": vr.forensic_notes,
                     "confidence": round(float(vr.confidence), 4),
                     "expected_evidence": expected_scene,
-                    "reason": vr.reason,
+                    "reason": reason_text,
                     "model_used": candidate_model,
                 }
             except Exception:
