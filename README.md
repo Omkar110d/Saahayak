@@ -35,7 +35,6 @@ hackfusion-grievance/
 ├── README.md
 ├── package.json
 ├── start.bat / start.ps1 / stop.bat / start.mjs
-├── docker-compose.yml
 ├── mailer/
 │   └── send_email.mjs
 ├── frontend/
