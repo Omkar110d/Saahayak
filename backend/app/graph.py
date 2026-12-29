@@ -24,9 +24,18 @@ from app.agents import (
     predictive_agent,
 )
 from app.agents.memory_rag import encode_text
-from app.database import BASE_DIR, AgentTrace, CategoryMaster, Grievance
+from app.clock import get_effective_now
+from app.database import BASE_DIR, AgentTrace, AuditLog, CategoryMaster, Grievance
+from app.policy_manager import (
+    get_active_field_defs,
+    resolve_effective_policy,
+    validate_answers_against_fields,
+)
+from app.security import inspect_untrusted_text, sanitize_precedents_for_prompt
+from app.verification import register_photo_fingerprint
+from app.workflows import create_linked_tasks
 
-load_dotenv(BASE_DIR / ".env", override=True)
+load_dotenv(BASE_DIR / ".env", override=False)
 
 
 def _langfuse_configured() -> bool:
@@ -145,6 +154,8 @@ def _step_policy_gate(
     confidence: float,
     similar_cases: list[dict[str, Any]],
     image_advisory_note: str | None = None,
+    taluka: str | None = None,
+    security_flags: list[dict[str, Any]] | None = None,
 ):
     return policy_gate_agent.run(
         db=db,
@@ -152,6 +163,8 @@ def _step_policy_gate(
         confidence=confidence,
         similar_cases=similar_cases,
         image_advisory_note=image_advisory_note,
+        taluka=taluka,
+        security_flags=security_flags,
     )
 
 
@@ -185,6 +198,8 @@ def _step_execute_actions(
     model_name: str,
     citizen_email: str | None = None,
     citizen_phone: str | None = None,
+    security_flags: list[dict[str, Any]] | None = None,
+    effective_policy: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     return action_executor_agent.run(
         db=db,
@@ -196,6 +211,8 @@ def _step_execute_actions(
         model_name=model_name,
         citizen_email=citizen_email,
         citizen_phone=citizen_phone,
+        security_flags=security_flags,
+        effective_policy=effective_policy,
     )
 
 
@@ -258,6 +275,45 @@ def run_intake_agent(
     }
 
 
+def _maybe_build_multi_team_tasks(text: str, category_id: str | None) -> list[dict[str, Any]]:
+    """Create coordinated multi-department task DAGs when complaint impacts multiple assets."""
+    lowered = (text or "").lower()
+    has_pipe_leak = any(w in lowered for w in ("pipe", "pipeline", "water", "leak", "burst", "पाईप", "पाणी", "पाइप"))
+    has_road_damage = any(w in lowered for w in ("road", "pothole", "asphalt", "surface", "रस्ता", "सड़क", "गड्ढ"))
+    has_light_damage = any(w in lowered for w in ("streetlight", "street light", "light", "pole", "lamp", "wire", "दिवा", "बिजली", "लाइट"))
+
+    if has_pipe_leak and (has_road_damage or has_light_damage):
+        tasks: list[dict[str, Any]] = [
+            {
+                "key": "pipe_repair",
+                "title": "Water Supply: Repair burst pipe and stop leakage",
+                "owner_department_id": "D002",
+                "deadline_hours": 24,
+            }
+        ]
+        if has_light_damage:
+            tasks.append(
+                {
+                    "key": "light_inspect",
+                    "title": "Electricity: Inspect damaged streetlight wiring (parallel)",
+                    "owner_department_id": "D005",
+                    "deadline_hours": 24,
+                }
+            )
+        if has_road_damage:
+            tasks.append(
+                {
+                    "key": "road_repair",
+                    "title": "Public Works: Repair road surface (blocked until pipe fixed)",
+                    "owner_department_id": "D001",
+                    "depends_on_key": "pipe_repair",
+                    "deadline_hours": 72,
+                }
+            )
+        return tasks
+    return []
+
+
 @_safe_observe(name="grievance_agentic_pipeline", as_type="agent")
 def run_grievance_pipeline(
     db: Session,
@@ -277,22 +333,34 @@ def run_grievance_pipeline(
     citizen_email: str | None = None,
     citizen_phone: str | None = None,
     image_advisory_note: str | None = None,
+    answers_json: dict[str, Any] | str | None = None,
+    idempotency_key: str | None = None,
+    image_base64: str | None = None,
 ) -> dict[str, Any]:
     """
     Orchestrate the full pipeline:
-    RAG -> Duplicate Clustering -> Policy Gate -> Predictive SLA -> Action Executor
+    Security Check -> RAG -> Duplicate Clustering -> Policy Gate -> Predictive SLA -> Action Executor
     """
     lf_trace_id, langfuse_url = _current_langfuse_info()
     trace_id = lf_trace_id or f"TRC-{uuid.uuid4().hex[:12].upper()}"
-    now = datetime.now(timezone.utc)
+    now = get_effective_now(db)
 
-    query_text = (description or raw_input).strip()
+    inj_raw = inspect_untrusted_text(raw_input, source="citizen_raw_input")
+    inj_desc = inspect_untrusted_text(description, source="citizen_description")
+    security_flags: list[dict[str, Any]] = list(inj_raw["findings"]) + list(inj_desc["findings"])
+
+    safe_desc = inj_desc["sanitized_text"] if inj_desc["detected"] else description
+    safe_raw = inj_raw["sanitized_text"] if inj_raw["detected"] else raw_input
+    query_text = (safe_desc or safe_raw).strip()
     buffered_spans: list[tuple[str, str, Any, Any, float]] = []
 
-    # 1. RAG Case Memory (Agent 03)
+    # 1. RAG Case Memory (Agent 03) + Prompt-Injection Sanitization of Retrieved Precedents
     with _timed_step() as t1:
         rag_result = _step_rag_retrieval(query_text=query_text, category_id=category_id, k=3)
-        similar_cases = rag_result["similar_cases"]
+        raw_similar_cases = rag_result["similar_cases"]
+        similar_cases, rag_findings = sanitize_precedents_for_prompt(raw_similar_cases)
+        if rag_findings:
+            security_flags.extend(rag_findings)
         evidence_rationale = rag_result["evidence_rationale"]
     buffered_spans.append((
         "rag_retrieval",
@@ -302,6 +370,7 @@ def run_grievance_pipeline(
             "match_count": len(similar_cases),
             "evidence_rationale": evidence_rationale,
             "top_matches": similar_cases,
+            "rag_injection_blocked": len(rag_findings),
         },
         t1["ms"],
     ))
@@ -314,7 +383,7 @@ def run_grievance_pipeline(
             taluka=taluka,
             category_id=category_id,
             urgency=urgency,
-            summary=description or raw_input,
+            summary=safe_desc or safe_raw,
         )
     buffered_spans.append((
         "duplicate_clustering",
@@ -324,7 +393,16 @@ def run_grievance_pipeline(
         t2["ms"],
     ))
 
-    # 3. Policy Gate (Agent 02)
+    # 3. Policy Gate (Agent 02) respecting active PolicyVersion + LocalRule + Security Guardrails
+    eff_policy = resolve_effective_policy(db, category_id=category_id, taluka=taluka)
+    field_defs = get_active_field_defs(db, eff_policy["version_id"])
+    field_map = {f["field_id"]: f for f in field_defs}
+    ans_validation = validate_answers_against_fields(
+        answers_json,
+        "|".join(eff_policy["required_fields"]),
+        field_map,
+    )
+
     with _timed_step() as t3:
         policy_decision = _step_policy_gate(
             db=db,
@@ -332,28 +410,28 @@ def run_grievance_pipeline(
             confidence=confidence,
             similar_cases=similar_cases,
             image_advisory_note=image_advisory_note,
+            taluka=taluka,
+            security_flags=security_flags or None,
         )
     buffered_spans.append((
         "policy_gate",
         policy_gate_agent.display_name,
         {
             "category_id": category_id,
+            "taluka": taluka,
+            "policy_version": eff_policy["version_id"],
             "confidence": confidence,
             "top_precedent_similarity": similar_cases[0]["similarity_score"] if similar_cases else 0.0,
             "image_advisory_note": image_advisory_note,
+            "security_flags": security_flags,
         },
         policy_decision.to_dict(),
         t3["ms"],
     ))
 
-    # 4. Predictive SLA (Agent 05)
+    # 4. Predictive SLA (Agent 05) using effective policy SLA days
     is_auto_resolved = policy_decision.decision == "AUTO_RESOLVE" and policy_decision.allow_auto_close
-    cat_row = (
-        db.query(CategoryMaster)
-        .filter(CategoryMaster.category_id == category_id)
-        .first()
-    )
-    sla_days = cat_row.sla_days if cat_row else policy_decision.sla_days
+    sla_days = int(eff_policy["sla_days"] or policy_decision.sla_days)
 
     with _timed_step() as t4:
         sla_prediction = _step_predictive_sla(
@@ -373,7 +451,6 @@ def run_grievance_pipeline(
     ))
 
     # Create and flush Grievance BEFORE writing AgentTrace rows with ticket_id FK
-    # (PostgreSQL enforces foreign key constraints immediately on flush).
     grievance = Grievance(
         ticket_id=ticket_id,
         citizen_name=citizen_name,
@@ -387,10 +464,26 @@ def run_grievance_pipeline(
         urgency=urgency,
         sentiment=sentiment,
         confidence=confidence,
+        policy_version=eff_policy["version_id"],
+        answers_json=json.dumps(ans_validation["answers"], ensure_ascii=False),
+        missing_fields_json=json.dumps(ans_validation["missing_fields"], ensure_ascii=False),
+        evidence_mode=eff_policy["evidence_mode"],
+        escalation_hours=eff_policy["escalation_hours"],
+        review_required=bool(eff_policy["review_required"] or policy_decision.requires_human_review),
+        idempotency_key=(idempotency_key or "").strip() or None,
+        security_flags_json=json.dumps(security_flags, ensure_ascii=False) if security_flags else None,
+        last_citizen_reply_at=now,
         created_at=now,
     )
     db.add(grievance)
     db.flush()
+
+    if image_base64:
+        register_photo_fingerprint(db, ticket_id=ticket_id, role="before", image_base64=image_base64)
+
+    auto_tasks = _maybe_build_multi_team_tasks(f"{raw_input} {description}", category_id)
+    if auto_tasks:
+        create_linked_tasks(db, ticket=grievance, tasks_spec=auto_tasks, actor="AI Workflow Coordinator")
 
     for step_name, agent_name, input_data, output_data, duration_ms in buffered_spans:
         _record_span(
@@ -417,6 +510,8 @@ def run_grievance_pipeline(
             model_name=f"{model_used}+paraphrase-multilingual-MiniLM-L12-v2",
             citizen_email=citizen_email,
             citizen_phone=citizen_phone,
+            security_flags=security_flags or None,
+            effective_policy=eff_policy,
         )
     _record_span(
         db,
@@ -441,4 +536,6 @@ def run_grievance_pipeline(
         "policy_decision": policy_decision.to_dict(),
         "sla_prediction": sla_prediction,
         "action_result": action_result,
+        "security_flags": security_flags,
+        "missing_fields": ans_validation["missing_fields"],
     }

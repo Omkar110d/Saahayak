@@ -137,6 +137,10 @@ def seed_sqlite() -> dict[str, int]:
 
         session.commit()
 
+        from app.policy_manager import ensure_initial_policy_version
+
+        ensure_initial_policy_version(session)
+
         counts = {
             "departments": session.query(Department).count(),
             "category_master": session.query(CategoryMaster).count(),

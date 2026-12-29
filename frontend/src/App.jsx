@@ -27,7 +27,13 @@ export default function App() {
   const [auth, setAuth] = useState(() => {
     try {
       const saved = localStorage.getItem(AUTH_STORAGE_KEY);
-      return saved ? JSON.parse(saved) : null;
+      if (!saved) return null;
+      const parsed = JSON.parse(saved);
+      if (!parsed?.token || !String(parsed.token).startsWith("shk1.")) {
+        localStorage.removeItem(AUTH_STORAGE_KEY);
+        return null;
+      }
+      return parsed;
     } catch {
       return null;
     }
@@ -63,11 +69,11 @@ export default function App() {
         viewer_contact: auth?.user?.contact || "",
       };
       const [metaRes, grvRes, obsRes] = await Promise.all([
-        metadata ? Promise.resolve(metadata) : api.metadata(),
+        api.metadata(),
         api.listGrievances(grievanceParams),
         isOfficer ? api.observabilityTraces() : Promise.resolve(null),
       ]);
-      if (!metadata) setMetadata(metaRes);
+      setMetadata(metaRes);
       setGrievances(grvRes.grievances || []);
       if (isOfficer) setObservability(obsRes);
     } catch (err) {
@@ -76,7 +82,7 @@ export default function App() {
         `Unable to reach backend via ${target} (${err.message}). Make sure you started both servers using "npm run dev" in the project root.`
       );
     }
-  }, [metadata, auth, isOfficer]);
+  }, [auth, isOfficer]);
 
   useEffect(() => {
     refreshAll();
@@ -186,17 +192,29 @@ export default function App() {
           </button>
 
           {/* Role-Specific Navigation */}
-          {isOfficer ? (
-            <div className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-amber-50 border border-amber-200 text-xs font-semibold text-amber-800">
-              <LayoutDashboard className="w-4 h-4" />
-              <span>Officer Command Centre</span>
-            </div>
-          ) : (
-            <div className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-indigo-50 border border-indigo-200 text-xs font-semibold text-indigo-700">
-              <MessageSquarePlus className="w-4 h-4" />
-              <span>Citizen Grievance Chatbot &amp; My Tickets</span>
-            </div>
-          )}
+          <div className="flex flex-wrap items-center gap-2">
+            {metadata?.active_policy_version && (
+              <span className="inline-flex items-center px-2.5 py-1 rounded-lg bg-slate-100 border border-slate-200 text-[11px] font-bold text-slate-700">
+                Policy {metadata.active_policy_version}
+              </span>
+            )}
+            {metadata?.clock?.is_simulated && (
+              <span className="inline-flex items-center px-2.5 py-1 rounded-lg bg-amber-100 border border-amber-300 text-[11px] font-bold text-amber-900">
+                Sim Clock: {metadata.clock.effective_date}
+              </span>
+            )}
+            {isOfficer ? (
+              <div className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-amber-50 border border-amber-200 text-xs font-semibold text-amber-800">
+                <LayoutDashboard className="w-4 h-4" />
+                <span>Officer Command Centre</span>
+              </div>
+            ) : (
+              <div className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-indigo-50 border border-indigo-200 text-xs font-semibold text-indigo-700">
+                <MessageSquarePlus className="w-4 h-4" />
+                <span>Citizen Grievance Chatbot &amp; My Tickets</span>
+              </div>
+            )}
+          </div>
 
           {/* Actions + User Logout */}
           <div className="flex items-center gap-2">

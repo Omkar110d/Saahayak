@@ -28,7 +28,7 @@ from sqlalchemy.orm import declarative_base, relationship, sessionmaker
 
 BASE_DIR = Path(__file__).resolve().parent.parent
 DATA_DIR = BASE_DIR / "data"
-load_dotenv(BASE_DIR / ".env", override=True)
+load_dotenv(BASE_DIR / ".env", override=False)
 
 DEFAULT_DB_PATH = BASE_DIR / "grievances.db"
 DATABASE_URL = (os.getenv("DATABASE_URL") or "").strip() or f"sqlite:///{DEFAULT_DB_PATH}"
@@ -101,6 +101,7 @@ class Department(Base):
     mock_webhook_id = Column(String, nullable=True)
     is_real_contact = Column(Boolean, default=False)
     notes = Column(Text, nullable=True)
+    active_in_version = Column(Boolean, default=True)
 
 
 class CategoryMaster(Base):
@@ -122,6 +123,10 @@ class CategoryMaster(Base):
     default_priority = Column(String, nullable=True)
     auto_resolution_allowed = Column(Boolean, default=True)
     policy_note = Column(Text, nullable=True)
+    required_fields = Column(Text, nullable=True)
+    evidence_mode = Column(String, nullable=True)
+    escalation_hours = Column(String, nullable=True)
+    active_in_version = Column(Boolean, default=True)
 
     department = relationship("Department")
 
@@ -210,6 +215,22 @@ class Grievance(Base):
     escalation_alert_sent = Column(Boolean, default=False)
     resolution_text = Column(Text, nullable=True)
     attachments_json = Column(Text, nullable=True)
+    policy_version = Column(String, default="V1")
+    answers_json = Column(Text, nullable=True)
+    missing_fields_json = Column(Text, nullable=True)
+    evidence_mode = Column(String, nullable=True)
+    escalation_hours = Column(String, nullable=True)
+    review_required = Column(Boolean, default=False)
+    idempotency_key = Column(String, nullable=True, index=True)
+    escalation_level = Column(Integer, default=1)
+    escalation_owner = Column(String, nullable=True)
+    level_deadline_at = Column(String, nullable=True)
+    human_intervention_required = Column(Boolean, default=False)
+    processed_triggers_json = Column(Text, nullable=True)
+    last_citizen_reply_at = Column(DateTime, nullable=True)
+    citizen_reminder_sent_at = Column(DateTime, nullable=True)
+    repair_verification_json = Column(Text, nullable=True)
+    security_flags_json = Column(Text, nullable=True)
     created_at = Column(DateTime, default=_utcnow)
 
 
@@ -280,15 +301,213 @@ class AgentTrace(Base):
     timestamp = Column(DateTime, default=_utcnow)
 
 
+class PolicyVersion(Base):
+    """Registered live policy snapshot versions (V1, V2, V3, V4, custom)."""
+
+    __tablename__ = "policy_versions"
+
+    version_id = Column(String, primary_key=True, index=True)
+    is_active = Column(Boolean, default=False, index=True)
+    activated_at = Column(DateTime, nullable=True)
+    source_label = Column(String, nullable=True)
+    department_count = Column(Integer, default=0)
+    category_count = Column(Integer, default=0)
+    field_count = Column(Integer, default=0)
+    local_rule_count = Column(Integer, default=0)
+    summary_json = Column(Text, nullable=True)
+
+
+class PolicyVersionLog(Base):
+    """Immutable log of valid and rejected live policy import attempts (PII-free)."""
+
+    __tablename__ = "policy_version_logs"
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    version_id = Column(String, nullable=False, index=True)
+    source_label = Column(String, nullable=True)
+    action = Column(String, nullable=False)
+    status = Column(String, nullable=False)
+    error_row = Column(Integer, nullable=True)
+    error_cause = Column(Text, nullable=True)
+    details_json = Column(Text, nullable=True)
+    timestamp = Column(DateTime, default=_utcnow)
+
+
+class FieldDefinition(Base):
+    """Dynamic complaint schema fields loaded from fields.csv per policy version."""
+
+    __tablename__ = "field_definitions"
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    version_id = Column(String, nullable=False, index=True)
+    field_id = Column(String, nullable=False, index=True)
+    prompt = Column(Text, nullable=False)
+    field_type = Column(String, nullable=False)
+    constraint = Column(Text, nullable=True)
+    sort_order = Column(Integer, default=0)
+
+
+class LocalRule(Base):
+    """Exact (category_id, taluka) policy overrides from local_rules.csv."""
+
+    __tablename__ = "local_rules"
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    version_id = Column(String, nullable=False, index=True)
+    category_id = Column(String, nullable=False, index=True)
+    taluka = Column(String, nullable=False, index=True)
+    department_id = Column(String, nullable=False)
+    sla_days = Column(Integer, nullable=False)
+    require_review = Column(Boolean, default=False)
+
+
+class GrievanceTask(Base):
+    """Linked multi-department task DAG under a parent grievance (Extension 03)."""
+
+    __tablename__ = "grievance_tasks"
+
+    task_id = Column(String, primary_key=True, index=True)
+    ticket_id = Column(
+        String, ForeignKey("grievances.ticket_id"), nullable=False, index=True
+    )
+    title = Column(Text, nullable=False)
+    owner_department_id = Column(String, nullable=False)
+    owner_assignee = Column(String, nullable=True)
+    depends_on_task_id = Column(String, nullable=True, index=True)
+    deadline = Column(String, nullable=True)
+    status = Column(String, default="READY", index=True)
+    transfer_count = Column(Integer, default=0)
+    transfer_locked = Column(Boolean, default=False)
+    escalated_owner = Column(String, nullable=True)
+    progress_notes = Column(Text, nullable=True)
+    created_at = Column(DateTime, default=_utcnow)
+    completed_at = Column(DateTime, nullable=True)
+
+
+class TaskTransferLog(Base):
+    """Full department-to-department transfer audit log for loop detection."""
+
+    __tablename__ = "task_transfer_logs"
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    task_id = Column(
+        String, ForeignKey("grievance_tasks.task_id"), nullable=False, index=True
+    )
+    ticket_id = Column(String, nullable=False, index=True)
+    from_department_id = Column(String, nullable=False)
+    to_department_id = Column(String, nullable=False)
+    reason = Column(Text, nullable=True)
+    progress_made = Column(Boolean, default=False)
+    actor = Column(String, nullable=True)
+    blocked_loop = Column(Boolean, default=False)
+    timestamp = Column(DateTime, default=_utcnow)
+
+
+class PhotoFingerprint(Base):
+    """Perceptual/crypto hashes and EXIF GPS/time metadata for anti-spoofing (Extension 04)."""
+
+    __tablename__ = "photo_fingerprints"
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    ticket_id = Column(String, nullable=True, index=True)
+    role = Column(String, nullable=False, default="intake")
+    sha256 = Column(String, nullable=False, index=True)
+    dhash = Column(String, nullable=False, index=True)
+    crop_hashes_json = Column(Text, nullable=True)
+    exif_datetime = Column(String, nullable=True)
+    gps_lat = Column(Float, nullable=True)
+    gps_lon = Column(Float, nullable=True)
+    camera_model = Column(String, nullable=True)
+    created_at = Column(DateTime, default=_utcnow)
+
+
+class IntakeDraftSession(Base):
+    """Saved unfinished citizen report drafts for resume and silence reminders (Extension 05)."""
+
+    __tablename__ = "intake_draft_sessions"
+
+    draft_id = Column(String, primary_key=True, index=True)
+    user_email = Column(String, nullable=True, index=True)
+    messages_json = Column(Text, nullable=True)
+    draft_json = Column(Text, nullable=True)
+    answers_json = Column(Text, nullable=True)
+    attachments_meta_json = Column(Text, nullable=True)
+    status = Column(String, default="OPEN", index=True)
+    last_citizen_reply_at = Column(DateTime, default=_utcnow)
+    reminder_sent_at = Column(DateTime, nullable=True)
+    flagged_for_human_at = Column(DateTime, nullable=True)
+    created_at = Column(DateTime, default=_utcnow)
+    updated_at = Column(DateTime, default=_utcnow)
+
+
+class SystemState(Base):
+    """Runtime key-value state for active policy version and simulated demo clock."""
+
+    __tablename__ = "system_state"
+
+    key = Column(String, primary_key=True)
+    value = Column(Text, nullable=True)
+    updated_at = Column(DateTime, default=_utcnow)
+
+
+def _ensure_columns(table_name: str, column_defs: list[tuple[str, str]]) -> None:
+    inspector = inspect(engine)
+    if not inspector.has_table(table_name):
+        return
+    existing = {col["name"] for col in inspector.get_columns(table_name)}
+    missing = [(name, sql_type) for name, sql_type in column_defs if name not in existing]
+    if not missing:
+        return
+    with engine.begin() as conn:
+        for name, sql_type in missing:
+            conn.execute(text(f"ALTER TABLE {table_name} ADD COLUMN {name} {sql_type}"))
+
+
 def init_db() -> None:
     """Create all DB tables if they do not exist and apply safe column migrations."""
     Base.metadata.create_all(bind=engine)
-    inspector = inspect(engine)
-    if inspector.has_table("grievances"):
-        cols = [col["name"] for col in inspector.get_columns("grievances")]
-        if "attachments_json" not in cols:
-            with engine.begin() as conn:
-                conn.execute(text("ALTER TABLE grievances ADD COLUMN attachments_json TEXT"))
+    bool_default_true = "BOOLEAN DEFAULT TRUE" if engine.dialect.name != "sqlite" else "BOOLEAN DEFAULT 1"
+    bool_default_false = "BOOLEAN DEFAULT FALSE" if engine.dialect.name != "sqlite" else "BOOLEAN DEFAULT 0"
+
+    _ensure_columns("departments", [("active_in_version", bool_default_true)])
+    _ensure_columns(
+        "category_master",
+        [
+            ("required_fields", "TEXT"),
+            ("evidence_mode", "VARCHAR"),
+            ("escalation_hours", "VARCHAR"),
+            ("active_in_version", bool_default_true),
+        ],
+    )
+    _ensure_columns(
+        "grievances",
+        [
+            ("attachments_json", "TEXT"),
+            ("policy_version", "VARCHAR DEFAULT 'V1'"),
+            ("answers_json", "TEXT"),
+            ("missing_fields_json", "TEXT"),
+            ("evidence_mode", "VARCHAR"),
+            ("escalation_hours", "VARCHAR"),
+            ("review_required", bool_default_false),
+            ("idempotency_key", "VARCHAR"),
+            ("escalation_level", "INTEGER DEFAULT 1"),
+            ("escalation_owner", "VARCHAR"),
+            ("level_deadline_at", "VARCHAR"),
+            ("human_intervention_required", bool_default_false),
+            ("processed_triggers_json", "TEXT"),
+            ("last_citizen_reply_at", "TIMESTAMP"),
+            ("citizen_reminder_sent_at", "TIMESTAMP"),
+            ("repair_verification_json", "TEXT"),
+            ("security_flags_json", "TEXT"),
+        ],
+    )
+    with engine.begin() as conn:
+        conn.execute(
+            text(
+                "CREATE UNIQUE INDEX IF NOT EXISTS ix_grievances_idempotency_unique "
+                "ON grievances (idempotency_key) WHERE idempotency_key IS NOT NULL"
+            )
+        )
 
 
 def get_db():

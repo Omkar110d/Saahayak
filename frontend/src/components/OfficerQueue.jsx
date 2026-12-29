@@ -1,16 +1,25 @@
-import React, { useMemo, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useState } from "react";
 import {
+  Activity,
+  AlertCircle,
   AlertOctagon,
+  ArrowRightLeft,
   Briefcase,
+  Camera,
   CheckCircle2,
   ClipboardList,
   Clock,
   FileSearch,
   Flame,
+  History,
   Layers,
   Lock,
+  Play,
+  RotateCcw,
   Search,
+  Settings,
   ShieldAlert,
+  ShieldCheck,
   X,
 } from "lucide-react";
 import { api } from "../api";
@@ -25,6 +34,19 @@ function getSentimentStyle(sentiment) {
     return "bg-amber-50 text-amber-800 border-amber-200";
   }
   return "bg-slate-100 text-slate-700 border-slate-200";
+}
+
+function readImageAsBase64(file) {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => {
+      const str = String(reader.result || "");
+      const b64 = str.includes(",") ? str.split(",")[1] : str;
+      resolve({ name: file.name, type: file.type || "image/jpeg", base64: b64, dataUrl: str });
+    };
+    reader.onerror = () => reject(new Error("Could not read image file."));
+    reader.readAsDataURL(file);
+  });
 }
 
 export default function OfficerQueue({
@@ -45,6 +67,7 @@ export default function OfficerQueue({
 
   const [selectedTicket, setSelectedTicket] = useState(null);
   const [resolutionNote, setResolutionNote] = useState("");
+  const [humanSignedOff, setHumanSignedOff] = useState(false);
   const [reassignDeptId, setReassignDeptId] = useState("");
   const [reassignAssignee, setReassignAssignee] = useState("");
   const [workOrderPriority, setWorkOrderPriority] = useState("HIGH");
@@ -57,6 +80,87 @@ export default function OfficerQueue({
   const [drawerError, setDrawerError] = useState("");
   const [confirmingClusterId, setConfirmingClusterId] = useState(null);
 
+  // Governance Workbench: Extensions 01 & 07 (Policy Packs + Simulated Clock)
+  const [showWorkbench, setShowWorkbench] = useState(false);
+  const [workbenchTab, setWorkbenchTab] = useState("policy"); // "policy" | "clock"
+  const [policyState, setPolicyState] = useState(null);
+  const [clockState, setClockState] = useState(null);
+  const [policyBusy, setPolicyBusy] = useState(false);
+  const [policyFeedback, setPolicyFeedback] = useState(null);
+  const [policyError, setPolicyError] = useState(null);
+  const [caseEvalResult, setCaseEvalResult] = useState(null);
+  const [showCustomCsvUpload, setShowCustomCsvUpload] = useState(false);
+  const [customVersionId, setCustomVersionId] = useState("V5-CUSTOM");
+  const [customCsvs, setCustomCsvs] = useState({
+    department_csv: "",
+    category_csv: "",
+    fields_csv: "",
+    local_rules_csv: "",
+  });
+  const [clockBusy, setClockBusy] = useState(false);
+  const [clockTickSummary, setClockTickSummary] = useState(null);
+  const [customClockDate, setCustomClockDate] = useState("2026-12-29");
+
+  // Extension 06: Preventive inspection approvals
+  const [approvingInspectionKey, setApprovingInspectionKey] = useState(null);
+  const [inspectionFeedback, setInspectionFeedback] = useState(null);
+
+  // Drawer Extensions 03, 04, 07 state
+  const [drawerTasks, setDrawerTasks] = useState([]);
+  const [drawerTransfers, setDrawerTransfers] = useState([]);
+  const [drawerTimeline, setDrawerTimeline] = useState(null);
+  const [loadingDrawerExtras, setLoadingDrawerExtras] = useState(false);
+  const [taskBusy, setTaskBusy] = useState(false);
+  const [newTaskTitle, setNewTaskTitle] = useState("");
+  const [newTaskDeptId, setNewTaskDeptId] = useState("D002");
+  const [newTaskDependsOn, setNewTaskDependsOn] = useState("");
+  const [transferDrafts, setTransferDrafts] = useState({});
+  const [repairBeforeImg, setRepairBeforeImg] = useState(null);
+  const [repairAfterImg, setRepairAfterImg] = useState(null);
+  const [repairNote, setRepairNote] = useState("");
+  const [submittingRepair, setSubmittingRepair] = useState(false);
+  const [repairReport, setRepairReport] = useState(null);
+
+  const loadGovernanceState = useCallback(async () => {
+    try {
+      const [pRes, cRes] = await Promise.all([api.policyState(), api.getClock()]);
+      setPolicyState(pRes);
+      setClockState(cRes);
+    } catch {
+      // Ignore transient errors during initial render
+    }
+  }, []);
+
+  useEffect(() => {
+    loadGovernanceState();
+  }, [loadGovernanceState]);
+
+  const loadDrawerDetails = useCallback(async (ticketId) => {
+    if (!ticketId) return;
+    setLoadingDrawerExtras(true);
+    try {
+      const [tasksRes, timelineRes] = await Promise.all([
+        api.ticketTasks(ticketId),
+        api.ticketTimeline(ticketId),
+      ]);
+      setDrawerTasks(tasksRes?.tasks || []);
+      setDrawerTransfers(tasksRes?.transfer_history || []);
+      setDrawerTimeline(timelineRes || null);
+    } catch {
+      // Keep drawer usable even if extra endpoints fail
+    } finally {
+      setLoadingDrawerExtras(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    if (!selectedTicket?.ticket_id) return;
+    const fresh = grievances.find((g) => g.ticket_id === selectedTicket.ticket_id);
+    if (fresh) {
+      setSelectedTicket(fresh);
+    }
+  }, [grievances, selectedTicket?.ticket_id]);
+
   const openTicketDrawer = (ticket) => {
     setSelectedTicket(ticket);
     setReassignDeptId(ticket.department_id || "");
@@ -64,8 +168,14 @@ export default function OfficerQueue({
     setWorkOrderPriority(ticket.urgency === "CRITICAL" ? "CRITICAL" : "HIGH");
     setWorkOrderInstructions("");
     setResolutionNote("");
+    setHumanSignedOff(false);
+    setRepairBeforeImg(null);
+    setRepairAfterImg(null);
+    setRepairNote("");
+    setRepairReport(ticket.repair_verification || null);
     setActionFeedback(null);
     setDrawerError("");
+    loadDrawerDetails(ticket.ticket_id);
   };
 
   const kpis = useMemo(() => {
@@ -182,6 +292,264 @@ export default function OfficerQueue({
     [observability]
   );
 
+  const hotspotAnalysis = useMemo(
+    () => observability?.hotspot_analysis || { single_event_bursts: [], recurring_root_causes: [] },
+    [observability]
+  );
+
+  const handleActivatePolicyPack = async (packName) => {
+    if (policyBusy) return;
+    setPolicyBusy(true);
+    setPolicyError(null);
+    setPolicyFeedback(null);
+    try {
+      const res = await api.activatePolicy({ pack_name: packName });
+      setPolicyFeedback(res);
+      await Promise.all([loadGovernanceState(), onDataChanged()]);
+    } catch (err) {
+      setPolicyError(err.data || { detail: err.message });
+      await loadGovernanceState();
+    } finally {
+      setPolicyBusy(false);
+    }
+  };
+
+  const handleCustomCsvActivate = async (e) => {
+    e.preventDefault();
+    if (policyBusy) return;
+    setPolicyBusy(true);
+    setPolicyError(null);
+    setPolicyFeedback(null);
+    try {
+      const res = await api.activatePolicy({
+        version_id: customVersionId.trim() || "V5-CUSTOM",
+        ...customCsvs,
+      });
+      setPolicyFeedback(res);
+      setShowCustomCsvUpload(false);
+      await Promise.all([loadGovernanceState(), onDataChanged()]);
+    } catch (err) {
+      setPolicyError(err.data || { detail: err.message });
+      await loadGovernanceState();
+    } finally {
+      setPolicyBusy(false);
+    }
+  };
+
+  const handleEvaluatePolicyCases = async () => {
+    if (policyBusy) return;
+    setPolicyBusy(true);
+    setPolicyError(null);
+    try {
+      const ver = policyState?.active_version || "V1";
+      const dDate = String(clockState?.effective_now || "2026-12-29").slice(0, 10);
+      const res = await api.evaluatePolicyCases({
+        version_pack: ver,
+        limit: 25,
+        demo_date: dDate,
+      });
+      setCaseEvalResult(res);
+    } catch (err) {
+      setPolicyError(err.data || { detail: err.message });
+    } finally {
+      setPolicyBusy(false);
+    }
+  };
+
+  const handleClockControl = async (action, hours = 0, isoOrDate = "") => {
+    if (clockBusy) return;
+    setClockBusy(true);
+    try {
+      const res = await api.controlClock({
+        action,
+        hours,
+        iso_or_date: isoOrDate || undefined,
+      });
+      setClockState(res.clock);
+      setClockTickSummary(res.tick_result);
+      await Promise.all([onDataChanged(), selectedTicket ? loadDrawerDetails(selectedTicket.ticket_id) : Promise.resolve()]);
+    } finally {
+      setClockBusy(false);
+    }
+  };
+
+  const handleManualSchedulerTick = async () => {
+    if (clockBusy) return;
+    setClockBusy(true);
+    try {
+      const res = await api.runSchedulerTick();
+      setClockTickSummary(res);
+      await Promise.all([loadGovernanceState(), onDataChanged(), selectedTicket ? loadDrawerDetails(selectedTicket.ticket_id) : Promise.resolve()]);
+    } finally {
+      setClockBusy(false);
+    }
+  };
+
+  const handleApproveInspection = async (item) => {
+    const key = `${item.taluka}-${item.locality}-${item.domain_key}`;
+    if (approvingInspectionKey) return;
+    setApprovingInspectionKey(key);
+    try {
+      const citedIds = (item.cited_cases || [])
+        .map((c) => c.case_id || c.ticket_id)
+        .filter(Boolean);
+      const res = await api.approveHotspotInspection({
+        taluka: item.taluka,
+        locality: item.locality,
+        domain_label: item.domain_label,
+        cited_case_ids: citedIds,
+        officer_name: user?.name || "District Duty Officer",
+        notes: item.proposed_inspection,
+      });
+      setInspectionFeedback(
+        `Preventive inspection work order ${res.work_order?.work_order_id} approved for ${item.locality}, ${item.taluka}.`
+      );
+      await onDataChanged();
+    } finally {
+      setApprovingInspectionKey(null);
+    }
+  };
+
+  const handleCreatePresetTasks = async () => {
+    if (!selectedTicket || taskBusy) return;
+    setTaskBusy(true);
+    setDrawerError("");
+    try {
+      const res = await api.createTicketTasks(selectedTicket.ticket_id, {
+        preset: "burst_pipe_multi_team",
+        officer_name: user?.name || "District Duty Officer",
+      });
+      if (res.ticket) setSelectedTicket(res.ticket);
+      setActionFeedback({
+        title: `Created ${res.created_tasks?.length || 3} linked tasks`,
+        detail: "Water & Electricity can start immediately; Road Repair stays BLOCKED until Water Pipe Fix completes.",
+      });
+      await Promise.all([loadDrawerDetails(selectedTicket.ticket_id), onDataChanged()]);
+    } catch (err) {
+      setDrawerError(err.message || "Failed to create tasks.");
+    } finally {
+      setTaskBusy(false);
+    }
+  };
+
+  const handleCreateCustomTask = async (e) => {
+    e.preventDefault();
+    if (!selectedTicket || taskBusy || !newTaskTitle.trim()) return;
+    setTaskBusy(true);
+    setDrawerError("");
+    try {
+      const res = await api.createTicketTasks(selectedTicket.ticket_id, {
+        tasks: [
+          {
+            key: `custom_${Date.now()}`,
+            title: newTaskTitle.trim(),
+            owner_department_id: newTaskDeptId,
+            depends_on_task_id: newTaskDependsOn || undefined,
+            deadline_hours: 48,
+          },
+        ],
+        officer_name: user?.name || "District Duty Officer",
+      });
+      if (res.ticket) setSelectedTicket(res.ticket);
+      setNewTaskTitle("");
+      setNewTaskDependsOn("");
+      await Promise.all([loadDrawerDetails(selectedTicket.ticket_id), onDataChanged()]);
+    } catch (err) {
+      setDrawerError(err.message || "Failed to create linked task.");
+    } finally {
+      setTaskBusy(false);
+    }
+  };
+
+  const handleUpdateTaskStatus = async (taskId, nextStatus) => {
+    if (!selectedTicket || taskBusy) return;
+    setTaskBusy(true);
+    setDrawerError("");
+    try {
+      const res = await api.updateTaskStatus(taskId, {
+        status: nextStatus,
+        notes: `Marked ${nextStatus} by ${user?.name || "Duty Officer"}.`,
+        officer_name: user?.name || "District Duty Officer",
+      });
+      if (res.ticket) setSelectedTicket(res.ticket);
+      if (res.unblocked_task_ids?.length > 0) {
+        setActionFeedback({
+          title: `Task ${taskId} COMPLETED`,
+          detail: `Unblocked dependent task(s): ${res.unblocked_task_ids.join(", ")} -> READY`,
+        });
+      }
+      await Promise.all([loadDrawerDetails(selectedTicket.ticket_id), onDataChanged()]);
+    } catch (err) {
+      setDrawerError(err.message || "Task transition failed.");
+    } finally {
+      setTaskBusy(false);
+    }
+  };
+
+  const handleTransferTaskSubmit = async (task) => {
+    if (!selectedTicket || taskBusy) return;
+    const draft = transferDrafts[task.task_id] || {};
+    const targetDept = draft.to_department_id || (task.owner_department_id === "D001" ? "D002" : "D001");
+    setTaskBusy(true);
+    setDrawerError("");
+    try {
+      const res = await api.transferTask(task.task_id, {
+        to_department_id: targetDept,
+        reason: draft.reason?.trim() || "Jurisdiction / field handover check",
+        progress_made: Boolean(draft.progress_made),
+        officer_name: user?.name || "District Duty Officer",
+      });
+      if (res.ticket) setSelectedTicket(res.ticket);
+      setActionFeedback({
+        title: res.loop_stopped
+          ? "No-Progress Loop Stopped — Escalated to Senior Officer"
+          : `Transferred task to ${targetDept}`,
+        detail: res.message,
+      });
+      await Promise.all([loadDrawerDetails(selectedTicket.ticket_id), onDataChanged()]);
+    } catch (err) {
+      setDrawerError(err.message || "Transfer failed.");
+    } finally {
+      setTaskBusy(false);
+    }
+  };
+
+  const handleSubmitRepairEvidence = async (e) => {
+    e.preventDefault();
+    if (!selectedTicket || submittingRepair) return;
+    if (!repairAfterImg?.base64 && !repairNote.trim()) {
+      setDrawerError("Upload an after-repair photo or enter a field inspection note.");
+      return;
+    }
+    setSubmittingRepair(true);
+    setDrawerError("");
+    try {
+      const res = await api.submitRepair(selectedTicket.ticket_id, {
+        after_image_base64: repairAfterImg?.base64 || undefined,
+        after_mime_type: repairAfterImg?.type || undefined,
+        before_image_base64: repairBeforeImg?.base64 || undefined,
+        before_mime_type: repairBeforeImg?.type || undefined,
+        officer_note: repairNote.trim(),
+        officer_name: user?.name || "District Duty Officer",
+        human_verified_override: humanSignedOff,
+      });
+      setRepairReport(res.verification);
+      if (res.ticket) setSelectedTicket(res.ticket);
+      setActionFeedback({
+        title: `Repair Evidence Checked (${res.verification?.decision})`,
+        detail:
+          res.incomplete_tasks_blocking_closure?.length > 0
+            ? `Verification recorded, but closure remains locked until tasks complete: ${res.incomplete_tasks_blocking_closure.join(", ")}`
+            : res.verification?.what_changed,
+      });
+      await Promise.all([loadDrawerDetails(selectedTicket.ticket_id), onDataChanged()]);
+    } catch (err) {
+      setDrawerError(err.message || "Repair verification failed.");
+    } finally {
+      setSubmittingRepair(false);
+    }
+  };
+
   const handleConfirmCluster = async (incidentId) => {
     if (!incidentId || confirmingClusterId) return;
     setConfirmingClusterId(incidentId);
@@ -212,6 +580,7 @@ export default function OfficerQueue({
         notes:
           resolutionNote.trim() ||
           `Officer transitioned ticket to ${newStatus}.`,
+        human_verified_override: humanSignedOff,
       });
       setSelectedTicket(res.ticket);
       setResolutionNote("");
@@ -228,7 +597,7 @@ export default function OfficerQueue({
           .filter(Boolean)
           .join(" • "),
       });
-      await onDataChanged();
+      await Promise.all([loadDrawerDetails(selectedTicket.ticket_id), onDataChanged()]);
     } catch (err) {
       setDrawerError(err.message || "Failed to update ticket status.");
     } finally {
@@ -324,6 +693,387 @@ export default function OfficerQueue({
           icon={<AlertOctagon className="w-5 h-5 text-amber-600" />}
           accent="border-l-amber-500"
         />
+      </div>
+
+      {/* Extensions 01 & 07: Live Policy Packs, Atomic Rollback & Simulated Clock Bar */}
+      <div className="bg-white rounded-2xl border border-slate-200 shadow-sm overflow-hidden">
+        <div className="px-4 py-3 flex flex-wrap items-center justify-between gap-3 bg-slate-50/80 border-b border-slate-100">
+          <div className="flex flex-wrap items-center gap-2 text-xs">
+            <span className="inline-flex items-center gap-1.5 font-bold text-slate-800">
+              <Settings className="w-4 h-4 text-indigo-600" />
+              Policy &amp; Simulation Workbench
+            </span>
+            <span className="px-2 py-0.5 rounded-full bg-indigo-100 text-indigo-800 font-bold">
+              Active Policy: {policyState?.active_version || observability?.active_policy_version || "V1"}
+            </span>
+            <span className="px-2 py-0.5 rounded-full bg-white border border-slate-200 text-slate-700 font-mono text-[11px]">
+              Clock: {String(clockState?.effective_now || "").slice(0, 16).replace("T", " ") || "Live"}
+              {clockState?.simulated ? " (SIMULATED)" : " (REAL)"}
+            </span>
+          </div>
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              disabled={clockBusy}
+              onClick={() => handleClockControl("advance", 24)}
+              className="px-2.5 py-1 rounded-lg bg-white border border-slate-300 hover:bg-indigo-50 text-[11px] font-semibold text-slate-700 disabled:opacity-50"
+            >
+              +24h Clock
+            </button>
+            <button
+              type="button"
+              disabled={clockBusy}
+              onClick={handleManualSchedulerTick}
+              className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-amber-50 border border-amber-300 hover:bg-amber-100 text-[11px] font-semibold text-amber-900 disabled:opacity-50"
+            >
+              <Play className="w-3 h-3" />
+              Run Escalation &amp; Silence Tick
+            </button>
+            <button
+              type="button"
+              onClick={() => setShowWorkbench((v) => !v)}
+              className="px-3 py-1 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white text-[11px] font-semibold"
+            >
+              {showWorkbench ? "Hide Policy & Clock Lab" : "Open Policy & Clock Lab"}
+            </button>
+          </div>
+        </div>
+
+        {clockTickSummary && (
+          <div className="px-4 py-2 bg-amber-50/70 border-b border-amber-100 text-[11px] text-amber-900 flex flex-wrap items-center justify-between gap-2">
+            <span>
+              <strong>Escalation / Silence Tick @ {String(clockTickSummary.effective_now || "").slice(0, 19)}:</strong>{" "}
+              Escalations Fired={clockTickSummary.escalations_fired?.length || 0} (
+              {(clockTickSummary.escalations_fired || []).map((e) => `${e.ticket_id}:${e.trigger}`).join(", ") || "none"}) •{" "}
+              Reminders Sent={clockTickSummary.reminders_sent?.length || 0} •{" "}
+              Urgent Silent Flagged={clockTickSummary.urgent_silent_flagged?.length || 0} •{" "}
+              Silence Never Auto-Closes={String(clockTickSummary.silence_never_counts_as_agreement ?? true)}
+            </span>
+            <button
+              type="button"
+              onClick={() => setClockTickSummary(null)}
+              className="text-amber-700 hover:underline font-semibold"
+            >
+              Dismiss
+            </button>
+          </div>
+        )}
+
+        {showWorkbench && (
+          <div className="p-4 space-y-4 text-xs">
+            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-100 pb-2.5">
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => setWorkbenchTab("policy")}
+                  className={`px-3 py-1.5 rounded-lg font-semibold ${
+                    workbenchTab === "policy"
+                      ? "bg-indigo-600 text-white"
+                      : "bg-slate-100 text-slate-700 hover:bg-slate-200"
+                  }`}
+                >
+                  Live Policy Packs (V1–V4 &amp; Invalid Tests)
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setWorkbenchTab("clock")}
+                  className={`px-3 py-1.5 rounded-lg font-semibold ${
+                    workbenchTab === "clock"
+                      ? "bg-indigo-600 text-white"
+                      : "bg-slate-100 text-slate-700 hover:bg-slate-200"
+                  }`}
+                >
+                  Simulated Clock Controls
+                </button>
+              </div>
+              <span className="text-[11px] text-slate-500">
+                Hot-swap policy packs with zero restart • Invalid CSVs roll back atomically
+              </span>
+            </div>
+
+            {workbenchTab === "policy" && (
+              <div className="space-y-3">
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                  <div className="p-3 rounded-xl bg-slate-50 border border-slate-200 space-y-2">
+                    <div className="font-bold text-slate-800">
+                      1. Activate Valid Policy Version (Live Hot-Swap)
+                    </div>
+                    <div className="flex flex-wrap gap-2">
+                      {["V1", "V2", "V3", "V4"].map((ver) => {
+                        const isCur = policyState?.active_version === ver;
+                        return (
+                          <button
+                            key={ver}
+                            type="button"
+                            disabled={policyBusy}
+                            onClick={() => handleActivatePolicyPack(ver)}
+                            className={`px-3 py-1.5 rounded-lg font-bold border transition disabled:opacity-50 ${
+                              isCur
+                                ? "bg-indigo-600 text-white border-indigo-600"
+                                : "bg-white text-slate-800 border-slate-300 hover:bg-indigo-50"
+                            }`}
+                          >
+                            {isCur ? `Active: ${ver}` : `Activate ${ver}`}
+                          </button>
+                        );
+                      })}
+                      <button
+                        type="button"
+                        disabled={policyBusy}
+                        onClick={handleEvaluatePolicyCases}
+                        className="px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white font-semibold disabled:opacity-50"
+                      >
+                        Run policy_cases.csv Check
+                      </button>
+                    </div>
+                  </div>
+
+                  <div className="p-3 rounded-xl bg-rose-50/50 border border-rose-200 space-y-2">
+                    <div className="font-bold text-rose-900">
+                      2. Test Invalid CSV Atomic Rejection (Rollback Guard)
+                    </div>
+                    <div className="flex flex-wrap gap-1.5">
+                      {[
+                        { pack: "invalid_V3/duplicate_id.csv", label: "duplicate_id.csv (row 52)" },
+                        { pack: "invalid_V3/unknown_department.csv", label: "unknown_department.csv (row 9)" },
+                        { pack: "invalid_V3/unknown_field.csv", label: "unknown_field.csv (row 8)" },
+                        { pack: "invalid_V3/unsafe_closure.csv", label: "unsafe_closure.csv (row 18)" },
+                      ].map((item) => (
+                        <button
+                          key={item.pack}
+                          type="button"
+                          disabled={policyBusy}
+                          onClick={() => handleActivatePolicyPack(item.pack)}
+                          className="px-2.5 py-1 rounded-lg bg-white border border-rose-300 hover:bg-rose-100 text-rose-900 text-[11px] font-semibold disabled:opacity-50"
+                        >
+                          {item.label}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                </div>
+
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setShowCustomCsvUpload((v) => !v)}
+                    className="text-indigo-700 font-semibold hover:underline"
+                  >
+                    {showCustomCsvUpload ? "Hide Custom 4-CSV Upload" : "+ Upload Custom 4-File Policy Bundle"}
+                  </button>
+                </div>
+
+                {showCustomCsvUpload && (
+                  <form
+                    onSubmit={handleCustomCsvActivate}
+                    className="p-3 rounded-xl bg-slate-50 border border-slate-200 space-y-2.5"
+                  >
+                    <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                      <input
+                        type="text"
+                        value={customVersionId}
+                        onChange={(e) => setCustomVersionId(e.target.value)}
+                        placeholder="Version ID e.g. V5"
+                        className="border border-slate-300 rounded-lg px-2.5 py-1.5 bg-white font-mono"
+                      />
+                    </div>
+                    <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2">
+                      {[
+                        { key: "department_csv", label: "department_directory.csv" },
+                        { key: "category_csv", label: "grievance_category_master.csv" },
+                        { key: "fields_csv", label: "fields.csv" },
+                        { key: "local_rules_csv", label: "local_rules.csv" },
+                      ].map((item) => (
+                        <label
+                          key={item.key}
+                          className="block p-2 rounded-lg bg-white border border-slate-200 cursor-pointer"
+                        >
+                          <div className="font-mono text-[10px] font-bold text-slate-700 mb-1">
+                            {item.label}
+                          </div>
+                          <input
+                            type="file"
+                            accept=".csv,text/csv"
+                            onChange={async (e) => {
+                              const file = e.target.files?.[0];
+                              if (!file) return;
+                              const text = await file.text();
+                              setCustomCsvs((prev) => ({ ...prev, [item.key]: text }));
+                            }}
+                            className="w-full text-[10px]"
+                          />
+                          {customCsvs[item.key] && (
+                            <span className="text-[10px] text-emerald-700 font-semibold">
+                              Loaded ({customCsvs[item.key].split("\n").length} lines)
+                            </span>
+                          )}
+                        </label>
+                      ))}
+                    </div>
+                    <button
+                      type="submit"
+                      disabled={
+                        policyBusy ||
+                        !customCsvs.department_csv ||
+                        !customCsvs.category_csv ||
+                        !customCsvs.fields_csv ||
+                        !customCsvs.local_rules_csv
+                      }
+                      className="px-3.5 py-1.5 rounded-lg bg-indigo-600 text-white font-semibold disabled:opacity-50"
+                    >
+                      Validate &amp; Hot-Swap Bundle
+                    </button>
+                  </form>
+                )}
+
+                {policyError && (
+                  <div className="p-3 rounded-xl bg-rose-50 border border-rose-300 text-rose-900 space-y-1">
+                    <div className="font-bold flex items-center gap-1.5">
+                      <AlertCircle className="w-4 h-4 text-rose-600" />
+                      Validation Failed — Atomic Rollback Preserved Active Version: {policyError.active_version || policyState?.active_version}
+                    </div>
+                    {policyError.error ? (
+                      <div className="text-[11px] font-mono bg-white p-2 rounded border border-rose-200">
+                        File: {policyError.error.file_name} • Row: {policyError.error.row_num} • Key: {policyError.error.key} • Cause: {policyError.error.cause}
+                        <div className="mt-0.5 text-rose-800">{policyError.error.message}</div>
+                      </div>
+                    ) : (
+                      <div>{policyError.detail}</div>
+                    )}
+                  </div>
+                )}
+
+                {policyFeedback && (
+                  <div className="p-3 rounded-xl bg-emerald-50 border border-emerald-200 text-emerald-900 space-y-1">
+                    <div className="font-bold">
+                      Policy {policyFeedback.active_version}{" "}
+                      {policyFeedback.idempotent
+                        ? "Already Active (Idempotent Replay — 0 Duplicate Records)"
+                        : "Activated Live"}
+                    </div>
+                    <div className="text-[11px]">
+                      {policyFeedback.idempotent && policyFeedback.message ? (
+                        policyFeedback.message
+                      ) : (
+                        <>
+                          Departments: {policyFeedback.summary?.departments ?? "—"} • Categories:{" "}
+                          {policyFeedback.summary?.categories ?? "—"} • Fields:{" "}
+                          {policyFeedback.summary?.fields ?? "—"} • Local Rules:{" "}
+                          {policyFeedback.summary?.local_rules ?? "—"} • Re-evaluated Open Tickets:{" "}
+                          {policyFeedback.re_evaluated_count ?? 0}
+                        </>
+                      )}
+                    </div>
+                  </div>
+                )}
+
+                {caseEvalResult?.ok && (
+                  <div className="p-3 rounded-xl bg-indigo-50/70 border border-indigo-200 space-y-1.5">
+                    <div className="font-bold text-indigo-900">
+                      Evaluated {caseEvalResult.count} policy_cases.csv rows under {caseEvalResult.active_version}
+                    </div>
+                    <div className="max-h-40 overflow-y-auto space-y-1">
+                      {(caseEvalResult.results || []).map((r) => (
+                        <div
+                          key={r.test_id}
+                          className="p-1.5 rounded bg-white border border-indigo-100 text-[11px] flex flex-wrap items-center justify-between gap-2"
+                        >
+                          <span className="font-mono font-bold text-indigo-700">
+                            {r.test_id} ({r.category_id} • {r.taluka})
+                          </span>
+                          <span>
+                            Dept={r.effective_department_id} • SLA={r.effective_sla_days}d (due {r.due_date}) • {r.evidence_mode} • Missing=[{r.missing_or_invalid_fields?.join(", ") || "none"}]
+                          </span>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                )}
+
+                {policyState?.version_logs?.length > 0 && (
+                  <div className="space-y-1">
+                    <div className="font-bold text-slate-700">Recent Policy Version Audit Log</div>
+                    <div className="max-h-32 overflow-y-auto space-y-1">
+                      {policyState.version_logs.slice(0, 8).map((lg) => (
+                        <div
+                          key={lg.id}
+                          className="px-2.5 py-1.5 rounded-lg bg-slate-50 border border-slate-200 text-[11px] flex flex-wrap items-center justify-between gap-2"
+                        >
+                          <span>
+                            <strong className={lg.status === "REJECTED" ? "text-rose-700" : "text-emerald-700"}>
+                              [{lg.status}]
+                            </strong>{" "}
+                            {lg.source_label || lg.version_id} ({lg.action})
+                          </span>
+                          <span className="text-slate-500">
+                            {lg.error_row ? `Row ${lg.error_row}: ${lg.error_cause}` : String(lg.timestamp || "").slice(0, 19).replace("T", " ")}
+                          </span>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                )}
+              </div>
+            )}
+
+            {workbenchTab === "clock" && (
+              <div className="p-3 rounded-xl bg-slate-50 border border-slate-200 space-y-3">
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    disabled={clockBusy}
+                    onClick={() => handleClockControl("advance", 6)}
+                    className="px-3 py-1.5 rounded-lg bg-white border border-slate-300 hover:bg-indigo-50 font-semibold"
+                  >
+                    +6 Hours
+                  </button>
+                  <button
+                    type="button"
+                    disabled={clockBusy}
+                    onClick={() => handleClockControl("advance", 24)}
+                    className="px-3 py-1.5 rounded-lg bg-white border border-slate-300 hover:bg-indigo-50 font-semibold"
+                  >
+                    +24 Hours
+                  </button>
+                  <button
+                    type="button"
+                    disabled={clockBusy}
+                    onClick={() => handleClockControl("advance", 48)}
+                    className="px-3 py-1.5 rounded-lg bg-white border border-slate-300 hover:bg-indigo-50 font-semibold"
+                  >
+                    +48 Hours
+                  </button>
+                  <input
+                    type="text"
+                    value={customClockDate}
+                    onChange={(e) => setCustomClockDate(e.target.value)}
+                    placeholder="YYYY-MM-DD or ISO"
+                    className="border border-slate-300 rounded-lg px-2.5 py-1.5 bg-white font-mono"
+                  />
+                  <button
+                    type="button"
+                    disabled={clockBusy || !customClockDate.trim()}
+                    onClick={() => handleClockControl("set", 0, customClockDate.trim())}
+                    className="px-3 py-1.5 rounded-lg bg-indigo-600 text-white font-semibold"
+                  >
+                    Set Clock Date
+                  </button>
+                  <button
+                    type="button"
+                    disabled={clockBusy}
+                    onClick={() => handleClockControl("reset")}
+                    className="px-3 py-1.5 rounded-lg bg-slate-800 text-white font-semibold"
+                  >
+                    Reset to Real Time
+                  </button>
+                </div>
+                <p className="text-[11px] text-slate-600">
+                  Advancing the simulated clock automatically runs the escalation &amp; silence scheduler across all disputed tickets, silent drafts, and overdue deadlines without losing original <code>created_at</code>.
+                </p>
+              </div>
+            )}
+          </div>
+        )}
       </div>
 
       {/* Generated SLA Breach & Escalation Alerts Strip */}
@@ -539,6 +1289,127 @@ export default function OfficerQueue({
               </div>
             </div>
           )}
+        </div>
+      )}
+
+      {/* Extension 06: Single-Event Bursts vs Recurring Area Root Causes */}
+      {(hotspotAnalysis.single_event_bursts?.length > 0 || hotspotAnalysis.recurring_root_causes?.length > 0) && (
+        <div className="space-y-3">
+          {inspectionFeedback && (
+            <div className="p-3 rounded-xl bg-emerald-50 border border-emerald-200 text-xs text-emerald-900 flex items-center justify-between gap-2">
+              <span>{inspectionFeedback}</span>
+              <button
+                type="button"
+                onClick={() => setInspectionFeedback(null)}
+                className="font-semibold text-emerald-700 hover:underline"
+              >
+                Dismiss
+              </button>
+            </div>
+          )}
+          <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+            <div className="bg-white rounded-2xl border border-slate-200 p-4 shadow-sm space-y-2.5">
+              <div className="flex items-center justify-between">
+                <h3 className="text-xs font-bold uppercase tracking-wider text-slate-700 flex items-center gap-1.5">
+                  <Activity className="w-4 h-4 text-amber-600" />
+                  Single-Event Report Bursts ({hotspotAnalysis.single_event_bursts?.length || 0})
+                </h3>
+                <span className="text-[10px] font-semibold px-2 py-0.5 rounded bg-amber-50 text-amber-800 border border-amber-200">
+                  Clustered Active Event (Not Systemic Root Cause)
+                </span>
+              </div>
+              {hotspotAnalysis.single_event_bursts?.length > 0 ? (
+                <div className="space-y-2 max-h-60 overflow-y-auto pr-1">
+                  {hotspotAnalysis.single_event_bursts.map((b) => (
+                    <div
+                      key={b.incident_id}
+                      className="p-2.5 rounded-xl border border-amber-200 bg-amber-50/40 text-xs space-y-1"
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="font-mono font-bold text-indigo-700">
+                          {b.incident_id} • {b.taluka} ({b.report_count} reports in {b.span_hours}h)
+                        </span>
+                        <span className="px-2 py-0.5 rounded-full bg-amber-100 text-amber-900 font-bold text-[10px]">
+                          Priority {b.holistic_priority_score}
+                        </span>
+                      </div>
+                      <p className="text-slate-700">{b.interpretation}</p>
+                      <div className="text-[10px] font-mono text-slate-500">
+                        Cited IDs: {(b.cited_case_ids || []).join(", ")}
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              ) : (
+                <p className="text-xs text-slate-500">No active 72h report bursts right now.</p>
+              )}
+            </div>
+
+            <div className="bg-white rounded-2xl border border-slate-200 p-4 shadow-sm space-y-2.5">
+              <div className="flex items-center justify-between">
+                <h3 className="text-xs font-bold uppercase tracking-wider text-slate-700 flex items-center gap-1.5">
+                  <Flame className="w-4 h-4 text-rose-600" />
+                  Recurring Area Root-Cause Proposals ({hotspotAnalysis.recurring_root_causes?.length || 0})
+                </h3>
+                <span className="text-[10px] font-semibold px-2 py-0.5 rounded bg-rose-50 text-rose-800 border border-rose-200">
+                  Separated Over Months After Prior Fixes
+                </span>
+              </div>
+              {hotspotAnalysis.recurring_root_causes?.length > 0 ? (
+                <div className="space-y-2.5 max-h-60 overflow-y-auto pr-1">
+                  {hotspotAnalysis.recurring_root_causes.map((rc) => {
+                    const inspKey = `${rc.taluka}-${rc.locality}-${rc.domain_key}`;
+                    return (
+                      <div
+                        key={inspKey}
+                        className="p-3 rounded-xl border border-rose-200 bg-rose-50/40 text-xs space-y-1.5"
+                      >
+                        <div className="flex items-start justify-between gap-2">
+                          <div>
+                            <div className="font-bold text-slate-900">
+                              {rc.locality}, {rc.taluka} — {rc.domain_label}
+                            </div>
+                            <div className="text-[11px] text-slate-600">
+                              {rc.total_incidents} incidents across {rc.distinct_months} months ({rc.earliest_date} to {rc.latest_date}) • {rc.prior_repaired_count} prior repair(s)
+                            </div>
+                          </div>
+                          <button
+                            type="button"
+                            disabled={approvingInspectionKey === inspKey}
+                            onClick={() => handleApproveInspection(rc)}
+                            className="shrink-0 px-2.5 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white text-[11px] font-semibold disabled:opacity-50"
+                          >
+                            {approvingInspectionKey === inspKey ? "Approving..." : "Approve Inspection"}
+                          </button>
+                        </div>
+                        <p className="text-slate-800">
+                          <strong>Possible Root Cause:</strong> {rc.possible_root_cause}
+                        </p>
+                        <p className="text-[11px] text-amber-900 bg-amber-50 border border-amber-200 rounded px-2 py-1">
+                          {rc.uncertainty_note}
+                        </p>
+                        <div className="flex flex-wrap gap-1">
+                          {(rc.cited_cases || []).slice(0, 5).map((c) => {
+                            const cid = c.case_id || c.ticket_id;
+                            return (
+                              <span
+                                key={cid}
+                                className="px-1.5 py-0.5 rounded bg-white border border-slate-200 font-mono text-[10px] text-slate-700"
+                              >
+                                {cid} ({c.submitted_date}, {c.status})
+                              </span>
+                            );
+                          })}
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              ) : (
+                <p className="text-xs text-slate-500">No multi-month recurring area patterns detected yet.</p>
+              )}
+            </div>
+          </div>
         </div>
       )}
 
@@ -785,8 +1656,16 @@ export default function OfficerQueue({
                       )}
                     </td>
 
-                    <td className="px-4 py-3.5 align-top">
+                    <td className="px-4 py-3.5 align-top space-y-1">
                       <StatusPill status={g.status} />
+                      <div className="text-[10px] font-semibold text-slate-500">
+                        L{g.escalation_level || 1} • {g.policy_version || "V1"}
+                      </div>
+                      {g.human_intervention_required && (
+                        <div className="inline-block px-1.5 py-0.5 rounded bg-rose-100 text-rose-800 text-[10px] font-bold">
+                          Intervention Req
+                        </div>
+                      )}
                     </td>
                   </tr>
                 ))
@@ -805,11 +1684,19 @@ export default function OfficerQueue({
           <div className="w-full max-w-2xl bg-white h-full shadow-2xl overflow-y-auto p-6 space-y-6">
             <div className="flex items-start justify-between gap-4 border-b border-slate-200 pb-4">
               <div>
-                <div className="flex items-center gap-2">
+                <div className="flex flex-wrap items-center gap-2">
                   <span className="font-mono text-sm font-bold text-indigo-700">
                     {selectedTicket.ticket_id}
                   </span>
                   <StatusPill status={selectedTicket.status} />
+                  <span className="px-2 py-0.5 rounded-full bg-indigo-50 border border-indigo-200 text-[10px] font-bold text-indigo-800">
+                    Policy {selectedTicket.policy_version || "V1"} • Level {selectedTicket.escalation_level || 1}
+                  </span>
+                  {selectedTicket.human_intervention_required && (
+                    <span className="px-2 py-0.5 rounded-full bg-rose-100 border border-rose-300 text-[10px] font-bold text-rose-800">
+                      Human Intervention Required
+                    </span>
+                  )}
                 </div>
                 <h3 className="text-lg font-semibold text-slate-900 mt-1">
                   AI Explainability &amp; Governance Drawer
@@ -817,6 +1704,9 @@ export default function OfficerQueue({
                 <p className="text-xs text-slate-500 mt-0.5">
                   Citizen: {selectedTicket.citizen_name} | Contact:{" "}
                   {selectedTicket.citizen_contact}
+                </p>
+                <p className="text-[11px] text-slate-500 mt-0.5">
+                  Escalation Owner: <strong>{selectedTicket.escalation_owner || selectedTicket.assignee}</strong> • Created: {String(selectedTicket.created_at || "").slice(0, 16)} • Level Deadline: {String(selectedTicket.level_deadline_at || selectedTicket.sla_deadline || "").slice(0, 16)}
                 </p>
               </div>
               <button
@@ -828,11 +1718,25 @@ export default function OfficerQueue({
               </button>
             </div>
 
-            {/* Policy Gate Explanation */}
+            {Array.isArray(selectedTicket.security_flags) && selectedTicket.security_flags.length > 0 && (
+              <div className="p-3.5 rounded-xl bg-amber-50 border border-amber-300 text-xs text-amber-900 flex items-start gap-2">
+                <ShieldCheck className="w-4 h-4 text-amber-700 shrink-0 mt-0.5" />
+                <div>
+                  <strong>Prompt Injection / Spoofing Guardrail Triggered:</strong>{" "}
+                  Blocked untrusted instructions (
+                  {selectedTicket.security_flags
+                    .map((f) => (typeof f === "string" ? f : f.code || f.reason || "BLOCKED"))
+                    .join(", ")}
+                  ) while preserving the citizen&apos;s civic issue.
+                </div>
+              </div>
+            )}
+
+            {/* Policy Gate & Schema Explanation */}
             <section className="space-y-2">
               <h4 className="text-xs font-bold uppercase tracking-wider text-slate-500 flex items-center gap-1.5">
                 <ShieldAlert className="w-4 h-4 text-rose-600" />
-                Policy Gate Decision
+                Policy Gate &amp; Active Schema ({selectedTicket.policy_version || "V1"})
               </h4>
               <div className="p-3.5 rounded-xl bg-slate-50 border border-slate-200 text-xs text-slate-800 space-y-1">
                 <p>
@@ -847,12 +1751,328 @@ export default function OfficerQueue({
                 <p>
                   <strong>Confidence:</strong>{" "}
                   {((selectedTicket.confidence || 0) * 100).toFixed(0)}% |{" "}
-                  <strong>Sensitive:</strong>{" "}
-                  {String(selectedTicket.sensitive)} |{" "}
-                  <strong>Identity Hiding:</strong>{" "}
-                  {String(selectedTicket.identity_hiding)}
+                  <strong>Evidence Mode:</strong> {selectedTicket.evidence_mode || "officer_note"} |{" "}
+                  <strong>Escalation Schedule:</strong> {selectedTicket.escalation_hours || "24|12"}h
                 </p>
+                {selectedTicket.missing_fields?.length > 0 && (
+                  <p className="text-amber-800 font-semibold">
+                    Missing Dynamic Fields: {selectedTicket.missing_fields.map((m) => m.field_id).join(", ")}
+                  </p>
+                )}
               </div>
+            </section>
+
+            {/* Extension 03: Linked Multi-Department Tasks DAG & Loop Guard */}
+            <section className="space-y-2.5 p-4 rounded-xl bg-slate-50 border border-slate-200">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <h4 className="text-xs font-bold uppercase tracking-wider text-slate-700 flex items-center gap-1.5">
+                  <ArrowRightLeft className="w-4 h-4 text-indigo-600" />
+                  Linked Multi-Department Tasks &amp; Hand-Off Loop Guard ({drawerTasks.length})
+                </h4>
+                <button
+                  type="button"
+                  disabled={taskBusy}
+                  onClick={handleCreatePresetTasks}
+                  className="px-2.5 py-1 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white text-[11px] font-semibold disabled:opacity-50"
+                >
+                  + Burst-Pipe 3-Dept Demo Tasks
+                </button>
+              </div>
+
+              {loadingDrawerExtras ? (
+                <div className="text-xs text-slate-500">Loading tasks...</div>
+              ) : drawerTasks.length === 0 ? (
+                <div className="text-xs text-slate-500">
+                  No linked sub-tasks yet. Create the Burst-Pipe 3-team dependency preset or add a custom task below.
+                </div>
+              ) : (
+                <div className="space-y-2">
+                  {drawerTasks.map((tk) => {
+                    const tDraft = transferDrafts[tk.task_id] || {};
+                    const nextDefaultDept = tk.owner_department_id === "D001" ? "D002" : "D001";
+                    return (
+                      <div
+                        key={tk.task_id}
+                        className="p-3 rounded-xl bg-white border border-slate-200 text-xs space-y-2"
+                      >
+                        <div className="flex flex-wrap items-start justify-between gap-2">
+                          <div>
+                            <div className="font-semibold text-slate-900">{tk.title}</div>
+                            <div className="text-[11px] text-slate-500">
+                              <span className="font-mono">{tk.task_id}</span> • Owner: <strong>{tk.owner_department_id}</strong> ({tk.owner_department_name}) • Transfers: {tk.transfer_count}
+                              {tk.depends_on_task_id && ` • Waits for ${tk.depends_on_task_id}`}
+                            </div>
+                          </div>
+                          <span
+                            className={`px-2 py-0.5 rounded-full font-bold text-[10px] ${
+                              tk.status === "COMPLETED"
+                                ? "bg-emerald-100 text-emerald-800"
+                                : tk.status === "BLOCKED"
+                                ? "bg-amber-100 text-amber-800"
+                                : "bg-indigo-100 text-indigo-800"
+                            }`}
+                          >
+                            {tk.status}
+                          </span>
+                        </div>
+
+                        {tk.transfer_locked && (
+                          <div className="p-2 rounded-lg bg-rose-50 border border-rose-200 text-[11px] text-rose-800 font-semibold">
+                            Hand-Off Loop Stopped — Escalated Responsibility: {tk.escalated_owner || "Senior District Grievance Officer"}
+                          </div>
+                        )}
+
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <button
+                            type="button"
+                            disabled={taskBusy || tk.is_blocked || tk.status === "COMPLETED"}
+                            onClick={() => handleUpdateTaskStatus(tk.task_id, "IN_PROGRESS")}
+                            className="px-2 py-1 rounded border border-slate-300 bg-slate-50 hover:bg-slate-100 text-[11px] font-semibold disabled:opacity-40"
+                          >
+                            Start
+                          </button>
+                          <button
+                            type="button"
+                            disabled={taskBusy || tk.is_blocked || tk.status === "COMPLETED"}
+                            onClick={() => handleUpdateTaskStatus(tk.task_id, "COMPLETED")}
+                            className="px-2 py-1 rounded bg-emerald-600 hover:bg-emerald-700 text-white text-[11px] font-semibold disabled:opacity-40"
+                          >
+                            Complete Task
+                          </button>
+                        </div>
+
+                        {tk.status !== "COMPLETED" && (
+                          <div className="pt-2 border-t border-slate-100 flex flex-wrap items-center gap-1.5">
+                            <select
+                              value={tDraft.to_department_id || nextDefaultDept}
+                              disabled={tk.transfer_locked}
+                              onChange={(e) =>
+                                setTransferDrafts((prev) => ({
+                                  ...prev,
+                                  [tk.task_id]: { ...tDraft, to_department_id: e.target.value },
+                                }))
+                              }
+                              className="border border-slate-300 rounded px-2 py-1 text-[11px] bg-white disabled:opacity-50"
+                            >
+                              {departmentOptions.map((d) => (
+                                <option key={d.department_id} value={d.department_id}>
+                                  To {d.department_id} ({d.department_name})
+                                </option>
+                              ))}
+                            </select>
+                            <input
+                              type="text"
+                              disabled={tk.transfer_locked}
+                              value={tDraft.reason || ""}
+                              onChange={(e) =>
+                                setTransferDrafts((prev) => ({
+                                  ...prev,
+                                  [tk.task_id]: { ...tDraft, reason: e.target.value },
+                                }))
+                              }
+                              placeholder="Transfer reason..."
+                              className="flex-1 min-w-[120px] border border-slate-300 rounded px-2 py-1 text-[11px] disabled:opacity-50"
+                            />
+                            <label className="inline-flex items-center gap-1 text-[11px] text-slate-700">
+                              <input
+                                type="checkbox"
+                                disabled={tk.transfer_locked}
+                                checked={Boolean(tDraft.progress_made)}
+                                onChange={(e) =>
+                                  setTransferDrafts((prev) => ({
+                                    ...prev,
+                                    [tk.task_id]: { ...tDraft, progress_made: e.target.checked },
+                                  }))
+                                }
+                              />
+                              Progress made
+                            </label>
+                            <button
+                              type="button"
+                              disabled={taskBusy || tk.transfer_locked}
+                              onClick={() => handleTransferTaskSubmit(tk)}
+                              className="px-2.5 py-1 rounded bg-slate-800 hover:bg-slate-900 text-white text-[11px] font-semibold disabled:opacity-40"
+                            >
+                              Transfer
+                            </button>
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+
+              <form onSubmit={handleCreateCustomTask} className="pt-2 border-t border-slate-200 flex flex-wrap gap-1.5 text-xs">
+                <input
+                  type="text"
+                  value={newTaskTitle}
+                  onChange={(e) => setNewTaskTitle(e.target.value)}
+                  placeholder="Add custom linked sub-task title..."
+                  className="flex-1 min-w-[160px] border border-slate-300 rounded-lg px-2.5 py-1.5 bg-white"
+                />
+                <select
+                  value={newTaskDeptId}
+                  onChange={(e) => setNewTaskDeptId(e.target.value)}
+                  className="border border-slate-300 rounded-lg px-2 py-1.5 bg-white"
+                >
+                  {departmentOptions.map((d) => (
+                    <option key={d.department_id} value={d.department_id}>
+                      {d.department_id}
+                    </option>
+                  ))}
+                </select>
+                {drawerTasks.length > 0 && (
+                  <select
+                    value={newTaskDependsOn}
+                    onChange={(e) => setNewTaskDependsOn(e.target.value)}
+                    className="border border-slate-300 rounded-lg px-2 py-1.5 bg-white"
+                  >
+                    <option value="">No dependency</option>
+                    {drawerTasks.map((t) => (
+                      <option key={t.task_id} value={t.task_id}>
+                        After {t.task_id}
+                      </option>
+                    ))}
+                  </select>
+                )}
+                <button
+                  type="submit"
+                  disabled={taskBusy || !newTaskTitle.trim()}
+                  className="px-3 py-1.5 rounded-lg bg-slate-800 text-white font-semibold disabled:opacity-50"
+                >
+                  Add Task
+                </button>
+              </form>
+
+              {drawerTransfers.length > 0 && (
+                <div className="pt-2 space-y-1 text-[11px]">
+                  <div className="font-bold text-slate-600">Department Hand-Off History</div>
+                  {drawerTransfers.map((tr) => (
+                    <div
+                      key={tr.id}
+                      className={`px-2 py-1 rounded border ${
+                        tr.blocked_loop
+                          ? "bg-rose-50 border-rose-200 text-rose-900 font-semibold"
+                          : "bg-white border-slate-200 text-slate-700"
+                      }`}
+                    >
+                      {tr.from_department_id} &rarr; {tr.to_department_id} | Progress={String(tr.progress_made)} | {tr.reason} {tr.blocked_loop ? "[LOOP BLOCKED]" : ""}
+                    </div>
+                  ))}
+                </div>
+              )}
+            </section>
+
+            {/* Extension 04: Field Repair Evidence Anti-Spoofing Verification */}
+            <section className="space-y-2.5 p-4 rounded-xl bg-amber-50/50 border border-amber-200">
+              <div className="flex items-center justify-between">
+                <h4 className="text-xs font-bold uppercase tracking-wider text-amber-950 flex items-center gap-1.5">
+                  <Camera className="w-4 h-4 text-amber-700" />
+                  Field Repair Verification &amp; Anti-Spoofing ({selectedTicket.evidence_mode || "officer_note"})
+                </h4>
+              </div>
+
+              <form onSubmit={handleSubmitRepairEvidence} className="space-y-2 text-xs">
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                  <label className="p-2.5 rounded-lg bg-white border border-amber-200 cursor-pointer block">
+                    <div className="font-semibold text-slate-700 mb-1">
+                      After-Repair Photo (Required in before_after mode)
+                    </div>
+                    <input
+                      type="file"
+                      accept="image/*"
+                      onChange={async (e) => {
+                        const f = e.target.files?.[0];
+                        if (f) setRepairAfterImg(await readImageAsBase64(f));
+                      }}
+                      className="w-full text-[11px]"
+                    />
+                    {repairAfterImg && (
+                      <div className="mt-1 text-[10px] text-emerald-700 font-semibold">
+                        Loaded: {repairAfterImg.name}
+                      </div>
+                    )}
+                  </label>
+                  <label className="p-2.5 rounded-lg bg-white border border-amber-200 cursor-pointer block">
+                    <div className="font-semibold text-slate-700 mb-1">
+                      Before Photo Reference (Optional Override)
+                    </div>
+                    <input
+                      type="file"
+                      accept="image/*"
+                      onChange={async (e) => {
+                        const f = e.target.files?.[0];
+                        if (f) setRepairBeforeImg(await readImageAsBase64(f));
+                      }}
+                      className="w-full text-[11px]"
+                    />
+                    {repairBeforeImg && (
+                      <div className="mt-1 text-[10px] text-emerald-700 font-semibold">
+                        Loaded: {repairBeforeImg.name}
+                      </div>
+                    )}
+                  </label>
+                </div>
+                <input
+                  type="text"
+                  value={repairNote}
+                  onChange={(e) => setRepairNote(e.target.value)}
+                  placeholder="Field officer repair inspection note..."
+                  className="w-full border border-amber-200 rounded-lg px-2.5 py-1.5 bg-white"
+                />
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="text-[11px] text-amber-900">
+                    Policy: AI alone never proves repair; missing EXIF metadata asks for review without accusing fraud.
+                  </span>
+                  <button
+                    type="submit"
+                    disabled={submittingRepair}
+                    className="px-3 py-1.5 rounded-lg bg-amber-600 hover:bg-amber-700 text-white font-semibold disabled:opacity-50"
+                  >
+                    {submittingRepair ? "Checking Forensics..." : "Run Repair Evidence Check"}
+                  </button>
+                </div>
+              </form>
+
+              {repairReport && (
+                <div className="p-3 rounded-xl bg-white border border-amber-200 space-y-2 text-xs">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <span className="font-bold text-slate-900">
+                      Forensic Decision: {repairReport.decision}
+                    </span>
+                    <span className="text-[11px] text-slate-600">
+                      {repairReport.what_changed}
+                    </span>
+                  </div>
+                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-2 text-[11px]">
+                    <div className="p-2 rounded-lg bg-emerald-50 border border-emerald-200">
+                      <div className="font-bold text-emerald-800 mb-1">
+                        Matched ({repairReport.matched?.length || 0})
+                      </div>
+                      {(repairReport.matched || []).map((m, i) => (
+                        <div key={i} className="text-emerald-900">• {m}</div>
+                      ))}
+                    </div>
+                    <div className="p-2 rounded-lg bg-rose-50 border border-rose-200">
+                      <div className="font-bold text-rose-800 mb-1">
+                        Suspicious ({repairReport.suspicious?.length || 0})
+                      </div>
+                      {(repairReport.suspicious || []).map((s, i) => (
+                        <div key={i} className="text-rose-900">• {s}</div>
+                      ))}
+                    </div>
+                    <div className="p-2 rounded-lg bg-amber-50 border border-amber-200">
+                      <div className="font-bold text-amber-800 mb-1">
+                        Uncertain ({repairReport.uncertain?.length || 0})
+                      </div>
+                      {(repairReport.uncertain || []).map((u, i) => (
+                        <div key={i} className="text-amber-900">• {u}</div>
+                      ))}
+                    </div>
+                  </div>
+                </div>
+              )}
             </section>
 
             {/* Top-3 Retrieved RAG Historical Precedents */}
@@ -913,6 +2133,11 @@ export default function OfficerQueue({
               <h4 className="text-xs font-bold uppercase tracking-wider text-indigo-800">
                 Human Officer Review &amp; Resolution (Notifies Citizen via Email &amp; SMS)
               </h4>
+              {selectedTicket.has_incomplete_tasks && (
+                <div className="p-2.5 rounded-lg bg-amber-50 border border-amber-300 text-xs text-amber-900 font-semibold">
+                  Closure Locked: Complete all linked department tasks above before resolving this grievance.
+                </div>
+              )}
               <textarea
                 rows={2}
                 value={resolutionNote}
@@ -920,23 +2145,34 @@ export default function OfficerQueue({
                 placeholder="Enter field inspection notes or official resolution message..."
                 className="w-full text-xs border border-indigo-200 rounded-lg p-2.5 bg-white"
               />
-              <div className="flex items-center gap-2 justify-end">
-                <button
-                  type="button"
-                  disabled={updating}
-                  onClick={() => handleOfficerResolve("In Progress")}
-                  className="px-3 py-1.5 rounded-lg border border-indigo-300 bg-white text-xs font-medium text-indigo-700 hover:bg-indigo-50 disabled:opacity-50"
-                >
-                  {updating ? "Updating..." : "Mark In Progress"}
-                </button>
-                <button
-                  type="button"
-                  disabled={updating}
-                  onClick={() => handleOfficerResolve("Resolved")}
-                  className="px-3.5 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold disabled:opacity-50"
-                >
-                  {updating ? "Saving..." : "Approve & Resolve Ticket"}
-                </button>
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <label className="inline-flex items-center gap-1.5 text-xs font-medium text-indigo-900 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={humanSignedOff}
+                    onChange={(e) => setHumanSignedOff(e.target.checked)}
+                    className="rounded border-indigo-300 text-indigo-600"
+                  />
+                  Human Reviewer Sign-Off Override
+                </label>
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    disabled={updating}
+                    onClick={() => handleOfficerResolve("In Progress")}
+                    className="px-3 py-1.5 rounded-lg border border-indigo-300 bg-white text-xs font-medium text-indigo-700 hover:bg-indigo-50 disabled:opacity-50"
+                  >
+                    {updating ? "Updating..." : "Mark In Progress"}
+                  </button>
+                  <button
+                    type="button"
+                    disabled={updating || Boolean(selectedTicket.has_incomplete_tasks)}
+                    onClick={() => handleOfficerResolve("Resolved")}
+                    className="px-3.5 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold disabled:opacity-50"
+                  >
+                    {updating ? "Saving..." : "Approve & Resolve Ticket"}
+                  </button>
+                </div>
               </div>
             </section>
 
@@ -1017,6 +2253,34 @@ export default function OfficerQueue({
                 </button>
               </form>
             </div>
+
+            {/* Extension 07: Unified Audit, Policy, Transfer & Escalation Timeline */}
+            <section className="space-y-2 p-4 rounded-xl bg-slate-50 border border-slate-200">
+              <h4 className="text-xs font-bold uppercase tracking-wider text-slate-700 flex items-center gap-1.5">
+                <History className="w-4 h-4 text-indigo-600" />
+                Unified Ticket Timeline ({selectedTicket.ticket_id})
+              </h4>
+              {drawerTimeline?.audit_timeline?.length > 0 ? (
+                <div className="space-y-1.5 max-h-56 overflow-y-auto pr-1 text-xs">
+                  {drawerTimeline.audit_timeline.map((ev) => (
+                    <div
+                      key={ev.id}
+                      className="p-2 rounded-lg bg-white border border-slate-200 space-y-0.5"
+                    >
+                      <div className="flex items-center justify-between text-[10px]">
+                        <span className="font-bold text-indigo-700">{ev.action_type}</span>
+                        <span className="text-slate-400">
+                          {ev.actor} • {String(ev.timestamp || "").slice(0, 19).replace("T", " ")}
+                        </span>
+                      </div>
+                      <p className="text-[11px] text-slate-700">{ev.reasoning}</p>
+                    </div>
+                  ))}
+                </div>
+              ) : (
+                <p className="text-xs text-slate-500">No timeline events recorded yet.</p>
+              )}
+            </section>
           </div>
         </div>
       )}

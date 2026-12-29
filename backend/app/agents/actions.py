@@ -19,6 +19,7 @@ from sqlalchemy.orm import Session
 
 from app.agents.base import AgentSpec, BaseAgent
 from app.agents.policy_gate import PolicyDecision
+from app.clock import get_effective_now
 from app.database import BASE_DIR, AuditLog, CategoryMaster, Department, Grievance, WebhookReceipt
 
 MAILER_SCRIPT = BASE_DIR.parent / "mailer" / "send_email.mjs"
@@ -510,6 +511,8 @@ def execute_grievance_actions(
     model_name: str = "policy-gate+paraphrase-multilingual-MiniLM-L12-v2",
     citizen_email: str | None = None,
     citizen_phone: str | None = None,
+    security_flags: list[dict[str, Any]] | None = None,
+    effective_policy: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """
     Assign department & assignee, mutate Grievance status, write mandatory AI_SYSTEM
@@ -552,8 +555,17 @@ def execute_grievance_actions(
     grievance.predicted_breach_risk = sla_prediction.get("predicted_breach_risk")
     grievance.escalation_alert_sent = bool(sla_prediction.get("escalation_alert_sent"))
     grievance.resolution_text = resolution_text
+    if effective_policy:
+        grievance.policy_version = effective_policy.get("version_id") or grievance.policy_version or "V1"
+        grievance.evidence_mode = effective_policy.get("evidence_mode")
+        grievance.escalation_hours = effective_policy.get("escalation_hours") or "24|12"
+        grievance.review_required = bool(effective_policy.get("review_required") or policy_decision.requires_human_review)
+    grievance.escalation_level = 1
+    grievance.escalation_owner = assignee
+    grievance.level_deadline_at = grievance.sla_deadline
+    grievance.last_citizen_reply_at = grievance.created_at
 
-    now = _utcnow()
+    now = get_effective_now(db)
 
     reasoning_parts = [
         f"PolicyDecision={policy_decision.decision}",
@@ -571,6 +583,22 @@ def execute_grievance_actions(
         action_type=f"INTAKE_{policy_decision.decision}",
     )
     db.add(primary_audit)
+
+    if security_flags:
+        db.add(
+            AuditLog(
+                ticket_id=grievance.ticket_id,
+                actor="SECURITY_GATE",
+                model="prompt-injection-guard",
+                confidence=1.0,
+                timestamp=now,
+                reasoning=(
+                    "Blocked unauthorized adversarial/injection instructions while preserving genuine complaint: "
+                    + "; ".join(f"{f.get('code')} ({f.get('source')})" for f in security_flags)
+                ),
+                action_type="PROMPT_INJECTION_BLOCKED",
+            )
+        )
 
     if grievance.escalation_alert_sent and sla_prediction.get("alert_message"):
         sla_audit = AuditLog(
@@ -854,7 +882,7 @@ def notify_citizen_status_update(
         + (f" Note: {notes[:80]}" if notes else "")
     )
 
-    now = _utcnow()
+    now = get_effective_now(db)
     _, _, notifications = _dispatch_citizen_notifications(
         db=db,
         ticket_id=grievance.ticket_id,
@@ -888,7 +916,7 @@ def record_status_transition(
     if resolution_text is not None:
         grievance.resolution_text = resolution_text
 
-    now = _utcnow()
+    now = get_effective_now(db)
     db.add(
         AuditLog(
             ticket_id=grievance.ticket_id,
@@ -932,6 +960,8 @@ class ActionExecutorAgent(BaseAgent):
         model_name: str,
         citizen_email: str | None = None,
         citizen_phone: str | None = None,
+        security_flags: list[dict[str, Any]] | None = None,
+        effective_policy: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         return execute_grievance_actions(
             db=db,
@@ -943,6 +973,8 @@ class ActionExecutorAgent(BaseAgent):
             model_name=model_name,
             citizen_email=citizen_email,
             citizen_phone=citizen_phone,
+            security_flags=security_flags,
+            effective_policy=effective_policy,
         )
 
 

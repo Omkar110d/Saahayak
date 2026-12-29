@@ -14,9 +14,9 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from fastapi import Depends, FastAPI, HTTPException, Query
+from fastapi import Depends, FastAPI, Header, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
@@ -28,7 +28,6 @@ if str(BACKEND_DIR) not in sys.path:
 from app.agents import get_agent_catalog  # noqa: E402
 from app.agents.actions import (  # noqa: E402
     _dispatch_webhook,
-    _utcnow,
     notify_citizen_status_update,
     record_status_transition,
 )
@@ -40,25 +39,55 @@ from app.agents.intake import (  # noqa: E402
     verify_grievance_image,
 )
 from app.agents.predictive import (  # noqa: E402
+    analyze_hotspots_and_root_causes,
     detect_recurring_hotspots,
     evaluate_sla_risk,
     get_supervisor_bottlenecks,
 )
+from app.clock import advance_clock, get_clock_status, get_effective_now, reset_clock, set_clock  # noqa: E402
 from app.database import (  # noqa: E402
     AgentTrace,
     AuditLog,
     CategoryMaster,
     Department,
+    FieldDefinition,
     Grievance,
+    GrievanceTask,
     HistoricalGrievance,
     IncidentCluster,
+    IntakeDraftSession,
+    LocalRule,
+    PolicyVersion,
+    PolicyVersionLog,
+    SessionLocal,
+    TaskTransferLog,
     User,
     WebhookReceipt,
-    SessionLocal,
     get_db,
     init_db,
 )
 from app.graph import run_grievance_pipeline, run_intake_agent  # noqa: E402
+from app.policy_manager import (  # noqa: E402
+    activate_policy_bundle,
+    activate_preset_pack,
+    ensure_initial_policy_version,
+    evaluate_policy_cases,
+    get_active_field_defs,
+    get_active_policy_version,
+    resolve_effective_policy,
+    validate_answers_against_fields,
+)
+from app.security import create_auth_token, verify_auth_token  # noqa: E402
+from app.verification import verify_repair_evidence  # noqa: E402
+from app.workflows import (  # noqa: E402
+    create_linked_tasks,
+    evaluate_deadlines_and_silence,
+    list_incomplete_tasks,
+    serialize_task,
+    transfer_task_with_loop_guard,
+    trigger_dispute_escalation,
+    update_task_status,
+)
 
 REDACTED_VALUE = "[REDACTED - IDENTITY PROTECTED]"
 CLOSED_STATUSES = {"Resolved", "Closed", "AUTO_RESOLVED", "CLOSED"}
@@ -72,6 +101,7 @@ async def lifespan(_app: FastAPI):
             from app.seed import seed_sqlite
 
             seed_sqlite()
+        ensure_initial_policy_version(db)
     yield
 
 
@@ -154,6 +184,93 @@ class GrievanceConfirmRequest(BaseModel):
     image_base64: str | None = None
     image_mime_type: str | None = None
     attachments: list[AttachmentMeta] = Field(default_factory=list)
+    answers_json: dict[str, Any] | str | None = None
+    idempotency_key: str | None = None
+    draft_id: str | None = None
+
+
+class FollowUpAnswersRequest(BaseModel):
+    answers_json: dict[str, Any] | str
+
+
+class PolicyActivateRequest(BaseModel):
+    pack_name: str | None = None
+    invalid_override_file: str | None = None
+    version_id: str | None = None
+    department_csv: str | None = None
+    category_csv: str | None = None
+    fields_csv: str | None = None
+    local_rules_csv: str | None = None
+
+
+class PolicyEvaluateCasesRequest(BaseModel):
+    version_pack: str | None = None
+    limit: int = Field(default=25, ge=1, le=500)
+    demo_date: str = "2026-12-29"
+
+
+class TaskSpecInput(BaseModel):
+    key: str | None = None
+    title: str = Field(..., min_length=2)
+    owner_department_id: str
+    owner_assignee: str | None = None
+    depends_on_key: str | None = None
+    depends_on_task_id: str | None = None
+    deadline_hours: float = 48.0
+    notes: str | None = None
+
+
+class CreateTasksRequest(BaseModel):
+    preset: str | None = None
+    tasks: list[TaskSpecInput] = Field(default_factory=list)
+    officer_name: str = "District Duty Officer"
+
+
+class UpdateTaskStatusRequest(BaseModel):
+    status: str
+    notes: str | None = None
+    officer_name: str = "District Duty Officer"
+
+
+class TransferTaskRequest(BaseModel):
+    to_department_id: str
+    reason: str = Field(..., min_length=2)
+    progress_made: bool = False
+    officer_name: str = "Department Officer"
+
+
+class SubmitRepairRequest(BaseModel):
+    after_image_base64: str | None = None
+    after_mime_type: str | None = None
+    before_image_base64: str | None = None
+    before_mime_type: str | None = None
+    officer_note: str = ""
+    officer_name: str = "Field Officer"
+    human_verified_override: bool = False
+
+
+class DraftSaveRequest(BaseModel):
+    draft_id: str | None = None
+    user_email: str | None = None
+    messages: list[dict[str, Any]] = Field(default_factory=list)
+    draft: dict[str, Any] = Field(default_factory=dict)
+    answers: dict[str, Any] = Field(default_factory=dict)
+    attachments_meta: list[dict[str, Any]] = Field(default_factory=list)
+
+
+class ClockControlRequest(BaseModel):
+    action: str = Field(..., description="advance | set | reset")
+    hours: float | None = None
+    iso_or_date: str | None = None
+
+
+class HotspotApproveRequest(BaseModel):
+    taluka: str
+    locality: str | None = None
+    domain_label: str | None = None
+    cited_case_ids: list[str] = Field(default_factory=list)
+    notes: str = "Preventive field inspection approved by officer."
+    officer_name: str = "Senior District Officer"
 
 
 class SignupRequest(BaseModel):
@@ -194,6 +311,7 @@ class OfficerActionRequest(BaseModel):
     resolution_text: str | None = None
     officer_name: str = "Duty Officer (Demo)"
     notes: str = "Reviewed by human officer."
+    human_verified_override: bool = False
 
 
 class ReassignRequest(BaseModel):
@@ -310,6 +428,14 @@ def _serialize_grievance(
     except json.JSONDecodeError:
         attachments = []
 
+    def _safe_load_json(raw: str | None, default: Any):
+        if not raw:
+            return default
+        try:
+            return json.loads(raw)
+        except json.JSONDecodeError:
+            return default
+
     return {
         "ticket_id": g.ticket_id,
         "incident_id": g.incident_id,
@@ -335,6 +461,21 @@ def _serialize_grievance(
         "sensitive": sensitive,
         "identity_hiding": identity_hiding,
         "sla_days": cat.sla_days if cat else None,
+        "policy_version": g.policy_version or "V1",
+        "answers": _safe_load_json(g.answers_json, {}),
+        "missing_fields": _safe_load_json(g.missing_fields_json, []),
+        "evidence_mode": g.evidence_mode or (cat.evidence_mode if cat else None),
+        "escalation_hours": g.escalation_hours or (cat.escalation_hours if cat else "24|12"),
+        "review_required": bool(g.review_required),
+        "escalation_level": int(g.escalation_level or 1),
+        "escalation_owner": g.escalation_owner or g.assignee,
+        "level_deadline_at": g.level_deadline_at or g.sla_deadline,
+        "human_intervention_required": bool(g.human_intervention_required),
+        "processed_triggers": _safe_load_json(g.processed_triggers_json, []),
+        "repair_verification": _safe_load_json(g.repair_verification_json, None),
+        "security_flags": _safe_load_json(g.security_flags_json, []),
+        "idempotency_key": g.idempotency_key,
+        "citizen_reminder_sent_at": g.citizen_reminder_sent_at.isoformat() if g.citizen_reminder_sent_at else None,
         "policy_gate_reason": g.policy_gate_reason,
         "retrieved_precedents": precedents,
         "sla_deadline": g.sla_deadline,
@@ -372,6 +513,46 @@ def _serialize_user(user: User) -> dict[str, Any]:
     }
 
 
+def _get_auth_claims(
+    authorization: str | None = Header(default=None),
+    db: Session = Depends(get_db),
+) -> dict[str, Any] | None:
+    if not authorization:
+        return None
+    return verify_auth_token(authorization, db=db)
+
+
+def _require_officer_claims(
+    claims: dict[str, Any] | None,
+    db: Session,
+    *,
+    action_label: str,
+    ticket_id: str | None = None,
+) -> dict[str, Any]:
+    """Enforce verified officer bearer token; block unauthorized or injected role escalation."""
+    if not claims or claims.get("role") != "officer":
+        db.add(
+            AuditLog(
+                ticket_id=ticket_id,
+                actor="SECURITY_GATE",
+                model="rbac-token-verifier",
+                confidence=1.0,
+                timestamp=get_effective_now(db),
+                reasoning=(
+                    f"Blocked unauthorized '{action_label}' attempt by "
+                    f"{claims.get('role') if claims else 'unauthenticated'} caller."
+                ),
+                action_type="UNAUTHORIZED_ACTION_BLOCKED",
+            )
+        )
+        db.commit()
+        raise HTTPException(
+            status_code=403,
+            detail="Officer authorization required. Citizen accounts or prompt text cannot perform officer actions.",
+        )
+    return claims
+
+
 @app.post("/api/auth/signup")
 def signup_user(payload: SignupRequest, db: Session = Depends(get_db)) -> dict[str, Any]:
     email = payload.email.strip().lower()
@@ -390,7 +571,7 @@ def signup_user(payload: SignupRequest, db: Session = Depends(get_db)) -> dict[s
     db.add(user)
     db.commit()
     db.refresh(user)
-    return {"user": _serialize_user(user), "token": f"saahayak-{uuid.uuid4().hex}"}
+    return {"user": _serialize_user(user), "token": create_auth_token(user, db=db)}
 
 
 @app.post("/api/auth/login")
@@ -405,7 +586,7 @@ def login_user(payload: LoginRequest, db: Session = Depends(get_db)) -> dict[str
             status_code=403,
             detail=f"This account is registered as '{user.role}'. Please sign in through the {target_portal}.",
         )
-    return {"user": _serialize_user(user), "token": f"saahayak-{uuid.uuid4().hex}"}
+    return {"user": _serialize_user(user), "token": create_auth_token(user, db=db)}
 
 
 @app.post("/api/auth/demo")
@@ -425,7 +606,7 @@ def demo_login(payload: DemoAuthRequest, db: Session = Depends(get_db)) -> dict[
         db.add(user)
         db.commit()
         db.refresh(user)
-    return {"user": _serialize_user(user), "token": f"saahayak-demo-{uuid.uuid4().hex}"}
+    return {"user": _serialize_user(user), "token": create_auth_token(user, db=db)}
 
 
 @app.get("/api/health")
@@ -441,12 +622,31 @@ def health_check(db: Session = Depends(get_db)) -> dict[str, Any]:
 
 @app.get("/api/metadata")
 def get_metadata(db: Session = Depends(get_db)) -> dict[str, Any]:
-    categories = db.query(CategoryMaster).order_by(CategoryMaster.category_id).all()
-    departments = db.query(Department).order_by(Department.department_id).all()
+    active_ver = get_active_policy_version(db)
+    categories = (
+        db.query(CategoryMaster)
+        .filter(CategoryMaster.active_in_version == True)  # noqa: E712
+        .order_by(CategoryMaster.category_id)
+        .all()
+    )
+    if not categories:
+        categories = db.query(CategoryMaster).order_by(CategoryMaster.category_id).all()
+    departments = (
+        db.query(Department)
+        .filter(Department.active_in_version == True)  # noqa: E712
+        .order_by(Department.department_id)
+        .all()
+    )
+    if not departments:
+        departments = db.query(Department).order_by(Department.department_id).all()
+    fields = get_active_field_defs(db, active_ver)
     return {
+        "active_policy_version": active_ver,
+        "clock": get_clock_status(db),
         "talukas": TALUKA_LIST,
         "image_required_categories": sorted(IMAGE_REQUIRED_CATEGORIES.keys()),
         "image_verification_criteria": IMAGE_REQUIRED_CATEGORIES,
+        "fields": fields,
         "categories": [
             {
                 "category_id": c.category_id,
@@ -460,6 +660,9 @@ def get_metadata(db: Session = Depends(get_db)) -> dict[str, Any]:
                 "default_priority": c.default_priority,
                 "auto_resolution_allowed": c.auto_resolution_allowed,
                 "policy_note": c.policy_note,
+                "required_fields": [f.strip() for f in (c.required_fields or "").split("|") if f.strip()],
+                "evidence_mode": c.evidence_mode,
+                "escalation_hours": c.escalation_hours or "24|12",
             }
             for c in categories
         ],
@@ -558,7 +761,18 @@ def verify_intake_image(
 def confirm_grievance(
     payload: GrievanceConfirmRequest, db: Session = Depends(get_db)
 ) -> dict[str, Any]:
-    """Execute the full agent pipeline after citizen confirmation (AI photo check is advisory only)."""
+    """Execute the full agent pipeline after citizen confirmation with idempotent offline retry safety."""
+    idem_key = (payload.idempotency_key or "").strip()
+    if idem_key:
+        existing_ticket = db.query(Grievance).filter(Grievance.idempotency_key == idem_key).first()
+        if existing_ticket is not None:
+            return {
+                "ticket": _serialize_single_grievance(db, existing_ticket, include_pii=True),
+                "replayed": True,
+                "idempotency_key": idem_key,
+                "message": f"Offline retry matched existing ticket {existing_ticket.ticket_id}; zero duplicate grievances or work orders created.",
+            }
+
     img_verification: dict[str, Any] | None = None
     image_advisory_note: str | None = None
     if payload.image_base64:
@@ -587,7 +801,8 @@ def confirm_grievance(
             "Physical evidence photo omitted (advisory recommendation only; requires field/human verification)"
         )
 
-    ticket_id = f"GRV-LIVE-{datetime.now(timezone.utc).strftime('%Y%m%d')}-{uuid.uuid4().hex[:6].upper()}"
+    eff_now = get_effective_now(db)
+    ticket_id = f"GRV-LIVE-{eff_now.strftime('%Y%m%d')}-{uuid.uuid4().hex[:6].upper()}"
 
     combined_contact = (
         payload.citizen_contact
@@ -613,6 +828,9 @@ def confirm_grievance(
         citizen_email=payload.citizen_email,
         citizen_phone=payload.citizen_phone,
         image_advisory_note=image_advisory_note,
+        answers_json=payload.answers_json,
+        idempotency_key=idem_key or None,
+        image_base64=payload.image_base64,
     )
 
     attachment_records = [a.model_dump() for a in payload.attachments]
@@ -633,17 +851,19 @@ def confirm_grievance(
         result["ticket"].attachments_json = json.dumps(
             attachment_records, ensure_ascii=False
         )
-        db.commit()
-        db.refresh(result["ticket"])
 
-    cat_map = {c.category_id: c for c in db.query(CategoryMaster).all()}
-    dept_map = {d.department_id: d for d in db.query(Department).all()}
-    cluster_map = {cl.incident_id: cl for cl in db.query(IncidentCluster).all()}
+    if payload.draft_id:
+        draft_row = db.query(IntakeDraftSession).filter(IntakeDraftSession.draft_id == payload.draft_id).first()
+        if draft_row:
+            draft_row.status = "SUBMITTED"
+            draft_row.updated_at = eff_now
+
+    db.commit()
+    db.refresh(result["ticket"])
 
     return {
-        "ticket": _serialize_grievance(
-            result["ticket"], cat_map, dept_map, cluster_map, include_pii=True, is_owner=True
-        ),
+        "ticket": _serialize_single_grievance(db, result["ticket"], include_pii=True),
+        "replayed": False,
         "trace_id": result["trace_id"],
         "langfuse_url": result["langfuse_url"],
         "evidence_rationale": result.get("evidence_rationale"),
@@ -652,7 +872,27 @@ def confirm_grievance(
         "sla_prediction": result["sla_prediction"],
         "similar_cases": result["similar_cases"],
         "action_result": result["action_result"],
+        "security_flags": result.get("security_flags", []),
+        "missing_fields": result.get("missing_fields", []),
     }
+
+
+def _enrich_serialized_tasks(db: Session, items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    if not items:
+        return items
+    ticket_ids = [i["ticket_id"] for i in items]
+    all_tasks = db.query(GrievanceTask).filter(GrievanceTask.ticket_id.in_(ticket_ids)).all()
+    if not all_tasks:
+        for i in items:
+            i["tasks"] = []
+        return items
+    dept_map = {d.department_id: d for d in db.query(Department).all()}
+    grouped: dict[str, list[dict[str, Any]]] = {}
+    for t in all_tasks:
+        grouped.setdefault(t.ticket_id, []).append(serialize_task(t, dept_map))
+    for i in items:
+        i["tasks"] = grouped.get(i["ticket_id"], [])
+    return items
 
 
 @app.get("/api/grievances")
@@ -664,9 +904,10 @@ def list_grievances(
     viewer_role: str = Query(default="public"),
     viewer_email: str | None = Query(default=None),
     viewer_contact: str | None = Query(default=None),
+    claims: dict[str, Any] | None = Depends(_get_auth_claims),
     db: Session = Depends(get_db),
 ) -> dict[str, Any]:
-    """List tickets with PII & precise location masking on public views and strict redaction on identity_hiding cases."""
+    """List tickets with verified role PII checks and strict redaction on identity_hiding cases."""
     query = db.query(Grievance)
     if status:
         query = query.filter(Grievance.status == status)
@@ -682,8 +923,9 @@ def list_grievances(
     dept_map = {d.department_id: d for d in db.query(Department).all()}
     cluster_map = {cl.incident_id: cl for cl in db.query(IncidentCluster).all()}
 
-    is_officer = viewer_role.strip().lower() == "officer"
-    v_email = (viewer_email or "").strip().lower()
+    # Only verified signed bearer token with role=='officer' elevates officer PII visibility
+    is_officer = bool(claims and claims.get("role") == "officer")
+    v_email = ((claims.get("email") if claims else None) or viewer_email or "").strip().lower()
     v_contact = (viewer_contact or "").strip().lower()
 
     items: list[dict[str, Any]] = []
@@ -703,6 +945,7 @@ def list_grievances(
                 is_owner=is_own_ticket,
             )
         )
+    _enrich_serialized_tasks(db, items)
     return {"count": len(items), "grievances": items}
 
 
@@ -744,7 +987,7 @@ def _record_department_webhook_event(
             webhook_id=webhook_id,
             channel="MOCK_WEBHOOK",
             payload=json.dumps(payload, ensure_ascii=False),
-            timestamp=_utcnow(),
+            timestamp=get_effective_now(db),
         )
     )
     return dispatch_res
@@ -754,43 +997,34 @@ def _record_department_webhook_event(
 def dispute_grievance(
     ticket_id: str, payload: DisputeRequest, db: Session = Depends(get_db)
 ) -> dict[str, Any]:
-    """Allow citizen to dispute a resolution, reopening into DISPUTED_REOPENED / HUMAN_REVIEW."""
+    """Allow citizen to dispute a resolution, reopening the same ID and escalating one level (Extension 07)."""
     grievance = db.query(Grievance).filter(Grievance.ticket_id == ticket_id).first()
     if grievance is None:
         raise HTTPException(status_code=404, detail=f"Ticket {ticket_id} not found")
 
-    reopen_reason = (
-        f"DISPUTED_REOPENED -> HUMAN_REVIEW: Citizen disputed resolution. "
-        f"Reason: {payload.reason}"
-    )
-    if payload.citizen_feedback:
-        reopen_reason += f" | Feedback: {payload.citizen_feedback}"
-
-    grievance.policy_gate_reason = reopen_reason
-    grievance.escalation_alert_sent = True
-
-    updated = record_status_transition(
+    esc_info = trigger_dispute_escalation(
         db=db,
         grievance=grievance,
-        new_status="DISPUTED_REOPENED",
-        actor="AI_SYSTEM",
-        reasoning=reopen_reason,
-        action_type="DISPUTE_REOPENED_HUMAN_REVIEW",
-        model="citizen-dispute-policy-gate",
-        confidence=1.0,
+        reason=payload.reason,
+        citizen_feedback=payload.citizen_feedback,
     )
     _record_department_webhook_event(
         db=db,
-        grievance=updated,
+        grievance=grievance,
         event_name="DISPUTED_REOPENED",
-        extra_payload={"routed_to": "HUMAN_REVIEW", "reason": payload.reason},
+        extra_payload={"routed_to": "HUMAN_REVIEW", "reason": payload.reason, **esc_info},
     )
     db.commit()
+    db.refresh(grievance)
 
     return {
-        "ticket": _serialize_single_grievance(db, updated, include_pii=True),
+        "ticket": _serialize_single_grievance(db, grievance, include_pii=True),
         "routing_state": "HUMAN_REVIEW",
-        "message": "Ticket reopened into DISPUTED_REOPENED and escalated to HUMAN_REVIEW.",
+        "escalation": esc_info,
+        "message": (
+            f"Ticket {ticket_id} reopened into DISPUTED_REOPENED and escalated to Level "
+            f"{esc_info['to_level']} ({esc_info['new_owner']})."
+        ),
     }
 
 
@@ -845,17 +1079,51 @@ def _serialize_single_grievance(
     cat_map = {c.category_id: c for c in db.query(CategoryMaster).all()}
     dept_map = {d.department_id: d for d in db.query(Department).all()}
     cluster_map = {cl.incident_id: cl for cl in db.query(IncidentCluster).all()}
-    return _serialize_grievance(grievance, cat_map, dept_map, cluster_map, include_pii=include_pii)
+    item = _serialize_grievance(grievance, cat_map, dept_map, cluster_map, include_pii=include_pii)
+    _enrich_serialized_tasks(db, [item])
+    return item
 
 
 @app.post("/api/grievances/{ticket_id}/officer-action")
 def officer_action(
-    ticket_id: str, payload: OfficerActionRequest, db: Session = Depends(get_db)
+    ticket_id: str,
+    payload: OfficerActionRequest,
+    claims: dict[str, Any] | None = Depends(_get_auth_claims),
+    db: Session = Depends(get_db),
 ) -> dict[str, Any]:
-    """Allow human officer to update status or resolve a ticket with audit + citizen notification."""
+    """Allow authorized human officer to update status or resolve a ticket while enforcing task DAG & evidence locks."""
+    _require_officer_claims(claims, db, action_label="officer-action", ticket_id=ticket_id)
     grievance = db.query(Grievance).filter(Grievance.ticket_id == ticket_id).first()
     if grievance is None:
         raise HTTPException(status_code=404, detail=f"Ticket {ticket_id} not found")
+
+    if payload.status in CLOSED_STATUSES:
+        incomplete = list_incomplete_tasks(db, ticket_id)
+        if incomplete:
+            raise HTTPException(
+                status_code=400,
+                detail=(
+                    "Grievance must remain open until all linked department tasks are COMPLETED: "
+                    + ", ".join(f"{t.task_id} ({t.title} [{t.status}])" for t in incomplete)
+                ),
+            )
+        if grievance.evidence_mode == "before_after" and not payload.human_verified_override:
+            try:
+                rep_ver = json.loads(grievance.repair_verification_json or "{}")
+            except Exception:
+                rep_ver = {}
+            if not rep_ver:
+                raise HTTPException(
+                    status_code=400,
+                    detail="Active policy requires before/after repair photo verification (or explicit human sign-off override) before resolving.",
+                )
+            if rep_ver.get("requires_human_review"):
+                raise HTTPException(
+                    status_code=400,
+                    detail="Repair evidence flagged suspicious/uncertain findings and requires explicit Human Sign-Off override before resolving.",
+                )
+        grievance.human_intervention_required = False
+        grievance.escalation_alert_sent = False
 
     updated = record_status_transition(
         db=db,
@@ -895,9 +1163,13 @@ def officer_action(
 
 @app.patch("/api/grievances/{ticket_id}/assign")
 def reassign_grievance(
-    ticket_id: str, payload: ReassignRequest, db: Session = Depends(get_db)
+    ticket_id: str,
+    payload: ReassignRequest,
+    claims: dict[str, Any] | None = Depends(_get_auth_claims),
+    db: Session = Depends(get_db),
 ) -> dict[str, Any]:
-    """Allow an officer to reassign department and/or assignee with an audit entry."""
+    """Allow an authorized officer to reassign department and/or assignee with an audit entry."""
+    _require_officer_claims(claims, db, action_label="reassign-grievance", ticket_id=ticket_id)
     grievance = db.query(Grievance).filter(Grievance.ticket_id == ticket_id).first()
     if grievance is None:
         raise HTTPException(status_code=404, detail=f"Ticket {ticket_id} not found")
@@ -928,7 +1200,7 @@ def reassign_grievance(
             actor="HUMAN_OFFICER",
             model="human-officer-console",
             confidence=1.0,
-            timestamp=_utcnow(),
+            timestamp=get_effective_now(db),
             reasoning=(
                 f"{payload.officer_name}: Reassigned department {prev_dept} -> {grievance.department_id}, "
                 f"assignee {prev_assignee} -> {grievance.assignee}. {payload.notes}"
@@ -943,9 +1215,12 @@ def reassign_grievance(
 
 @app.post("/api/work-orders")
 def dispatch_work_order(
-    payload: WorkOrderRequest, db: Session = Depends(get_db)
+    payload: WorkOrderRequest,
+    claims: dict[str, Any] | None = Depends(_get_auth_claims),
+    db: Session = Depends(get_db),
 ) -> dict[str, Any]:
     """Create a synthetic field work-order dispatch receipt and audit entry for officers."""
+    _require_officer_claims(claims, db, action_label="dispatch-work-order", ticket_id=payload.ticket_id)
     grievance = db.query(Grievance).filter(Grievance.ticket_id == payload.ticket_id).first()
     if grievance is None:
         raise HTTPException(status_code=404, detail=f"Ticket {payload.ticket_id} not found")
@@ -962,7 +1237,7 @@ def dispatch_work_order(
     work_order_id = f"WO-{uuid.uuid4().hex[:8].upper()}"
     dept_name = dept.department_name if dept else (target_dept_id or "District Field Team")
     title = (payload.title or f"Field Inspection & Action: {grievance.ticket_id}").strip()
-    now = _utcnow()
+    now = get_effective_now(db)
 
     work_order_payload = {
         "work_order_id": work_order_id,
@@ -1007,21 +1282,22 @@ def dispatch_work_order(
 
 @app.post("/api/predictive/scan")
 def run_predictive_sla_scan(db: Session = Depends(get_db)) -> dict[str, Any]:
-    """Run proactive SLA breach detection across all active tickets."""
+    """Run proactive SLA breach detection, deadline escalations, silence reminders, and root-cause analysis."""
     active_tickets = (
         db.query(Grievance)
         .filter(~Grievance.status.in_(CLOSED_STATUSES))
         .all()
     )
-    cat_map = {c.category_id: c for c in db.query(CategoryMaster).all()}
-
+    active_ver = get_active_policy_version(db)
     alerts: list[dict[str, Any]] = []
     newly_escalated: list[str] = []
-    now = datetime.now(timezone.utc)
+    now = get_effective_now(db)
 
     for ticket in active_tickets:
-        cat = cat_map.get(ticket.category_id or "")
-        sla_days = cat.sla_days if cat else 5
+        eff = resolve_effective_policy(
+            db, category_id=ticket.category_id, taluka=ticket.taluka, version_id=active_ver
+        )
+        sla_days = int(eff["sla_days"])
         sla_info = evaluate_sla_risk(
             db=db,
             category_id=ticket.category_id,
@@ -1080,8 +1356,10 @@ def run_predictive_sla_scan(db: Session = Depends(get_db)) -> dict[str, Any]:
                 )
 
     db.commit()
+    esc_tick = evaluate_deadlines_and_silence(db)
     recurring_hotspots = detect_recurring_hotspots(db)
     bottlenecks = get_supervisor_bottlenecks(db)
+    hotspot_analysis = analyze_hotspots_and_root_causes(db)
     return {
         "scanned_count": len(active_tickets),
         "at_risk_count": len(alerts),
@@ -1089,6 +1367,8 @@ def run_predictive_sla_scan(db: Session = Depends(get_db)) -> dict[str, Any]:
         "alerts": alerts,
         "recurring_hotspots": recurring_hotspots,
         "bottlenecks": bottlenecks,
+        "hotspot_analysis": hotspot_analysis,
+        "escalation_tick": esc_tick,
     }
 
 
@@ -1218,6 +1498,9 @@ def get_observability_traces(
         ],
         "recurring_hotspots": _sanitize_trace_value(detect_recurring_hotspots(db)),
         "bottlenecks": _sanitize_trace_value(get_supervisor_bottlenecks(db)),
+        "hotspot_analysis": _sanitize_trace_value(analyze_hotspots_and_root_causes(db)),
+        "active_policy_version": get_active_policy_version(db),
+        "clock": get_clock_status(db),
         "agents": _serialize_agent_catalog(db),
     }
 
@@ -1226,9 +1509,11 @@ def get_observability_traces(
 def confirm_incident_cluster(
     incident_id: str,
     payload: ClusterConfirmRequest,
+    claims: dict[str, Any] | None = Depends(_get_auth_claims),
     db: Session = Depends(get_db),
 ) -> dict[str, Any]:
-    """Allow human officer to confirm an AI-suggested duplicate group while preserving individual ticket IDs."""
+    """Allow authorized human officer to confirm an AI-suggested duplicate group while preserving individual ticket IDs."""
+    _require_officer_claims(claims, db, action_label="confirm-incident-cluster")
     cluster = (
         db.query(IncidentCluster)
         .filter(IncidentCluster.incident_id == incident_id)
@@ -1251,7 +1536,7 @@ def confirm_incident_cluster(
                 actor="HUMAN_OFFICER",
                 model="human-officer-console",
                 confidence=1.0,
-                timestamp=datetime.now(timezone.utc),
+                timestamp=get_effective_now(db),
                 reasoning=f"{payload.officer_name} confirmed suggested incident cluster {incident_id} ({cluster.ticket_count} linked tickets). {payload.notes}",
                 action_type="DUPLICATE_CLUSTER_CONFIRMED",
             )
@@ -1267,10 +1552,18 @@ def confirm_incident_cluster(
 
 @app.get("/api/categories")
 def list_categories(db: Session = Depends(get_db)) -> dict[str, Any]:
-    """Read CategoryMaster policy source of truth (HackFusion REST endpoint)."""
-    categories = db.query(CategoryMaster).order_by(CategoryMaster.category_id).all()
+    """Read active CategoryMaster policy source of truth."""
+    categories = (
+        db.query(CategoryMaster)
+        .filter(CategoryMaster.active_in_version == True)  # noqa: E712
+        .order_by(CategoryMaster.category_id)
+        .all()
+    )
+    if not categories:
+        categories = db.query(CategoryMaster).order_by(CategoryMaster.category_id).all()
     return {
         "count": len(categories),
+        "active_policy_version": get_active_policy_version(db),
         "categories": [
             {
                 "category_id": c.category_id,
@@ -1285,6 +1578,9 @@ def list_categories(db: Session = Depends(get_db)) -> dict[str, Any]:
                 "default_priority": c.default_priority,
                 "auto_resolution_allowed": c.auto_resolution_allowed,
                 "policy_note": c.policy_note,
+                "required_fields": [f.strip() for f in (c.required_fields or "").split("|") if f.strip()],
+                "evidence_mode": c.evidence_mode,
+                "escalation_hours": c.escalation_hours or "24|12",
             }
             for c in categories
         ],
@@ -1293,10 +1589,18 @@ def list_categories(db: Session = Depends(get_db)) -> dict[str, Any]:
 
 @app.get("/api/departments")
 def list_departments(db: Session = Depends(get_db)) -> dict[str, Any]:
-    """Read mock DepartmentDirectory routing targets."""
-    departments = db.query(Department).order_by(Department.department_id).all()
+    """Read active DepartmentDirectory routing targets."""
+    departments = (
+        db.query(Department)
+        .filter(Department.active_in_version == True)  # noqa: E712
+        .order_by(Department.department_id)
+        .all()
+    )
+    if not departments:
+        departments = db.query(Department).order_by(Department.department_id).all()
     return {
         "count": len(departments),
+        "active_policy_version": get_active_policy_version(db),
         "departments": [
             {
                 "department_id": d.department_id,
@@ -1383,6 +1687,667 @@ def list_audit_logs(
             for a in rows
         ],
     }
+
+
+# ---------------------------------------------------------------------------
+# Extension 01: Live Policy Packs, Validation Logs, Batch Eval & Answers
+# ---------------------------------------------------------------------------
+
+@app.get("/api/policies/state")
+def get_policy_state(db: Session = Depends(get_db)) -> dict[str, Any]:
+    active_ver = get_active_policy_version(db)
+    versions = db.query(PolicyVersion).order_by(PolicyVersion.version_id.asc()).all()
+    logs = db.query(PolicyVersionLog).order_by(PolicyVersionLog.id.desc()).limit(30).all()
+    fields = get_active_field_defs(db, active_ver)
+    rules = (
+        db.query(LocalRule)
+        .filter(LocalRule.version_id == active_ver)
+        .order_by(LocalRule.category_id.asc(), LocalRule.taluka.asc())
+        .all()
+    )
+    return {
+        "active_version": active_ver,
+        "available_presets": [
+            "V1",
+            "V2",
+            "V3",
+            "V4",
+            "invalid_V3/duplicate_id.csv",
+            "invalid_V3/unknown_department.csv",
+            "invalid_V3/unknown_field.csv",
+            "invalid_V3/unsafe_closure.csv",
+        ],
+        "versions": [
+            {
+                "version_id": v.version_id,
+                "is_active": bool(v.is_active),
+                "activated_at": v.activated_at.isoformat() if v.activated_at else None,
+                "source_label": v.source_label,
+                "department_count": v.department_count,
+                "category_count": v.category_count,
+                "field_count": v.field_count,
+                "local_rule_count": v.local_rule_count,
+            }
+            for v in versions
+        ],
+        "fields": fields,
+        "local_rules_count": len(rules),
+        "local_rules_sample": [
+            {
+                "category_id": r.category_id,
+                "taluka": r.taluka,
+                "department_id": r.department_id,
+                "sla_days": r.sla_days,
+                "require_review": bool(r.require_review),
+            }
+            for r in rules[:40]
+        ],
+        "version_logs": [
+            {
+                "id": lg.id,
+                "version_id": lg.version_id,
+                "source_label": lg.source_label,
+                "action": lg.action,
+                "status": lg.status,
+                "error_row": lg.error_row,
+                "error_cause": lg.error_cause,
+                "details": json.loads(lg.details_json) if lg.details_json else None,
+                "timestamp": lg.timestamp.isoformat() if lg.timestamp else None,
+            }
+            for lg in logs
+        ],
+    }
+
+
+@app.post("/api/policies/activate")
+def activate_live_policy(
+    payload: PolicyActivateRequest,
+    claims: dict[str, Any] | None = Depends(_get_auth_claims),
+    db: Session = Depends(get_db),
+):
+    _require_officer_claims(claims, db, action_label="activate-policy")
+    if payload.pack_name:
+        try:
+            res = activate_preset_pack(
+                db,
+                pack_name=payload.pack_name,
+                invalid_override_file=payload.invalid_override_file,
+            )
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+    elif (
+        payload.version_id
+        and payload.department_csv
+        and payload.category_csv
+        and payload.fields_csv is not None
+        and payload.local_rules_csv is not None
+    ):
+        res = activate_policy_bundle(
+            db,
+            version_id=payload.version_id,
+            department_csv=payload.department_csv,
+            category_csv=payload.category_csv,
+            fields_csv=payload.fields_csv,
+            local_rules_csv=payload.local_rules_csv,
+        )
+    else:
+        raise HTTPException(
+            status_code=400,
+            detail="Provide either pack_name (e.g. V2, invalid_V3/duplicate_id.csv) or all 4 CSV payloads.",
+        )
+
+    if not res.get("ok"):
+        return JSONResponse(
+            status_code=400,
+            content={
+                **res,
+                "detail": res.get("error", {}).get("message") or "Policy validation failed.",
+            },
+        )
+    return res
+
+
+@app.post("/api/policies/evaluate-cases")
+def evaluate_policy_test_cases(
+    payload: PolicyEvaluateCasesRequest,
+    claims: dict[str, Any] | None = Depends(_get_auth_claims),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    _require_officer_claims(claims, db, action_label="evaluate-policy-cases")
+    return evaluate_policy_cases(
+        db,
+        version_pack=payload.version_pack,
+        limit=payload.limit,
+        demo_date=payload.demo_date,
+    )
+
+
+@app.post("/api/grievances/{ticket_id}/answers")
+def submit_followup_answers(
+    ticket_id: str,
+    payload: FollowUpAnswersRequest,
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    """Allow citizen to supply only missing/invalid dynamic fields on an open ticket without starting over."""
+    grievance = db.query(Grievance).filter(Grievance.ticket_id == ticket_id).first()
+    if grievance is None:
+        raise HTTPException(status_code=404, detail=f"Ticket {ticket_id} not found")
+
+    try:
+        existing_ans = json.loads(grievance.answers_json or "{}")
+        if not isinstance(existing_ans, dict):
+            existing_ans = {}
+    except Exception:
+        existing_ans = {}
+
+    if isinstance(payload.answers_json, str):
+        try:
+            incoming = json.loads(payload.answers_json)
+            if not isinstance(incoming, dict):
+                raise ValueError("answers_json must be a JSON object")
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=f"Invalid JSON answers: {exc}") from exc
+    else:
+        incoming = dict(payload.answers_json)
+
+    merged_answers = {**existing_ans, **incoming}
+    active_ver = get_active_policy_version(db)
+    eff = resolve_effective_policy(
+        db, category_id=grievance.category_id, taluka=grievance.taluka, version_id=active_ver
+    )
+    field_map = {f["field_id"]: f for f in get_active_field_defs(db, active_ver)}
+    val = validate_answers_against_fields(
+        merged_answers, "|".join(eff["required_fields"]), field_map
+    )
+
+    now_eff = get_effective_now(db)
+    grievance.answers_json = json.dumps(val["answers"], ensure_ascii=False)
+    grievance.missing_fields_json = json.dumps(val["missing_fields"], ensure_ascii=False)
+    grievance.last_citizen_reply_at = now_eff
+    grievance.citizen_reminder_sent_at = None
+
+    db.add(
+        AuditLog(
+            ticket_id=ticket_id,
+            actor="CITIZEN",
+            model="dynamic-schema-followup",
+            confidence=1.0,
+            timestamp=now_eff,
+            reasoning=(
+                f"Citizen submitted follow-up fields on same ID {ticket_id}: {list(incoming.keys())}. "
+                f"Remaining missing/invalid: {[m['field_id'] for m in val['missing_fields']]}."
+            ),
+            action_type="CITIZEN_FOLLOWUP_ANSWERS",
+        )
+    )
+    db.commit()
+    db.refresh(grievance)
+    return {
+        "ticket": _serialize_single_grievance(db, grievance, include_pii=True),
+        "valid": val["valid"],
+        "missing_fields": val["missing_fields"],
+    }
+
+
+# ---------------------------------------------------------------------------
+# Extension 03: Multi-Department Tasks, Dependencies & Hand-Off Loop Guard
+# ---------------------------------------------------------------------------
+
+@app.get("/api/grievances/{ticket_id}/tasks")
+def get_ticket_tasks(ticket_id: str, db: Session = Depends(get_db)) -> dict[str, Any]:
+    grievance = db.query(Grievance).filter(Grievance.ticket_id == ticket_id).first()
+    if grievance is None:
+        raise HTTPException(status_code=404, detail=f"Ticket {ticket_id} not found")
+    tasks = (
+        db.query(GrievanceTask)
+        .filter(GrievanceTask.ticket_id == ticket_id)
+        .order_by(GrievanceTask.created_at.asc())
+        .all()
+    )
+    transfers = (
+        db.query(TaskTransferLog)
+        .filter(TaskTransferLog.ticket_id == ticket_id)
+        .order_by(TaskTransferLog.id.asc())
+        .all()
+    )
+    dept_map = {d.department_id: d for d in db.query(Department).all()}
+    return {
+        "ticket_id": ticket_id,
+        "tasks": [serialize_task(t, dept_map) for t in tasks],
+        "transfer_history": [
+            {
+                "id": tr.id,
+                "task_id": tr.task_id,
+                "from_department_id": tr.from_department_id,
+                "from_department_name": dept_map[tr.from_department_id].department_name if tr.from_department_id in dept_map else tr.from_department_id,
+                "to_department_id": tr.to_department_id,
+                "to_department_name": dept_map[tr.to_department_id].department_name if tr.to_department_id in dept_map else tr.to_department_id,
+                "reason": tr.reason,
+                "progress_made": bool(tr.progress_made),
+                "actor": tr.actor,
+                "blocked_loop": bool(tr.blocked_loop),
+                "timestamp": tr.timestamp.isoformat() if tr.timestamp else None,
+            }
+            for tr in transfers
+        ],
+    }
+
+
+@app.post("/api/grievances/{ticket_id}/tasks")
+def create_ticket_tasks(
+    ticket_id: str,
+    payload: CreateTasksRequest,
+    claims: dict[str, Any] | None = Depends(_get_auth_claims),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    _require_officer_claims(claims, db, action_label="create-linked-tasks", ticket_id=ticket_id)
+    grievance = db.query(Grievance).filter(Grievance.ticket_id == ticket_id).first()
+    if grievance is None:
+        raise HTTPException(status_code=404, detail=f"Ticket {ticket_id} not found")
+
+    if payload.preset == "burst_pipe_multi_team":
+        specs = [
+            {
+                "key": "pipe_repair",
+                "title": "Water Supply: Repair burst pipe and shut off leak",
+                "owner_department_id": "D002",
+                "deadline_hours": 24,
+            },
+            {
+                "key": "light_inspect",
+                "title": "Electricity: Inspect damaged streetlight in parallel",
+                "owner_department_id": "D005",
+                "deadline_hours": 24,
+            },
+            {
+                "key": "road_repair",
+                "title": "Public Works: Repair damaged road (waits for pipe fix)",
+                "owner_department_id": "D001",
+                "depends_on_key": "pipe_repair",
+                "deadline_hours": 72,
+            },
+        ]
+    else:
+        specs = [t.model_dump() for t in payload.tasks]
+    if not specs:
+        raise HTTPException(status_code=400, detail="Provide tasks list or preset='burst_pipe_multi_team'.")
+
+    created = create_linked_tasks(db, ticket=grievance, tasks_spec=specs, actor=payload.officer_name)
+    db.commit()
+    dept_map = {d.department_id: d for d in db.query(Department).all()}
+    return {
+        "ticket": _serialize_single_grievance(db, grievance, include_pii=True),
+        "created_tasks": [serialize_task(t, dept_map) for t in created],
+    }
+
+
+@app.patch("/api/tasks/{task_id}/status")
+def patch_task_status(
+    task_id: str,
+    payload: UpdateTaskStatusRequest,
+    claims: dict[str, Any] | None = Depends(_get_auth_claims),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    task = db.query(GrievanceTask).filter(GrievanceTask.task_id == task_id).first()
+    if task is None:
+        raise HTTPException(status_code=404, detail=f"Task {task_id} not found")
+    _require_officer_claims(claims, db, action_label="update-task-status", ticket_id=task.ticket_id)
+    try:
+        res = update_task_status(
+            db, task=task, new_status=payload.status, notes=payload.notes, actor=payload.officer_name
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    db.commit()
+    dept_map = {d.department_id: d for d in db.query(Department).all()}
+    grievance = db.query(Grievance).filter(Grievance.ticket_id == task.ticket_id).first()
+    return {
+        "task": serialize_task(task, dept_map),
+        "unblocked_task_ids": res["unblocked_task_ids"],
+        "ticket": _serialize_single_grievance(db, grievance, include_pii=True) if grievance else None,
+    }
+
+
+@app.post("/api/tasks/{task_id}/transfer")
+def post_task_transfer(
+    task_id: str,
+    payload: TransferTaskRequest,
+    claims: dict[str, Any] | None = Depends(_get_auth_claims),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    task = db.query(GrievanceTask).filter(GrievanceTask.task_id == task_id).first()
+    if task is None:
+        raise HTTPException(status_code=404, detail=f"Task {task_id} not found")
+    _require_officer_claims(claims, db, action_label="transfer-task", ticket_id=task.ticket_id)
+    try:
+        res = transfer_task_with_loop_guard(
+            db,
+            task=task,
+            to_department_id=payload.to_department_id,
+            reason=payload.reason,
+            progress_made=payload.progress_made,
+            actor=payload.officer_name,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    db.commit()
+    dept_map = {d.department_id: d for d in db.query(Department).all()}
+    grievance = db.query(Grievance).filter(Grievance.ticket_id == task.ticket_id).first()
+    return {
+        **res,
+        "task": serialize_task(task, dept_map),
+        "ticket": _serialize_single_grievance(db, grievance, include_pii=True) if grievance else None,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Extension 04: Field Repair Anti-Spoofing Verification
+# ---------------------------------------------------------------------------
+
+@app.post("/api/grievances/{ticket_id}/submit-repair")
+def submit_repair_verification(
+    ticket_id: str,
+    payload: SubmitRepairRequest,
+    claims: dict[str, Any] | None = Depends(_get_auth_claims),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    _require_officer_claims(claims, db, action_label="submit-repair", ticket_id=ticket_id)
+    grievance = db.query(Grievance).filter(Grievance.ticket_id == ticket_id).first()
+    if grievance is None:
+        raise HTTPException(status_code=404, detail=f"Ticket {ticket_id} not found")
+
+    if payload.after_image_base64 or payload.officer_note:
+        incomplete = list_incomplete_tasks(db, ticket_id)
+        # Note: verification report can still run and store findings, but closure remains locked if tasks open!
+        report = verify_repair_evidence(
+            db,
+            ticket=grievance,
+            after_image_base64=payload.after_image_base64,
+            after_mime_type=payload.after_mime_type,
+            before_image_base64=payload.before_image_base64,
+            before_mime_type=payload.before_mime_type,
+            officer_note=payload.officer_note,
+        )
+    else:
+        raise HTTPException(status_code=400, detail="Provide an after-repair photo or officer field note.")
+
+    now_eff = get_effective_now(db)
+    grievance.repair_verification_json = json.dumps(report, ensure_ascii=False)
+    if report["requires_human_review"] and not payload.human_verified_override:
+        grievance.status = "Human Review Required"
+        grievance.human_intervention_required = True
+        grievance.policy_gate_reason = (
+            f"Repair evidence sent to Human Reviewer: "
+            + "; ".join(report["suspicious"] or report["uncertain"] or [report["what_changed"]])
+        )
+    elif not incomplete:
+        grievance.status = "Resolved"
+        grievance.resolution_text = payload.officer_note.strip() or report["what_changed"]
+        grievance.human_intervention_required = False
+        grievance.escalation_alert_sent = False
+
+    db.add(
+        AuditLog(
+            ticket_id=ticket_id,
+            actor="REPAIR_VERIFIER",
+            model="anti-spoof-forensics",
+            confidence=1.0,
+            timestamp=now_eff,
+            reasoning=(
+                f"Repair comparison ({report['decision']}): {report['what_changed']} | "
+                f"Matched={len(report['matched'])}, Suspicious={report['suspicious']}, Uncertain={report['uncertain']}."
+            ),
+            action_type="REPAIR_EVIDENCE_VERIFIED" if not report["requires_human_review"] else "REPAIR_EVIDENCE_FLAGGED_HUMAN_REVIEW",
+        )
+    )
+    db.commit()
+    db.refresh(grievance)
+    return {
+        "ticket": _serialize_single_grievance(db, grievance, include_pii=True),
+        "verification": report,
+        "incomplete_tasks_blocking_closure": [t.task_id for t in incomplete],
+    }
+
+
+# ---------------------------------------------------------------------------
+# Extension 05: Unfinished Draft Save/Resume + Manual Scheduler Tick
+# ---------------------------------------------------------------------------
+
+@app.post("/api/drafts")
+def save_citizen_draft(payload: DraftSaveRequest, db: Session = Depends(get_db)) -> dict[str, Any]:
+    now_eff = get_effective_now(db)
+    draft_id = (payload.draft_id or "").strip() or f"DRF-{uuid.uuid4().hex[:8].upper()}"
+    row = db.query(IntakeDraftSession).filter(IntakeDraftSession.draft_id == draft_id).first()
+    if row is None:
+        row = IntakeDraftSession(
+            draft_id=draft_id,
+            user_email=(payload.user_email or "").strip().lower() or None,
+            messages_json=json.dumps(payload.messages, ensure_ascii=False),
+            draft_json=json.dumps(payload.draft, ensure_ascii=False),
+            answers_json=json.dumps(payload.answers, ensure_ascii=False),
+            attachments_meta_json=json.dumps(payload.attachments_meta, ensure_ascii=False),
+            status="OPEN",
+            last_citizen_reply_at=now_eff,
+            created_at=now_eff,
+            updated_at=now_eff,
+        )
+        db.add(row)
+    else:
+        row.user_email = (payload.user_email or row.user_email or "").strip().lower() or None
+        row.messages_json = json.dumps(payload.messages, ensure_ascii=False)
+        row.draft_json = json.dumps(payload.draft, ensure_ascii=False)
+        row.answers_json = json.dumps(payload.answers, ensure_ascii=False)
+        row.attachments_meta_json = json.dumps(payload.attachments_meta, ensure_ascii=False)
+        row.last_citizen_reply_at = now_eff
+        row.reminder_sent_at = None
+        row.updated_at = now_eff
+    db.commit()
+    return {
+        "draft_id": row.draft_id,
+        "status": row.status,
+        "updated_at": row.updated_at.isoformat() if row.updated_at else None,
+    }
+
+
+@app.get("/api/drafts")
+def list_citizen_drafts(
+    user_email: str | None = Query(default=None),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    q = db.query(IntakeDraftSession).filter(IntakeDraftSession.status == "OPEN")
+    if user_email and user_email.strip():
+        q = q.filter(IntakeDraftSession.user_email == user_email.strip().lower())
+    rows = q.order_by(IntakeDraftSession.updated_at.desc()).limit(20).all()
+    return {
+        "count": len(rows),
+        "drafts": [
+            {
+                "draft_id": r.draft_id,
+                "user_email": r.user_email,
+                "messages": json.loads(r.messages_json or "[]"),
+                "draft": json.loads(r.draft_json or "{}"),
+                "answers": json.loads(r.answers_json or "{}"),
+                "attachments_meta": json.loads(r.attachments_meta_json or "[]"),
+                "reminder_sent_at": r.reminder_sent_at.isoformat() if r.reminder_sent_at else None,
+                "flagged_for_human_at": r.flagged_for_human_at.isoformat() if r.flagged_for_human_at else None,
+                "updated_at": r.updated_at.isoformat() if r.updated_at else None,
+            }
+            for r in rows
+        ],
+    }
+
+
+@app.delete("/api/drafts/{draft_id}")
+def delete_citizen_draft(draft_id: str, db: Session = Depends(get_db)) -> dict[str, Any]:
+    row = db.query(IntakeDraftSession).filter(IntakeDraftSession.draft_id == draft_id).first()
+    if row:
+        db.delete(row)
+        db.commit()
+    return {"ok": True, "draft_id": draft_id}
+
+
+# ---------------------------------------------------------------------------
+# Extension 06 & 07: Simulated Clock, Escalation Tick, Unified Timeline & Inspections
+# ---------------------------------------------------------------------------
+
+@app.get("/api/clock")
+def get_clock_state_api(db: Session = Depends(get_db)) -> dict[str, Any]:
+    return get_clock_status(db)
+
+
+@app.post("/api/clock")
+def update_clock_state_api(
+    payload: ClockControlRequest,
+    claims: dict[str, Any] | None = Depends(_get_auth_claims),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    _require_officer_claims(claims, db, action_label="clock-control")
+    act = (payload.action or "").strip().lower()
+    if act == "advance":
+        clock_state = advance_clock(db, hours=float(payload.hours or 0))
+    elif act == "set":
+        if not payload.iso_or_date:
+            raise HTTPException(status_code=400, detail="iso_or_date required for action='set'.")
+        clock_state = set_clock(db, payload.iso_or_date)
+    elif act == "reset":
+        clock_state = reset_clock(db)
+    else:
+        raise HTTPException(status_code=400, detail="action must be 'advance', 'set', or 'reset'.")
+
+    tick = evaluate_deadlines_and_silence(db)
+    return {"clock": clock_state, "tick_result": tick}
+
+
+@app.post("/api/scheduler/tick")
+def run_scheduler_tick(
+    claims: dict[str, Any] | None = Depends(_get_auth_claims),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    _require_officer_claims(claims, db, action_label="scheduler-tick")
+    return evaluate_deadlines_and_silence(db)
+
+
+@app.get("/api/grievances/{ticket_id}/timeline")
+def get_ticket_unified_timeline(
+    ticket_id: str,
+    claims: dict[str, Any] | None = Depends(_get_auth_claims),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    """Complete audit, policy, task-transfer, and escalation timeline under ONE ticket_id."""
+    grievance = db.query(Grievance).filter(Grievance.ticket_id == ticket_id).first()
+    if grievance is None:
+        raise HTTPException(status_code=404, detail=f"Ticket {ticket_id} not found")
+
+    is_officer = bool(claims and claims.get("role") == "officer")
+    audits = (
+        db.query(AuditLog)
+        .filter(AuditLog.ticket_id == ticket_id)
+        .order_by(AuditLog.timestamp.asc(), AuditLog.id.asc())
+        .all()
+    )
+    transfers = (
+        db.query(TaskTransferLog)
+        .filter(TaskTransferLog.ticket_id == ticket_id)
+        .order_by(TaskTransferLog.timestamp.asc(), TaskTransferLog.id.asc())
+        .all()
+    )
+    receipts = (
+        db.query(WebhookReceipt)
+        .filter(WebhookReceipt.ticket_id == ticket_id)
+        .order_by(WebhookReceipt.timestamp.asc(), WebhookReceipt.id.asc())
+        .all()
+    )
+    return {
+        "ticket": _serialize_single_grievance(db, grievance, include_pii=is_officer),
+        "audit_timeline": [
+            {
+                "id": a.id,
+                "actor": a.actor,
+                "action_type": a.action_type,
+                "model": a.model,
+                "reasoning": _mask_pii_in_text(a.reasoning),
+                "timestamp": a.timestamp.isoformat() if a.timestamp else None,
+            }
+            for a in audits
+        ],
+        "transfer_timeline": [
+            {
+                "id": tr.id,
+                "task_id": tr.task_id,
+                "from_department_id": tr.from_department_id,
+                "to_department_id": tr.to_department_id,
+                "reason": tr.reason,
+                "progress_made": bool(tr.progress_made),
+                "blocked_loop": bool(tr.blocked_loop),
+                "timestamp": tr.timestamp.isoformat() if tr.timestamp else None,
+            }
+            for tr in transfers
+        ],
+        "notifications_timeline": [
+            {
+                "id": w.id,
+                "channel": w.channel,
+                "webhook_id": _mask_pii_in_text(w.webhook_id),
+                "timestamp": w.timestamp.isoformat() if w.timestamp else None,
+            }
+            for w in receipts
+        ],
+    }
+
+
+@app.post("/api/hotspots/approve-inspection")
+def approve_preventive_inspection(
+    payload: HotspotApproveRequest,
+    claims: dict[str, Any] | None = Depends(_get_auth_claims),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    """Approve an Extension 06 proposed preventive infrastructure inspection as a tracked work order."""
+    _require_officer_claims(claims, db, action_label="approve-preventive-inspection")
+    now_eff = get_effective_now(db)
+    wo_id = f"WO-PREV-{uuid.uuid4().hex[:6].upper()}"
+    candidate_anchor = payload.cited_case_ids[0] if payload.cited_case_ids else None
+    anchor_ticket_id = (
+        candidate_anchor
+        if (candidate_anchor and db.query(Grievance.ticket_id).filter(Grievance.ticket_id == candidate_anchor).first())
+        else None
+    )
+
+    wo_payload = {
+        "work_order_id": wo_id,
+        "type": "PREVENTIVE_ROOT_CAUSE_INSPECTION",
+        "taluka": payload.taluka,
+        "locality": payload.locality,
+        "domain_label": payload.domain_label,
+        "cited_case_ids": payload.cited_case_ids,
+        "notes": payload.notes,
+        "approved_by": payload.officer_name,
+        "created_at": now_eff.isoformat(),
+    }
+    db.add(
+        WebhookReceipt(
+            ticket_id=anchor_ticket_id,
+            webhook_id=f"MOCK-PREVENTIVE-{payload.taluka.upper()}",
+            channel="PREVENTIVE_INSPECTION_WO",
+            payload=json.dumps(wo_payload, ensure_ascii=False),
+            timestamp=now_eff,
+        )
+    )
+    db.add(
+        AuditLog(
+            ticket_id=anchor_ticket_id,
+            actor="HUMAN_OFFICER",
+            model="root-cause-hotspot-analyzer",
+            confidence=1.0,
+            timestamp=now_eff,
+            reasoning=(
+                f"{payload.officer_name} approved preventive inspection {wo_id} for {payload.domain_label or 'infrastructure'} "
+                f"in {payload.locality or payload.taluka} (cited={payload.cited_case_ids}). {payload.notes}"
+            ),
+            action_type="PREVENTIVE_INSPECTION_APPROVED",
+        )
+    )
+    db.commit()
+    return {"ok": True, "work_order": wo_payload}
 
 
 FRONTEND_DIST_DIR = BACKEND_DIR.parent / "frontend" / "dist"

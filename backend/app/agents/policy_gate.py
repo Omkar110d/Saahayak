@@ -9,6 +9,7 @@ from sqlalchemy.orm import Session
 
 from app.agents.base import AgentSpec, BaseAgent
 from app.database import CategoryMaster
+from app.policy_manager import resolve_effective_policy
 
 CONFIDENCE_THRESHOLD = 0.85
 AUTO_RESOLVE_SIMILARITY_THRESHOLD = 0.85
@@ -49,18 +50,17 @@ def evaluate_policy_gate(
     confidence: float,
     similar_cases: list[dict[str, Any]] | None = None,
     image_advisory_note: str | None = None,
+    taluka: str | None = None,
+    security_flags: list[dict[str, Any]] | None = None,
 ) -> PolicyDecision:
     """
-    Enforce non-negotiable governance rules against CategoryMaster.
+    Enforce non-negotiable governance rules against active CategoryMaster & LocalRules.
 
     Hard rules:
     - Never auto-reject any grievance.
-    - If category is unknown, sensitive == True, identity_hiding == True, or
-      confidence < 0.85 -> strictly route to "HUMAN_REVIEW" and block auto-closure.
-    - Only route to "AUTO_RESOLVE" if sensitive == False, identity_hiding == False,
-      confidence >= 0.85, auto_resolution_allowed == True, and top RAG precedent
-      similarity >= 0.85 (with an existing resolution precedent).
-    - Otherwise route to responsible department for officer action without auto-closure.
+    - Respect local_rules.csv department/SLA overrides; local require_review=False
+      cannot weaken master protections.
+    - Adversarial / prompt-injection attempts never grant auto-closure or privileges.
     """
     cases = similar_cases or []
     top_case = cases[0] if cases else None
@@ -75,6 +75,8 @@ def evaluate_policy_gate(
             .first()
         )
 
+    eff = resolve_effective_policy(db, category_id=category_id, taluka=taluka)
+
     if cat is None:
         return PolicyDecision(
             decision="HUMAN_REVIEW",
@@ -85,10 +87,10 @@ def evaluate_policy_gate(
             category_id=category_id,
             category=None,
             subcategory=None,
-            responsible_department_id="D020",
-            responsible_department="District Grievance Coordination Cell",
-            default_assignee="District Grievance Coordination Cell - Duty Officer (Demo)",
-            sla_days=3,
+            responsible_department_id=eff["department_id"],
+            responsible_department=eff["department_name"],
+            default_assignee=eff["assignee"],
+            sla_days=eff["sla_days"],
             default_priority="MEDIUM",
             sensitive=False,
             identity_hiding=False,
@@ -107,10 +109,15 @@ def evaluate_policy_gate(
         reasons.append("sensitive=True")
     if cat.identity_hiding:
         reasons.append("identity_hiding=True")
+    if eff.get("local_require_review"):
+        reasons.append("local_rule require_review=True")
     if confidence < CONFIDENCE_THRESHOLD:
         reasons.append(f"confidence={confidence:.2f} < {CONFIDENCE_THRESHOLD}")
     if image_advisory_note:
         reasons.append(image_advisory_note)
+    if security_flags:
+        codes = sorted({str(f.get("code") or "SECURITY_FLAG") for f in security_flags})
+        reasons.append(f"security_guard={','.join(codes)}")
 
     if reasons:
         return PolicyDecision(
@@ -122,10 +129,10 @@ def evaluate_policy_gate(
             category_id=cat.category_id,
             category=cat.category,
             subcategory=cat.subcategory,
-            responsible_department_id=cat.responsible_department_id,
-            responsible_department=cat.responsible_department,
-            default_assignee=cat.default_assignee,
-            sla_days=cat.sla_days,
+            responsible_department_id=eff["department_id"],
+            responsible_department=eff["department_name"],
+            default_assignee=eff["assignee"],
+            sla_days=eff["sla_days"],
             default_priority=cat.default_priority or "MEDIUM",
             sensitive=bool(cat.sensitive),
             identity_hiding=bool(cat.identity_hiding),
@@ -134,13 +141,15 @@ def evaluate_policy_gate(
             top_precedent_similarity=round(top_similarity, 4),
             reason=(
                 f"Mandatory HUMAN_REVIEW triggered ({', '.join(reasons)}); "
-                "auto-closure strictly blocked."
+                + (f"Local rule applied ({taluka} -> {eff['department_id']}, {eff['sla_days']}d). " if eff.get("local_rule_applied") else "")
+                + "auto-closure strictly blocked."
             ),
             policy_note=cat.policy_note,
         )
 
     if (
         cat.auto_resolution_allowed
+        and eff["auto_resolution_allowed"]
         and top_similarity >= AUTO_RESOLVE_SIMILARITY_THRESHOLD
         and top_has_resolution
     ):
@@ -153,10 +162,10 @@ def evaluate_policy_gate(
             category_id=cat.category_id,
             category=cat.category,
             subcategory=cat.subcategory,
-            responsible_department_id=cat.responsible_department_id,
-            responsible_department=cat.responsible_department,
-            default_assignee=cat.default_assignee,
-            sla_days=cat.sla_days,
+            responsible_department_id=eff["department_id"],
+            responsible_department=eff["department_name"],
+            default_assignee=eff["assignee"],
+            sla_days=eff["sla_days"],
             default_priority=cat.default_priority or "MEDIUM",
             sensitive=False,
             identity_hiding=False,
@@ -184,6 +193,8 @@ def evaluate_policy_gate(
             f"< {AUTO_RESOLVE_SIMILARITY_THRESHOLD} (or lacks precedent resolution); "
             "routed to responsible department officer."
         )
+        if eff.get("local_rule_applied"):
+            route_reason = f"Local rule applied ({taluka} -> {eff['department_id']}, {eff['sla_days']}d). " + route_reason
         decision_label = "ROUTE_TO_DEPARTMENT"
 
     return PolicyDecision(
@@ -195,10 +206,10 @@ def evaluate_policy_gate(
         category_id=cat.category_id,
         category=cat.category,
         subcategory=cat.subcategory,
-        responsible_department_id=cat.responsible_department_id,
-        responsible_department=cat.responsible_department,
-        default_assignee=cat.default_assignee,
-        sla_days=cat.sla_days,
+        responsible_department_id=eff["department_id"],
+        responsible_department=eff["department_name"],
+        default_assignee=eff["assignee"],
+        sla_days=eff["sla_days"],
         default_priority=cat.default_priority or "MEDIUM",
         sensitive=False,
         identity_hiding=False,
@@ -233,6 +244,8 @@ class PolicyGateAgent(BaseAgent):
         confidence: float,
         similar_cases: list[dict[str, Any]] | None = None,
         image_advisory_note: str | None = None,
+        taluka: str | None = None,
+        security_flags: list[dict[str, Any]] | None = None,
     ) -> PolicyDecision:
         return evaluate_policy_gate(
             db=db,
@@ -240,6 +253,8 @@ class PolicyGateAgent(BaseAgent):
             confidence=confidence,
             similar_cases=similar_cases,
             image_advisory_note=image_advisory_note,
+            taluka=taluka,
+            security_flags=security_flags,
         )
 
 

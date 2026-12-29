@@ -3,27 +3,38 @@ export const API_BASE =
     ? import.meta.env.VITE_API_BASE_URL
     : "";
 
+function getStoredAuthToken() {
+  try {
+    const raw = localStorage.getItem("saahayak_auth");
+    if (!raw) return null;
+    const parsed = JSON.parse(raw);
+    return parsed?.token || null;
+  } catch {
+    return null;
+  }
+}
+
 async function request(path, options = {}) {
   const url = `${API_BASE}${path}`;
+  const token = getStoredAuthToken();
+  const baseHeaders = {
+    "Content-Type": "application/json",
+    ...(token ? { Authorization: `Bearer ${token}` } : {}),
+    ...(options.headers || {}),
+  };
+
   let res;
   try {
     res = await fetch(url, {
-      headers: {
-        "Content-Type": "application/json",
-        ...(options.headers || {}),
-      },
       ...options,
+      headers: baseHeaders,
     });
   } catch (networkErr) {
-    // Retry once briefly if backend just finished booting
     await new Promise((r) => setTimeout(r, 600));
     try {
       res = await fetch(url, {
-        headers: {
-          "Content-Type": "application/json",
-          ...(options.headers || {}),
-        },
         ...options,
+        headers: baseHeaders,
       });
     } catch {
       throw networkErr;
@@ -32,13 +43,17 @@ async function request(path, options = {}) {
 
   if (!res.ok) {
     let detail = `Request failed (${res.status})`;
+    let data = null;
     try {
-      const data = await res.json();
+      data = await res.json();
       detail = data.detail || detail;
     } catch {
       // ignore parse errors
     }
-    throw new Error(detail);
+    const err = new Error(detail);
+    err.status = res.status;
+    err.data = data;
+    throw err;
   }
   return res.json();
 }
@@ -57,6 +72,11 @@ export const api = {
       method: "POST",
       body: JSON.stringify(payload),
     }),
+  demoLogin: (role) =>
+    request("/api/auth/demo", {
+      method: "POST",
+      body: JSON.stringify({ role }),
+    }),
   intakeDraft: (payload) =>
     request("/api/intake/draft", {
       method: "POST",
@@ -74,6 +94,11 @@ export const api = {
     }),
   confirmGrievance: (payload) =>
     request("/api/grievances/confirm", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  submitFollowupAnswers: (ticketId, payload) =>
+    request(`/api/grievances/${encodeURIComponent(ticketId)}/answers`, {
       method: "POST",
       body: JSON.stringify(payload),
     }),
@@ -125,4 +150,72 @@ export const api = {
         ticketId ? `?ticket_id=${encodeURIComponent(ticketId)}` : ""
       }`
     ),
+  // Extension 01: Policy packs & schema validation
+  policyState: () => request("/api/policies/state"),
+  activatePolicy: (payload) =>
+    request("/api/policies/activate", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  evaluatePolicyCases: (payload) =>
+    request("/api/policies/evaluate-cases", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  // Extension 03: Department Tasks & Hand-Off Loop Guard
+  ticketTasks: (ticketId) =>
+    request(`/api/grievances/${encodeURIComponent(ticketId)}/tasks`),
+  createTicketTasks: (ticketId, payload) =>
+    request(`/api/grievances/${encodeURIComponent(ticketId)}/tasks`, {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  updateTaskStatus: (taskId, payload) =>
+    request(`/api/tasks/${encodeURIComponent(taskId)}/status`, {
+      method: "PATCH",
+      body: JSON.stringify(payload),
+    }),
+  transferTask: (taskId, payload) =>
+    request(`/api/tasks/${encodeURIComponent(taskId)}/transfer`, {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  // Extension 04: Anti-Spoofing Repair Evidence Verification
+  submitRepair: (ticketId, payload) =>
+    request(`/api/grievances/${encodeURIComponent(ticketId)}/submit-repair`, {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  // Extension 05: Draft Persistence & Scheduler Tick
+  saveDraft: (payload) =>
+    request("/api/drafts", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  listDrafts: (userEmail = "") =>
+    request(
+      `/api/drafts${userEmail ? `?user_email=${encodeURIComponent(userEmail)}` : ""}`
+    ),
+  deleteDraft: (draftId) =>
+    request(`/api/drafts/${encodeURIComponent(draftId)}`, {
+      method: "DELETE",
+    }),
+  // Extension 06 & 07: Hotspots Approval, Clock & Unified Timeline
+  approveHotspotInspection: (payload) =>
+    request("/api/hotspots/approve-inspection", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  getClock: () => request("/api/clock"),
+  controlClock: (payload) =>
+    request("/api/clock", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  runSchedulerTick: () =>
+    request("/api/scheduler/tick", {
+      method: "POST",
+    }),
+  ticketTimeline: (ticketId) =>
+    request(`/api/grievances/${encodeURIComponent(ticketId)}/timeline`),
 };

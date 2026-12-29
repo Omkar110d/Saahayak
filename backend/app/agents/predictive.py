@@ -9,6 +9,7 @@ import numpy as np
 from sqlalchemy.orm import Session
 
 from app.agents.base import AgentSpec, BaseAgent
+from app.clock import get_effective_now
 from app.database import CategoryMaster, Department, Grievance, HistoricalGrievance, IncidentCluster
 
 SLA_WARNING_FRACTION = 0.75
@@ -100,7 +101,7 @@ def evaluate_sla_risk(
     Rule: if (elapsed_hours + predicted_remaining_hours) >= 0.75 * (sla_days * 24),
     flag escalation_alert_sent = True.
     """
-    now_utc = datetime.now(timezone.utc)
+    now_utc = get_effective_now(db)
     if created_at is None:
         created_utc = now_utc
     elif created_at.tzinfo is None:
@@ -225,6 +226,209 @@ def get_supervisor_bottlenecks(db: Session) -> list[dict[str, Any]]:
         reverse=True,
     )
     return insights
+
+
+_DOMAIN_MAP: dict[str, tuple[str, str, str]] = {
+    "C001": ("water_road_infrastructure", "Water Supply & Road Corridor", "Repeated water pipe leaks or subsurface seepage eroding nearby road infrastructure (possible aging main pipe)."),
+    "C002": ("water_road_infrastructure", "Water Supply & Road Corridor", "Repeated pavement/footpath and sub-base damage pointing to drainage or pipeline instability."),
+    "C003": ("water_road_infrastructure", "Water Supply & Road Corridor", "Repeated pipeline leaks and road repairs over separate months suggest a damaged underground main line requiring inspection."),
+    "C004": ("water_road_infrastructure", "Water Supply & Road Corridor", "Recurring supply pressure disruptions across distinct periods indicate chronic distribution network faults."),
+    "C008": ("water_road_infrastructure", "Water Supply & Road Corridor", "Recurring drainage blockages alongside water/road repairs indicate structural culvert or main-line failure."),
+    "C031": ("water_road_infrastructure", "Water Supply & Road Corridor", "Recurring structural bridge/road corridor faults over time require preventive structural inspection."),
+    "C032": ("water_road_infrastructure", "Water Supply & Road Corridor", "Recurring supply interruption patterns suggest chronic main-line or valve instability."),
+    "C033": ("water_road_infrastructure", "Water Supply & Road Corridor", "Recurring sewer/drain overflows indicate underlying line obstruction or structural collapse."),
+    "C009": ("electrical_grid", "Streetlight & Electrical Distribution", "Repeated streetlight faults on the same feeder suggest aging underground cabling or junction corrosion."),
+    "C010": ("electrical_grid", "Streetlight & Electrical Distribution", "Recurring exposed wiring/electrical hazards indicate deteriorated pole insulation needing preventive audit."),
+    "C006": ("sanitation_waste", "Sanitation & Solid Waste", "Recurring missed pickups and waste buildup suggest route scheduling gaps or inadequate bin capacity."),
+    "C007": ("sanitation_waste", "Sanitation & Solid Waste", "Repeated open dumping across months indicates missing collection points or enforcement gaps."),
+}
+
+
+def analyze_hotspots_and_root_causes(db: Session) -> dict[str, Any]:
+    """
+    Distinguish single-event report bursts (IncidentClusters) from true recurring
+    area problems separated over time after earlier repairs (Extension 06).
+    """
+    # 1. Single-event bursts (several reports of one active incident within 72h)
+    single_event_bursts: list[dict[str, Any]] = []
+    open_clusters = (
+        db.query(IncidentCluster)
+        .filter(IncidentCluster.status.in_(["OPEN", "CONFIRMED"]))
+        .order_by(IncidentCluster.holistic_priority_score.desc())
+        .all()
+    )
+    for cl in open_clusters:
+        if (cl.ticket_count or 1) < 2:
+            continue
+        linked = (
+            db.query(Grievance)
+            .filter(Grievance.incident_id == cl.incident_id)
+            .order_by(Grievance.created_at.asc())
+            .all()
+        )
+        dates = [g.created_at for g in linked if g.created_at]
+        span_hours = (
+            (max(dates) - min(dates)).total_seconds() / 3600.0 if len(dates) >= 2 else 0.0
+        )
+        single_event_bursts.append(
+            {
+                "pattern_type": "SINGLE_EVENT_BURST",
+                "incident_id": cl.incident_id,
+                "taluka": cl.taluka,
+                "category_id": cl.category_id,
+                "report_count": cl.ticket_count or len(linked),
+                "span_hours": round(span_hours, 1),
+                "holistic_priority_score": cl.holistic_priority_score,
+                "root_summary": cl.root_summary,
+                "cited_case_ids": [g.ticket_id for g in linked],
+                "interpretation": (
+                    f"{cl.ticket_count or len(linked)} report(s) of ONE active incident within {max(0.1, span_hours):.1f}h "
+                    "(clustered for single crew dispatch; does NOT indicate a separate multi-month systemic pattern)."
+                ),
+            }
+        )
+
+    # 2. Temporal recurring problems in same taluka/locality across separate dates after prior repairs
+    grouped_events: dict[tuple[str, str], list[dict[str, Any]]] = {}
+
+    hist_rows = (
+        db.query(HistoricalGrievance)
+        .filter(HistoricalGrievance.category_id.in_(list(_DOMAIN_MAP.keys())))
+        .all()
+    )
+    for h in hist_rows:
+        tal = (h.broad_location_taluka or "").strip()
+        if not tal:
+            continue
+        sub_dt = _parse_iso_date(h.submission_date)
+        if not sub_dt:
+            continue
+        domain_key, domain_label, hypothesis = _DOMAIN_MAP[h.category_id]
+        loc = (h.broad_location_locality or tal).strip()
+        grouped_events.setdefault((tal, domain_key), []).append(
+            {
+                "case_id": h.grievance_id,
+                "category_id": h.category_id,
+                "taluka": tal,
+                "locality": loc,
+                "submitted_date": sub_dt.date().isoformat(),
+                "resolution_date": h.resolution_date[:10] if h.resolution_date else None,
+                "status": h.status or "Resolved",
+                "source": "historical",
+                "dt": sub_dt,
+                "domain_label": domain_label,
+                "hypothesis": hypothesis,
+            }
+        )
+
+    live_rows = (
+        db.query(Grievance)
+        .filter(Grievance.category_id.in_(list(_DOMAIN_MAP.keys())))
+        .all()
+    )
+    for g in live_rows:
+        tal = (g.taluka or "").strip()
+        if not tal or not g.created_at:
+            continue
+        g_dt = g.created_at.replace(tzinfo=timezone.utc) if g.created_at.tzinfo is None else g.created_at.astimezone(timezone.utc)
+        domain_key, domain_label, hypothesis = _DOMAIN_MAP[g.category_id]
+        loc = (g.location or tal).strip()
+        grouped_events.setdefault((tal, domain_key), []).append(
+            {
+                "case_id": g.ticket_id,
+                "category_id": g.category_id,
+                "taluka": tal,
+                "locality": loc,
+                "submitted_date": g_dt.date().isoformat(),
+                "resolution_date": g_dt.date().isoformat() if g.status in {"Resolved", "Closed"} else None,
+                "status": g.status,
+                "source": "live",
+                "dt": g_dt,
+                "domain_label": domain_label,
+                "hypothesis": hypothesis,
+            }
+        )
+
+    recurring_root_causes: list[dict[str, Any]] = []
+    for (taluka, domain_key), events in grouped_events.items():
+        if len(events) < 3:
+            continue
+        events_sorted = sorted(events, key=lambda x: x["dt"])
+        # Prioritize localities that have both earlier repaired cases and recurring later cases
+        resolved_prior = [e for e in events_sorted if str(e["status"]).lower() in {"resolved", "closed"}]
+        distinct_months = sorted({e["submitted_date"][:7] for e in events_sorted})
+        span_days = (events_sorted[-1]["dt"] - events_sorted[0]["dt"]).days
+        if len(distinct_months) < 2 or span_days < 14 or not resolved_prior:
+            continue
+
+        # Focus citations on the locality with most recurring incidents (or live tickets first)
+        loc_counts: dict[str, int] = {}
+        for ev in events_sorted:
+            loc_counts[ev["locality"]] = loc_counts.get(ev["locality"], 0) + 1
+        top_locality = max(loc_counts.items(), key=lambda kv: kv[1])[0]
+        local_events = [e for e in events_sorted if e["locality"] == top_locality]
+        if len(local_events) >= 2 and (local_events[-1]["dt"] - local_events[0]["dt"]).days >= 14:
+            cited_pool = local_events
+            focus_loc = top_locality
+        else:
+            cited_pool = events_sorted
+            focus_loc = f"{taluka} ({top_locality} & nearby)"
+
+        live_first = [e for e in cited_pool if e["source"] == "live"] + [
+            e for e in cited_pool if e["source"] == "historical"
+        ][:6]
+        seen_ids: set[str] = set()
+        cited_cases: list[dict[str, Any]] = []
+        for e in live_first:
+            if e["case_id"] in seen_ids:
+                continue
+            seen_ids.add(e["case_id"])
+            cited_cases.append(
+                {
+                    "case_id": e["case_id"],
+                    "category_id": e["category_id"],
+                    "locality": e["locality"],
+                    "submitted_date": e["submitted_date"],
+                    "resolution_date": e["resolution_date"],
+                    "status": e["status"],
+                }
+            )
+            if len(cited_cases) >= 6:
+                break
+
+        sample_ev = cited_pool[-1]
+        recurring_root_causes.append(
+            {
+                "pattern_type": "RECURRING_AREA_ROOT_CAUSE",
+                "taluka": taluka,
+                "locality": focus_loc,
+                "domain_key": domain_key,
+                "domain_label": sample_ev["domain_label"],
+                "total_incidents": len(events_sorted),
+                "prior_repaired_count": len(resolved_prior),
+                "distinct_months": len(distinct_months),
+                "span_days": span_days,
+                "earliest_date": events_sorted[0]["submitted_date"],
+                "latest_date": events_sorted[-1]["submitted_date"],
+                "possible_root_cause": sample_ev["hypothesis"],
+                "uncertainty_note": (
+                    f"Uncertainty: Observational correlation across {len(distinct_months)} distinct months ({span_days} days apart) "
+                    f"including {len(resolved_prior)} earlier repair(s) suggests an underlying fault, but physical site inspection is required to confirm root cause."
+                ),
+                "proposed_inspection": (
+                    f"Preventive inspection proposed for {sample_ev['domain_label']} in {focus_loc}, {taluka} "
+                    "(requires human officer approval before field work order)."
+                ),
+                "requires_officer_approval": True,
+                "cited_cases": cited_cases,
+            }
+        )
+
+    recurring_root_causes.sort(key=lambda r: (r["distinct_months"], r["total_incidents"]), reverse=True)
+    return {
+        "single_event_bursts": single_event_bursts,
+        "recurring_root_causes": recurring_root_causes[:15],
+    }
 
 
 class PredictiveIntelligenceAgent(BaseAgent):
