@@ -708,7 +708,7 @@ export default function OfficerQueue({
             </span>
             <span className="px-2 py-0.5 rounded-full bg-white border border-slate-200 text-slate-700 font-mono text-[11px]">
               Clock: {String(clockState?.effective_now || "").slice(0, 16).replace("T", " ") || "Live"}
-              {clockState?.simulated ? " (SIMULATED)" : " (REAL)"}
+              {clockState?.is_simulated ? " (SIMULATED)" : " (REAL)"}
             </span>
           </div>
           <div className="flex flex-wrap items-center gap-2">
