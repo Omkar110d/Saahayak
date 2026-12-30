@@ -226,6 +226,8 @@ def _step_rag_retrieval(
     taluka: str | None = None,
     location: str | None = None,
     query_language: str | None = None,
+    db: Any = None,
+    exclude_ticket_id: str | None = None,
 ) -> dict[str, Any]:
     result = case_memory_agent.run(
         query_text=query_text,
@@ -234,8 +236,11 @@ def _step_rag_retrieval(
         taluka=taluka,
         location=location,
         query_language=query_language,
+        db=db,
+        exclude_ticket_id=exclude_ticket_id,
     )
     cases = result.get("similar_cases") or []
+    fb_cases = result.get("fallback_cases") or []
     _update_langfuse_span(
         input_data={
             "query_text": _redact_text_pii(query_text),
@@ -246,7 +251,12 @@ def _step_rag_retrieval(
         },
         output_data={
             "match_count": len(cases),
-            "top_similarity_score": cases[0].get("similarity_score", 0.0) if cases else 0.0,
+            "advisory_fallback_count": len(fb_cases),
+            "top_similarity_score": (
+                cases[0].get("similarity_score", 0.0)
+                if cases
+                else (fb_cases[0].get("similarity_score", 0.0) if fb_cases else 0.0)
+            ),
             "retrieved_cases": [
                 {
                     "grievance_id": c.get("grievance_id"),
@@ -260,6 +270,19 @@ def _step_rag_retrieval(
                     "resolution_text": c.get("resolution_text"),
                 }
                 for c in cases
+            ],
+            "advisory_fallback_cases": [
+                {
+                    "grievance_id": c.get("grievance_id"),
+                    "match_scope": c.get("match_scope"),
+                    "category_id": c.get("category_id"),
+                    "taluka": c.get("broad_location_taluka"),
+                    "locality": c.get("broad_location_locality"),
+                    "similarity_score": c.get("similarity_score"),
+                    "status": c.get("status"),
+                    "resolution_text": c.get("resolution_text"),
+                }
+                for c in fb_cases
             ],
             "evidence_rationale": result.get("evidence_rationale"),
         },
@@ -276,8 +299,9 @@ def _step_duplicate_clustering(
     urgency: str,
     summary: str,
     location: str | None = None,
+    precomputed_embedding: Any | None = None,
 ) -> dict[str, Any]:
-    embedding = encode_text(query_text)
+    embedding = precomputed_embedding if precomputed_embedding is not None else encode_text(query_text)
     embedding_json = cache_text_embedding(query_text, embedding)
     result = duplicate_detector_agent.run(
         db=db,
@@ -313,6 +337,7 @@ def _step_policy_gate(
     intake_handoff: dict[str, Any] | None = None,
     sensitive_cue_note: str | None = None,
     draft_advisory_note: str | None = None,
+    effective_policy: dict[str, Any] | None = None,
 ):
     decision = policy_gate_agent.run(
         db=db,
@@ -324,6 +349,7 @@ def _step_policy_gate(
         security_flags=security_flags,
         sensitive_cue_note=sensitive_cue_note,
         draft_advisory_note=draft_advisory_note,
+        effective_policy=effective_policy,
     )
     top_case = similar_cases[0] if similar_cases else None
     _update_langfuse_span(
@@ -839,6 +865,8 @@ def run_grievance_pipeline(
         t0["ms"],
     ))
 
+    shared_embedding = encode_text(query_text) if query_text else None
+
     # 1. RAG Case Memory (Agent 03) + Prompt-Injection Sanitization BEFORE Evidence Synthesis
     with _timed_step() as t1:
         rag_result = _step_rag_retrieval(
@@ -848,6 +876,8 @@ def run_grievance_pipeline(
             taluka=taluka,
             location=trace_loc if is_identity_protected else location,
             query_language=language,
+            db=db,
+            exclude_ticket_id=ticket_id,
         )
         raw_similar_cases = rag_result["similar_cases"]
         raw_fallback_cases = rag_result.get("fallback_cases") or []
@@ -898,6 +928,7 @@ def run_grievance_pipeline(
             category_id=category_id,
             urgency=urgency,
             summary=safe_desc or safe_raw,
+            precomputed_embedding=shared_embedding,
         )
         embedding_json_val = cluster_info.pop("_embedding_json", None)
     buffered_spans.append((
@@ -935,6 +966,7 @@ def run_grievance_pipeline(
             intake_handoff=intake_handoff.get("extracted_structured_draft"),
             sensitive_cue_note=sensitive_cue_note,
             draft_advisory_note=draft_advisory_note,
+            effective_policy=eff_policy,
         )
     buffered_spans.append((
         "policy_gate",

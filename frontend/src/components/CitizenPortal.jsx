@@ -2589,7 +2589,8 @@ export default function CitizenPortal({
     if (voiceReplyEnabled && !viaRetry) {
       speakAssistantText(confirmMsg, confirmLang, null, "audio/mpeg", msgIdx);
     }
-    await Promise.all([onDataChanged(), loadSavedDrafts()]);
+    // Refresh background lists without blocking the submit button / confirmation completion
+    Promise.all([onDataChanged(), loadSavedDrafts()]).catch(() => {});
   };
 
   const handleConfirmSubmit = async () => {

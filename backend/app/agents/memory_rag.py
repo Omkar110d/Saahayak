@@ -244,19 +244,130 @@ def _search_scored_candidates(
     }
 
 
+def _find_live_matching_grievances(
+    db: Any,
+    *,
+    query_text: str,
+    query_vec: np.ndarray,
+    category_id: str | None,
+    taluka: str | None,
+    location: str | None,
+    exclude_ticket_id: str | None = None,
+    k: int = 3,
+) -> list[dict[str, Any]]:
+    """Retrieve matching non-sensitive live DB tickets (open or resolved) for advisory RAG context."""
+    if db is None or not (query_text or "").strip():
+        return []
+    try:
+        from app.database import CategoryMaster, Grievance
+
+        cat_map = {c.category_id: c for c in db.query(CategoryMaster).all()}
+        q = db.query(Grievance)
+        if category_id:
+            q = q.filter(Grievance.category_id == category_id)
+        if exclude_ticket_id:
+            q = q.filter(Grievance.ticket_id != exclude_ticket_id)
+        live_rows = q.order_by(Grievance.created_at.desc()).limit(100).all()
+    except Exception:
+        return []
+
+    matches: list[dict[str, Any]] = []
+    for g in live_rows:
+        cat = cat_map.get(g.category_id)
+        if cat and (cat.sensitive or cat.identity_hiding):
+            continue
+        if category_id and g.category_id != category_id:
+            continue
+        cand_text = (g.description or g.raw_input or "").strip()
+        if not cand_text:
+            continue
+
+        geo_ok, loc_matched = are_locations_compatible(
+            taluka_a=taluka,
+            location_a=location,
+            text_a=query_text,
+            taluka_b=g.taluka,
+            location_b=g.location,
+            text_b=cand_text,
+            strict_duplicate=False,
+        )
+        if not geo_ok:
+            continue
+
+        cand_vec: np.ndarray | None = None
+        if getattr(g, "embedding_json", None):
+            try:
+                raw_vals = json.loads(g.embedding_json)
+                arr = np.asarray(raw_vals, dtype=np.float32).reshape(-1)
+                if arr.shape[0] == query_vec.shape[0]:
+                    norm = float(np.linalg.norm(arr))
+                    cand_vec = (arr / norm) if norm > 0 else None
+            except Exception:
+                cand_vec = None
+        if cand_vec is None:
+            cand_vec = encode_text(cand_text)
+
+        sim = float(np.clip(float(cand_vec @ query_vec), 0.0, 1.0))
+        if sim < 0.50:
+            continue
+
+        is_closed = str(g.status or "").strip() in {"Resolved", "Closed", "AUTO_RESOLVED", "CLOSED"}
+        created_at = getattr(g, "created_at", None)
+        sub_date = created_at.strftime("%Y-%m-%d") if created_at else ""
+        res_summary = (g.resolution_text or "").strip() or (
+            f"Active citizen report at same locality (status: {g.status}"
+            + (f", incident cluster: {g.incident_id}" if g.incident_id else "")
+            + ")"
+        )
+        matches.append(
+            {
+                "grievance_id": g.ticket_id,
+                "complaint_text": cand_text,
+                "category_id": g.category_id or "",
+                "category": cat.category if cat else "",
+                "subcategory": cat.subcategory if cat else "",
+                "department_id": g.department_id or "",
+                "broad_location_taluka": g.taluka or "",
+                "broad_location_locality": g.location or g.taluka or "",
+                "submission_date": sub_date,
+                "resolution_date": None,
+                "status": g.status,
+                "resolution_text": res_summary,
+                "citizen_feedback": "Live matching report",
+                "priority": g.urgency or "MEDIUM",
+                "sla_days": cat.sla_days if cat else None,
+                "sensitive": False,
+                "identity_hiding": False,
+                "resolution_actor": "HUMAN_OFFICER" if is_closed else "NOT_RESOLVED",
+                "ai_auto_closed": False,
+                "source": "live_verified" if is_closed else "live_active",
+                "match_scope": "LIVE_LOCAL_MATCH" if (loc_matched and not is_closed) else ("LIVE_RESOLVED" if is_closed else "LIVE_TALUKA_MATCH"),
+                "advisory_only": True,
+                "similarity_score": round(sim, 4),
+                "duration_days": None,
+                "_loc_matched": bool(loc_matched),
+            }
+        )
+
+    matches.sort(key=lambda item: (0 if item.pop("_loc_matched", False) else 1, -item["similarity_score"]))
+    return matches[:k]
+
+
 def retrieve_similar_cases_with_fallback(
     query_text: str,
     category_id: str | None = None,
     k: int = 3,
     taluka: str | None = None,
     location: str | None = None,
+    db: Any = None,
+    exclude_ticket_id: str | None = None,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     """
     Return (strict_similar_cases, advisory_fallback_precedents).
 
     - strict_similar_cases preserves strict locality isolation (LOCAL / TALUKA / GLOBAL).
-    - advisory_fallback_precedents is populated ONLY when strict_similar_cases is empty
-      and is strictly labeled advisory_only=True so policy_gate never uses it to auto-close.
+    - advisory_fallback_precedents surfaces nearby/same-category history plus matching live
+      DB reports (strictly labeled advisory_only=True so policy_gate never auto-closes on them).
     """
     if not query_text or not query_text.strip() or k <= 0:
         return [], []
@@ -267,36 +378,61 @@ def retrieve_similar_cases_with_fallback(
     has_geo_context = buckets["has_geo_context"]
     query_prof = buckets["query_prof"]
 
+    strict_cases: list[dict[str, Any]] = []
+    fb_cases: list[dict[str, Any]] = []
+
     if not has_geo_context:
         if category_id:
-            results = buckets["global_same_cat"][:k]
-            if len(results) < k:
-                results.extend(buckets["global_other_cat"][: k - len(results)])
-            return results, []
-        return (buckets["global_same_cat"] + buckets["global_other_cat"])[:k], []
-
-    if not query_prof.is_broad:
+            strict_cases = buckets["global_same_cat"][:k]
+            if len(strict_cases) < k:
+                strict_cases.extend(buckets["global_other_cat"][: k - len(strict_cases)])
+        else:
+            strict_cases = (buckets["global_same_cat"] + buckets["global_other_cat"])[:k]
+    elif not query_prof.is_broad:
         if buckets["local_same_cat"]:
-            return buckets["local_same_cat"][:k], []
-        if buckets["taluka_same_cat"]:
-            return buckets["taluka_same_cat"][:k], []
-        if not category_id and buckets["other_cat_local"]:
-            return buckets["other_cat_local"][:k], []
-        # Strict isolation returns [] for similar_cases; surface labeled fallback separately
-        fb_pool = sorted(
-            buckets["same_cat_other_taluka"],
-            key=lambda x: (0 if x.get("match_scope") == "TALUKA_FALLBACK" else 1, -x.get("similarity_score", 0.0)),
-        )
-        return [], fb_pool[:k]
+            strict_cases = buckets["local_same_cat"][:k]
+        elif buckets["taluka_same_cat"]:
+            strict_cases = buckets["taluka_same_cat"][:k]
+        elif not category_id and buckets["other_cat_local"]:
+            strict_cases = buckets["other_cat_local"][:k]
+        else:
+            fb_pool = sorted(
+                buckets["same_cat_other_taluka"],
+                key=lambda x: (0 if x.get("match_scope") == "TALUKA_FALLBACK" else 1, -x.get("similarity_score", 0.0)),
+            )
+            fb_cases = fb_pool[:k]
+    else:
+        broad_matches = (buckets["local_same_cat"] + buckets["taluka_same_cat"])[:k]
+        if broad_matches:
+            strict_cases = broad_matches
+        else:
+            fb_pool = sorted(
+                buckets["same_cat_other_taluka"],
+                key=lambda x: (0 if x.get("match_scope") == "TALUKA_FALLBACK" else 1, -x.get("similarity_score", 0.0)),
+            )
+            fb_cases = fb_pool[:k]
 
-    broad_matches = (buckets["local_same_cat"] + buckets["taluka_same_cat"])[:k]
-    if broad_matches:
-        return broad_matches, []
-    fb_pool = sorted(
-        buckets["same_cat_other_taluka"],
-        key=lambda x: (0 if x.get("match_scope") == "TALUKA_FALLBACK" else 1, -x.get("similarity_score", 0.0)),
-    )
-    return [], fb_pool[:k]
+    if db is not None:
+        query_vec = encode_text(query_text).reshape(-1)
+        seen_ids = {c.get("grievance_id") for c in strict_cases + fb_cases}
+        live_matches = [
+            m
+            for m in _find_live_matching_grievances(
+                db=db,
+                query_text=query_text,
+                query_vec=query_vec,
+                category_id=category_id,
+                taluka=taluka,
+                location=location,
+                exclude_ticket_id=exclude_ticket_id,
+                k=k,
+            )
+            if m.get("grievance_id") not in seen_ids
+        ]
+        if live_matches:
+            fb_cases = (live_matches + fb_cases)[: max(k, len(live_matches) + 2)]
+
+    return strict_cases, fb_cases
 
 
 def retrieve_similar_cases(
@@ -322,7 +458,15 @@ def _summarize_precedent_set(cases: list[dict[str, Any]]) -> str:
     total = len(cases)
     resolved_cases = [
         c for c in cases
-        if str(c.get("status") or "").strip().lower() in {"resolved", "closed"} or c.get("resolution_text")
+        if (
+            str(c.get("status") or "").strip().lower() in {"resolved", "closed", "auto_resolved"}
+            or (
+                c.get("source") != "live_active"
+                and str(c.get("status") or "").strip().lower()
+                not in {"human review required", "submitted", "in progress", "reopened", "disputed_reopened", "open"}
+                and bool(c.get("resolution_text"))
+            )
+        )
     ]
     unresolved_count = total - len(resolved_cases)
 
@@ -395,9 +539,15 @@ def synthesize_case_evidence(
             top_fb = fb[0]
             fb_scope = top_fb.get("match_scope") or "CATEGORY_WIDE_FALLBACK"
             fb_stats = _summarize_precedent_set(fb)
+            live_count = sum(1 for c in fb if c.get("source") in {"live_active", "live_verified"})
+            scope_note = (
+                f"including {live_count} matching live ticket(s) — NOT used for auto-resolution"
+                if live_count
+                else "from nearby/other areas — NOT used for auto-resolution"
+            )
             return (
                 f"{base_msg} Advisory {fb_scope} context ({len(fb)} same-category case(s) "
-                f"from nearby/other areas — NOT used for auto-resolution; top {top_fb.get('grievance_id')} "
+                f"{scope_note}; top {top_fb.get('grievance_id')} "
                 f"in {top_fb.get('broad_location_locality') or 'N/A'}, {top_fb.get('broad_location_taluka')}, "
                 f"sim={top_fb.get('similarity_score')}): {fb_stats}{lang_note}"
             )
@@ -673,6 +823,8 @@ class CaseMemoryRAGAgent(BaseAgent):
         taluka: str | None = None,
         location: str | None = None,
         query_language: str | None = None,
+        db: Any = None,
+        exclude_ticket_id: str | None = None,
     ) -> dict[str, Any]:
         similar_cases, fallback_cases = retrieve_similar_cases_with_fallback(
             query_text=query_text,
@@ -680,6 +832,8 @@ class CaseMemoryRAGAgent(BaseAgent):
             k=k,
             taluka=taluka,
             location=location,
+            db=db,
+            exclude_ticket_id=exclude_ticket_id,
         )
         evidence_rationale = synthesize_case_evidence(
             similar_cases,

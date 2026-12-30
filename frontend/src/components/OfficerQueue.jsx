@@ -3439,7 +3439,7 @@ export default function OfficerQueue({
                 <div className="pt-2 space-y-2 border-t border-dashed border-[#dfe3dc]">
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <span className="font-mono text-[10px] uppercase tracking-wider text-[#9a3412] font-bold">
-                      Advisory Same-Category Context (Not Exact Locality — Excluded from Auto-Resolution)
+                      Advisory Live &amp; Same-Category Context (Excluded from Auto-Resolution)
                     </span>
                   </div>
                   <div className="space-y-2">

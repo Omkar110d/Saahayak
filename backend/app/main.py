@@ -9,6 +9,7 @@ import os
 import re
 import secrets
 import sys
+import threading
 import urllib.parse
 import uuid
 from contextlib import asynccontextmanager
@@ -110,6 +111,17 @@ from app.workflows import (  # noqa: E402
 REDACTED_VALUE = "[REDACTED - IDENTITY PROTECTED]"
 
 
+def _warmup_ml_stores() -> None:
+    """Pre-load MiniLM encoder and FAISS Case Memory index in background after server boot."""
+    try:
+        from app.agents.memory_rag import _get_history_store, _get_model
+
+        _get_model()
+        _get_history_store()
+    except Exception:
+        pass
+
+
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
     init_db()
@@ -120,6 +132,7 @@ async def lifespan(_app: FastAPI):
             seed_sqlite()
         ensure_initial_policy_version(db)
         _ensure_demo_officers(db, verify_passwords=True)
+    threading.Thread(target=_warmup_ml_stores, daemon=True).start()
     yield
 
 
@@ -1521,17 +1534,34 @@ def confirm_grievance(
                 "message": f"Offline retry matched existing ticket {existing_ticket.ticket_id}; zero duplicate grievances or work orders created.",
             }
 
-    effective_confidence, draft_advisory_note = _resolve_verified_confidence(db, payload)
-    effective_urgency = payload.urgency
     raw_draft_token = (payload.draft_token or "").strip()
+    verified_tok = verify_draft_token(raw_draft_token, db) if raw_draft_token else None
     if raw_draft_token:
-        verified_tok = verify_draft_token(raw_draft_token, db)
-        if verified_tok is not None and verified_tok.get("category_id") == (payload.category_id or "").strip():
-            effective_urgency = verified_tok.get("urgency") or resolve_dataset_priority(db, payload.category_id)
-        else:
+        client_conf = max(0.0, min(1.0, float(payload.confidence)))
+        submitted_cat = (payload.category_id or "").strip()
+        if verified_tok is None:
+            effective_confidence, draft_advisory_note = (
+                0.0,
+                "invalid or expired intake draft token; mandatory HUMAN_REVIEW",
+            )
             effective_urgency = resolve_dataset_priority(db, payload.category_id)
-    elif payload.draft_id:
-        effective_urgency = resolve_dataset_priority(db, payload.category_id)
+        else:
+            effective_confidence, draft_advisory_note = _evaluate_verified_draft(
+                verified_tok, client_conf, submitted_cat
+            )
+            if verified_tok.get("category_id") == submitted_cat:
+                effective_urgency = verified_tok.get("urgency") or resolve_dataset_priority(
+                    db, payload.category_id
+                )
+            else:
+                effective_urgency = resolve_dataset_priority(db, payload.category_id)
+    else:
+        effective_confidence, draft_advisory_note = _resolve_verified_confidence(db, payload)
+        effective_urgency = (
+            resolve_dataset_priority(db, payload.category_id)
+            if payload.draft_id
+            else payload.urgency
+        )
 
     img_verification: dict[str, Any] | None = None
     image_advisory_note: str | None = None

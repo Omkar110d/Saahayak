@@ -17,6 +17,7 @@ from app.database import SystemState, User
 
 _SECRET_STATE_KEY = "auth_hmac_secret"
 _FALLBACK_RUNTIME_SECRET = os.urandom(32).hex()
+_HMAC_SECRET_BY_BIND: dict[str, bytes] = {}
 
 _INJECTION_RULES: tuple[tuple[str, re.Pattern[str], str], ...] = (
     (
@@ -62,14 +63,25 @@ def _get_hmac_secret(db: Session | None = None) -> bytes:
     if env_secret:
         return env_secret.encode("utf-8")
     if db is not None:
+        try:
+            bind_key = str(db.get_bind().url)
+        except Exception:
+            bind_key = "default"
+        cached = _HMAC_SECRET_BY_BIND.get(bind_key)
+        if cached:
+            return cached
         row = db.query(SystemState).filter(SystemState.key == _SECRET_STATE_KEY).first()
         if row and row.value:
-            return row.value.encode("utf-8")
+            secret_bytes = row.value.encode("utf-8")
+            _HMAC_SECRET_BY_BIND[bind_key] = secret_bytes
+            return secret_bytes
         new_secret = os.urandom(32).hex()
         try:
             db.add(SystemState(key=_SECRET_STATE_KEY, value=new_secret))
             db.commit()
-            return new_secret.encode("utf-8")
+            secret_bytes = new_secret.encode("utf-8")
+            _HMAC_SECRET_BY_BIND[bind_key] = secret_bytes
+            return secret_bytes
         except Exception:
             db.rollback()
     return _FALLBACK_RUNTIME_SECRET.encode("utf-8")

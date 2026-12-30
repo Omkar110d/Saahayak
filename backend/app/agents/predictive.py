@@ -145,22 +145,6 @@ def compute_historical_p80_hours(
     Falls back to category-wide history, then to effective SLA (including LocalRule / officer
     overrides) or CategoryMaster SLA if historical samples are sparse.
     """
-    if category_id and taluka:
-        scoped = (
-            db.query(HistoricalGrievance)
-            .filter(
-                HistoricalGrievance.category_id == category_id,
-                HistoricalGrievance.broad_location_taluka == taluka,
-                HistoricalGrievance.resolution_date.isnot(None),
-            )
-            .all()
-        )
-        durations = _extract_durations_hours(scoped) + _extract_live_resolved_durations(
-            db, category_id, taluka
-        )
-        if len(durations) >= MIN_SAMPLE_SIZE:
-            return round(float(np.percentile(durations, 80)), 2), len(durations), "category+taluka"
-
     if category_id:
         cat_rows = (
             db.query(HistoricalGrievance)
@@ -170,9 +154,23 @@ def compute_historical_p80_hours(
             )
             .all()
         )
-        durations = _extract_durations_hours(cat_rows) + _extract_live_resolved_durations(
-            db, category_id, None
-        )
+        live_rows = _extract_live_resolved_durations(db, category_id, taluka) if taluka else []
+
+        if taluka:
+            tal_lower = taluka.strip().lower()
+            scoped = [
+                r
+                for r in cat_rows
+                if (r.broad_location_taluka or "").strip().lower() == tal_lower
+            ]
+            scoped_durations = _extract_durations_hours(scoped) + live_rows
+            if len(scoped_durations) >= MIN_SAMPLE_SIZE:
+                return round(float(np.percentile(scoped_durations, 80)), 2), len(scoped_durations), "category+taluka"
+
+        live_all = _extract_live_resolved_durations(db, category_id, None) if not taluka else live_rows
+        if taluka and len(_extract_durations_hours(cat_rows)) < MIN_SAMPLE_SIZE:
+            live_all = _extract_live_resolved_durations(db, category_id, None)
+        durations = _extract_durations_hours(cat_rows) + live_all
         if len(durations) >= MIN_SAMPLE_SIZE:
             return round(float(np.percentile(durations, 80)), 2), len(durations), "category_wide"
 

@@ -54,6 +54,7 @@ def evaluate_policy_gate(
     security_flags: list[dict[str, Any]] | None = None,
     sensitive_cue_note: str | None = None,
     draft_advisory_note: str | None = None,
+    effective_policy: dict[str, Any] | None = None,
 ) -> PolicyDecision:
     """
     Enforce non-negotiable governance rules against active CategoryMaster & LocalRules.
@@ -85,7 +86,7 @@ def evaluate_policy_gate(
             .first()
         )
 
-    eff = resolve_effective_policy(db, category_id=category_id, taluka=taluka)
+    eff = effective_policy or resolve_effective_policy(db, category_id=category_id, taluka=taluka)
 
     if cat is None:
         return PolicyDecision(
@@ -266,6 +267,7 @@ class PolicyGateAgent(BaseAgent):
         security_flags: list[dict[str, Any]] | None = None,
         sensitive_cue_note: str | None = None,
         draft_advisory_note: str | None = None,
+        effective_policy: dict[str, Any] | None = None,
     ) -> PolicyDecision:
         return evaluate_policy_gate(
             db=db,
@@ -277,6 +279,7 @@ class PolicyGateAgent(BaseAgent):
             security_flags=security_flags,
             sensitive_cue_note=sensitive_cue_note,
             draft_advisory_note=draft_advisory_note,
+            effective_policy=effective_policy,
         )
 
 
