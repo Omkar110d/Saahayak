@@ -206,8 +206,12 @@ export default function App() {
   return (
     <div className="min-h-screen bg-[#f7f6f1] text-[#0d2429] flex flex-col">
       {/* Top Navigation Bar */}
-      <header className="sticky top-0 z-40 bg-[#f7f6f1]/90 backdrop-blur-md border-b border-[#dfe3dc]">
-        <div className="max-w-7xl mx-auto px-4 sm:px-6 py-3 flex flex-wrap items-center justify-between gap-3">
+      <header className="sticky top-0 z-40 bg-[#f7f6f1]/95 backdrop-blur-md border-b border-[#dfe3dc]">
+        <div
+          className={`${
+            isOfficer ? "max-w-7xl mx-auto px-4 sm:px-6 py-3" : "w-full px-4 sm:px-6 py-2.5"
+          } flex flex-wrap items-center justify-between gap-3`}
+        >
           <button
             type="button"
             onClick={() => {
@@ -299,10 +303,18 @@ export default function App() {
       </header>
 
       {/* Main Content */}
-      <main className="max-w-7xl w-full mx-auto px-4 sm:px-6 py-5 flex-1 space-y-4">
+      <main
+        className={
+          isOfficer
+            ? "max-w-7xl w-full mx-auto px-4 sm:px-6 py-5 flex-1 space-y-4"
+            : "w-full flex-1 flex flex-col"
+        }
+      >
         {backendError && (
-          <div className="p-3.5 rounded-2xl bg-[#fdeaea] border border-[#f2b8b5] text-xs font-semibold text-[#7f1d1d]">
-            {backendError}
+          <div className={isOfficer ? "" : "px-4 sm:px-6 pt-3"}>
+            <div className="p-3.5 rounded-2xl bg-[#fdeaea] border border-[#f2b8b5] text-xs font-semibold text-[#7f1d1d]">
+              {backendError}
+            </div>
           </div>
         )}
 

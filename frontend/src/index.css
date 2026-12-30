@@ -21,7 +21,6 @@
 }
 
 html {
-  scroll-behavior: smooth;
   scroll-padding-top: 96px;
 }
 
@@ -160,4 +159,20 @@ body {
 
 .animate-float-slow {
   animation: floatSlow 5.5s ease-in-out infinite;
+}
+
+/* Hide browser up/down scrollbar arrow buttons globally and hide scrollbars completely on .no-scrollbar */
+::-webkit-scrollbar-button {
+  display: none;
+  width: 0;
+  height: 0;
+}
+
+.no-scrollbar {
+  scrollbar-width: none;
+  -ms-overflow-style: none;
+}
+
+.no-scrollbar::-webkit-scrollbar {
+  display: none;
 }

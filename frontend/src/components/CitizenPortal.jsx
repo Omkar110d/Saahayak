@@ -287,13 +287,13 @@ function DynamicFieldInput({ field, value, onChange, missingNote }) {
     onChange(raw);
   };
 
-  const controlClass = `w-full bg-[#f7f6f1] rounded-xl border px-3.5 py-2.5 font-mono text-xs text-[#0d2429] placeholder:text-[#647478]/60 focus:outline-none focus:border-[#28645b] ${
+  const controlClass = `w-full bg-[#f7f6f1] rounded-xl border px-3 py-1.5 font-mono text-xs text-[#0d2429] placeholder:text-[#647478]/60 focus:outline-none focus:border-[#28645b] ${
     missingNote ? "border-[#b91c1c]/60" : "border-[#dfe3dc]"
   }`;
 
   return (
-    <div className="flex flex-col justify-between h-full space-y-1.5">
-      <label htmlFor={inputId} className="block font-mono text-[11px] leading-snug text-[#647478]">
+    <div className="flex flex-col justify-between h-full space-y-1">
+      <label htmlFor={inputId} className="block font-mono text-[10.5px] leading-snug text-[#647478]">
         {labelText}
         {field.required && <span className="text-[#0d2429] ml-0.5">*</span>}
         <span className="ml-1.5 text-[10px] text-[#28645b]">
@@ -388,20 +388,20 @@ function getConfirmationLocale(langCode) {
       missingCategory:
         "Clarify or select the specific civic category. / कृपया नेमका तक्रार प्रकार निवडा.",
       citizenName: "Citizen Name / नागरिकाचे नाव",
-      phone: "Phone Number (SMS updates) / मोबाईल नंबर (SMS अपडेटसाठी)",
-      email: "Email Address (Confirmation) / ईमेल पत्ता (ईमेल पुष्टीसाठी)",
+      phone: "Phone / मोबाईल",
+      email: "Email / ईमेल",
       category: "Category / तक्रार प्रकार",
       urgency: "Urgency / तातडी",
       taluka: "Taluka / तालुका",
       selectTaluka: "Select Taluka... / तालुका निवडा...",
-      locality: "Full Address / Street / Colony / Ward / तक्रारीचा पूर्ण पत्ता",
-      localityLocal: "Address in Marathi / मराठी पत्ता",
+      locality: "Full Address / पूर्ण पत्ता",
+      localityLocal: "मराठी पत्ता",
       localityPlaceholder: "e.g., Gali No. 3, Vazirabad, Ward 4",
-      landmark: "Nearest Landmark / जवळची खूण (Landmark)",
-      landmarkLocal: "Landmark in Marathi / मराठी खूण",
+      landmark: "Nearest Landmark / जवळची खूण",
+      landmarkLocal: "मराठी खूण",
       landmarkPlaceholder: "e.g., Near Shivaji Chowk / Opp. ZP School",
-      summary: "Normalized Summary (English) / तक्रारीचा सारांश (इंग्रजी)",
-      summaryLocal: "Summary in Marathi / मराठी सारांश",
+      summary: "Summary / तक्रारीचा सारांश",
+      summaryLocal: "मराठी सारांश",
       urgencyLabels: {
         CRITICAL: "CRITICAL / अतितातडीचे",
         HIGH: "HIGH / उच्च",
@@ -452,20 +452,20 @@ function getConfirmationLocale(langCode) {
       missingCategory:
         "Clarify or select the specific civic category. / कृपया सही शिकायत श्रेणी चुनें।",
       citizenName: "Citizen Name / नागरिक का नाम",
-      phone: "Phone Number (SMS updates) / मोबाइल नंबर (SMS अपडेट के लिए)",
-      email: "Email Address (Confirmation) / ईमेल पता (ईमेल पुष्टि के लिए)",
+      phone: "Phone / मोबाइल",
+      email: "Email / ईमेल",
       category: "Category / शिकायत श्रेणी",
       urgency: "Urgency / तात्कालिकता",
       taluka: "Taluka / तालुका",
       selectTaluka: "Select Taluka... / तालुका चुनें...",
-      locality: "Full Address / Street / Colony / Ward / पूरा पता",
-      localityLocal: "Address in Hindi / हिंदी पता",
+      locality: "Full Address / पूरा पता",
+      localityLocal: "हिंदी पता",
       localityPlaceholder: "e.g., Gali No. 3, Vazirabad, Ward 4",
-      landmark: "Nearest Landmark / पास का लैंडमार्क (Landmark)",
-      landmarkLocal: "Landmark in Hindi / हिंदी लैंडमार्क",
+      landmark: "Nearest Landmark / पास का लैंडमार्क",
+      landmarkLocal: "हिंदी लैंडमार्क",
       landmarkPlaceholder: "e.g., Near Shivaji Chowk / Opp. ZP School",
-      summary: "Normalized Summary (English) / शिकायत का सारांश (अंग्रेजी)",
-      summaryLocal: "Summary in Hindi / हिंदी सारांश",
+      summary: "Summary / शिकायत का सारांश",
+      summaryLocal: "हिंदी सारांश",
       urgencyLabels: {
         CRITICAL: "CRITICAL / अति-गंभीर",
         HIGH: "HIGH / उच्च",
@@ -600,6 +600,13 @@ export default function CitizenPortal({
   ); // [{ name, type, size, base64? }]
   const fileInputRef = useRef(null);
   const composerTextareaRef = useRef(null);
+
+  useEffect(() => {
+    const el = composerTextareaRef.current;
+    if (!el) return;
+    el.style.height = "auto";
+    el.style.height = `${Math.min(el.scrollHeight, 128)}px`;
+  }, [inputText, selectedTicket?.ticket_id]);
   const intakeAbortRef = useRef(null);
   const cancelledTurnIdsRef = useRef(new Set());
   const recognitionRef = useRef(null);
@@ -607,7 +614,6 @@ export default function CitizenPortal({
   const audioChunksRef = useRef([]);
   const audioStreamRef = useRef(null);
   const audioPlayerRef = useRef(null);
-  const chatEndRef = useRef(null);
   const cancelRecordingRef = useRef(false);
   const sendAfterRecordingRef = useRef(null);
   const speechTranscriptRef = useRef("");
@@ -723,9 +729,8 @@ export default function CitizenPortal({
   const [disputing, setDisputing] = useState(false);
   const [confirmingResolution, setConfirmingResolution] = useState(false);
 
-  // Device GPS auto-capture state
-  const [gpsAutoEnabled, setGpsAutoEnabled] = useState(true);
-  const [deviceLocation, setDeviceLocation] = useState({
+  // Device GPS ON/OFF toggle & capture state (GPS only runs when explicitly turned ON)
+  const EMPTY_DEVICE_LOCATION = {
     status: "idle", // "idle" | "locating" | "ready" | "denied" | "unavailable"
     lat: null,
     lon: null,
@@ -735,12 +740,19 @@ export default function CitizenPortal({
     taluka: "",
     display_name: "",
     source: "",
-  });
+  };
+  const [gpsAutoEnabled, setGpsAutoEnabled] = useState(false);
+  const gpsAutoEnabledRef = useRef(gpsAutoEnabled);
+  gpsAutoEnabledRef.current = gpsAutoEnabled;
+  const [deviceLocation, setDeviceLocation] = useState(EMPTY_DEVICE_LOCATION);
   const deviceLocationRef = useRef(deviceLocation);
   deviceLocationRef.current = deviceLocation;
 
   const captureDeviceLocation = useCallback(
     async ({ timeoutMs = 4500 } = {}) => {
+      if (!gpsAutoEnabledRef.current) {
+        return null;
+      }
       if (typeof navigator === "undefined" || !navigator.geolocation) {
         const nextUnavailable = {
           ...deviceLocationRef.current,
@@ -751,108 +763,145 @@ export default function CitizenPortal({
         return null;
       }
 
-      setDeviceLocation((prev) => ({ ...prev, status: "locating" }));
-      return new Promise((resolve) => {
-        navigator.geolocation.getCurrentPosition(
-          async (pos) => {
-            const lat = pos?.coords?.latitude;
-            const lon = pos?.coords?.longitude;
-            const accuracy_m = pos?.coords?.accuracy ?? null;
-            if (typeof lat !== "number" || typeof lon !== "number") {
-              resolve(null);
-              return;
-            }
-            let geo = {
-              has_gps: true,
-              lat,
-              lon,
-              accuracy_m,
-              address: `Current GPS Spot (${lat.toFixed(4)}, ${lon.toFixed(4)})`,
-              landmark: `GPS Pin (${lat.toFixed(4)}, ${lon.toFixed(4)})`,
-              taluka: "",
-              display_name: `${lat.toFixed(4)}, ${lon.toFixed(4)}`,
-              source: "browser-coords",
-            };
-            try {
-              const res = await api.reverseGeocode(lat, lon, accuracy_m);
-              if (res && res.has_gps) {
-                geo = { ...geo, ...res };
-              }
-            } catch {
-              // Keep raw GPS coordinates if backend/network is temporarily unavailable
-            }
-            const nextReady = {
-              status: "ready",
-              lat: geo.lat ?? lat,
-              lon: geo.lon ?? lon,
-              accuracy_m: geo.accuracy_m ?? accuracy_m,
-              address: geo.address || "",
-              landmark: geo.landmark || "",
-              taluka: geo.taluka || "",
-              display_name: geo.display_name || geo.address || "",
-              source: geo.source || "gps",
-            };
-            setDeviceLocation(nextReady);
-            deviceLocationRef.current = nextReady;
-            setGpsAutoEnabled(true);
-            setDraft((prev) => {
-              if (!prev) return prev;
-              const next = { ...prev };
-              let changed = false;
-              if (!String(next.taluka || "").trim() && nextReady.taluka) {
-                next.taluka = nextReady.taluka;
-                changed = true;
-              }
-              if (!String(next.location || "").trim() && nextReady.address) {
-                next.location = nextReady.address;
-                changed = true;
-              }
-              if (!String(next.landmark || "").trim() && nextReady.landmark) {
-                next.landmark = nextReady.landmark;
-                changed = true;
-              }
-              return changed ? { ...next, gps_detected: true } : prev;
-            });
-            resolve(nextReady);
-          },
-          (geoErr) => {
-            const nextStatus = geoErr?.code === 1 ? "denied" : "idle";
-            const nextErr = {
-              ...deviceLocationRef.current,
-              status: nextStatus,
-            };
-            setDeviceLocation(nextErr);
-            deviceLocationRef.current = nextErr;
-            resolve(null);
-          },
-          {
-            enableHighAccuracy: true,
-            timeout: timeoutMs,
-            maximumAge: 60000,
-          }
-        );
+      setDeviceLocation((prev) => ({ ...prev, status: "locating", errorMessage: "" }));
+      const requestPosition = (opts) =>
+        new Promise((resolvePos, rejectPos) => {
+          navigator.geolocation.getCurrentPosition(resolvePos, rejectPos, opts);
+        });
+
+      let pos = null;
+      try {
+        pos = await requestPosition({
+          enableHighAccuracy: true,
+          timeout: timeoutMs,
+          maximumAge: 60000,
+        });
+      } catch (geoErr) {
+        if (!gpsAutoEnabledRef.current) return null;
+        if (geoErr?.code === 1) {
+          const nextDenied = {
+            ...deviceLocationRef.current,
+            status: "denied",
+            errorMessage: geoErr?.message || "Permission denied",
+          };
+          setDeviceLocation(nextDenied);
+          deviceLocationRef.current = nextDenied;
+          return null;
+        }
+        // Fallback to standard Wi-Fi/network browser positioning when high-accuracy times out or is unavailable on desktop/laptop
+        try {
+          pos = await requestPosition({
+            enableHighAccuracy: false,
+            timeout: Math.max(timeoutMs, 8000),
+            maximumAge: 300000,
+          });
+        } catch (fallbackErr) {
+          if (!gpsAutoEnabledRef.current) return null;
+          const nextErr = {
+            ...deviceLocationRef.current,
+            status: fallbackErr?.code === 1 ? "denied" : "error",
+            errorMessage:
+              fallbackErr?.message || geoErr?.message || "Location unavailable",
+          };
+          setDeviceLocation(nextErr);
+          deviceLocationRef.current = nextErr;
+          return null;
+        }
+      }
+
+      if (!gpsAutoEnabledRef.current) {
+        return null;
+      }
+      const lat = pos?.coords?.latitude;
+      const lon = pos?.coords?.longitude;
+      const accuracy_m = pos?.coords?.accuracy ?? null;
+      if (typeof lat !== "number" || typeof lon !== "number") {
+        return null;
+      }
+      let geo = {
+        has_gps: true,
+        lat,
+        lon,
+        accuracy_m,
+        address: `Current GPS Spot (${lat.toFixed(4)}, ${lon.toFixed(4)})`,
+        landmark: `GPS Pin (${lat.toFixed(4)}, ${lon.toFixed(4)})`,
+        taluka: "",
+        display_name: `${lat.toFixed(4)}, ${lon.toFixed(4)}`,
+        source: "browser-coords",
+      };
+      try {
+        const res = await api.reverseGeocode(lat, lon, accuracy_m);
+        if (res && res.has_gps) {
+          geo = { ...geo, ...res };
+        }
+      } catch {
+        // Keep raw GPS coordinates if backend/network is temporarily unavailable
+      }
+      if (!gpsAutoEnabledRef.current) {
+        return null;
+      }
+      const nextReady = {
+        status: "ready",
+        lat: geo.lat ?? lat,
+        lon: geo.lon ?? lon,
+        accuracy_m: geo.accuracy_m ?? accuracy_m,
+        address: geo.address || "",
+        landmark: geo.landmark || "",
+        taluka: geo.taluka || "",
+        display_name: geo.display_name || geo.address || "",
+        source: geo.source || "gps",
+        errorMessage: "",
+      };
+      setDeviceLocation(nextReady);
+      deviceLocationRef.current = nextReady;
+      setDraft((prev) => {
+        if (!prev) return prev;
+        const next = { ...prev };
+        let changed = false;
+        if (!String(next.taluka || "").trim() && nextReady.taluka) {
+          next.taluka = nextReady.taluka;
+          changed = true;
+        }
+        if (!String(next.location || "").trim() && nextReady.address) {
+          next.location = nextReady.address;
+          changed = true;
+        }
+        if (!String(next.landmark || "").trim() && nextReady.landmark) {
+          next.landmark = nextReady.landmark;
+          changed = true;
+        }
+        return changed ? { ...next, gps_detected: true } : prev;
       });
+      return nextReady;
     },
     []
   );
 
-  useEffect(() => {
-    if (!gpsAutoEnabled || typeof navigator === "undefined" || !navigator.permissions?.query) {
-      return undefined;
+  const handleToggleGps = useCallback(() => {
+    if (gpsAutoEnabledRef.current) {
+      gpsAutoEnabledRef.current = false;
+      setGpsAutoEnabled(false);
+      const resetLoc = {
+        status: "idle",
+        lat: null,
+        lon: null,
+        accuracy_m: null,
+        address: "",
+        landmark: "",
+        taluka: "",
+        display_name: "",
+        source: "",
+        errorMessage: "",
+      };
+      setDeviceLocation(resetLoc);
+      deviceLocationRef.current = resetLoc;
+      setDraft((prev) => (prev?.gps_detected ? { ...prev, gps_detected: false } : prev));
+      return;
     }
-    let active = true;
-    navigator.permissions
-      .query({ name: "geolocation" })
-      .then((perm) => {
-        if (active && perm?.state === "granted") {
-          captureDeviceLocation({ timeoutMs: 4000 });
-        }
-      })
-      .catch(() => {});
-    return () => {
-      active = false;
-    };
-  }, [gpsAutoEnabled, captureDeviceLocation]);
+    gpsAutoEnabledRef.current = true;
+    setGpsAutoEnabled(true);
+    captureDeviceLocation({ timeoutMs: 6000 });
+  }, [captureDeviceLocation]);
 
   const loadSavedDrafts = useCallback(async () => {
     try {
@@ -1237,22 +1286,6 @@ export default function CitizenPortal({
   useEffect(() => {
     persistPendingQueue(pendingQueue);
   }, [pendingQueue]);
-
-  useEffect(() => {
-    chatEndRef.current?.scrollIntoView({ behavior: "smooth" });
-  }, [
-    messages,
-    draft,
-    lastSubmittedResult,
-    loadingDraft,
-    loadingTicketChat,
-    pendingIntakeTurn,
-    pendingTicketChatTurn,
-    pendingQueue.length,
-    offlineNotice,
-    selectedTicket?.ticket_id,
-    ticketChats,
-  ]);
 
   const filteredTrackerTickets = useMemo(() => {
     const ownOnly = grievances.filter(
@@ -1927,9 +1960,7 @@ export default function CitizenPortal({
     if (
       gpsAutoEnabled &&
       !isOfflineNow &&
-      activeGps?.status !== "ready" &&
-      activeGps?.status !== "denied" &&
-      activeGps?.status !== "unavailable"
+      activeGps?.status === "idle"
     ) {
       activeGps = await captureDeviceLocation({ timeoutMs: 3200 });
     }
@@ -2839,8 +2870,8 @@ export default function CitizenPortal({
     <form
       onSubmit={handleSendChat}
       className={`${
-        centered ? "max-w-2xl" : "max-w-3xl"
-      } w-full mx-auto rounded-[28px] border border-[#dfe3dc] bg-white focus-within:border-[#28645b] px-3.5 py-2.5 shadow-[0_8px_28px_rgba(13,36,41,0.06)] transition`}
+        centered ? "max-w-3xl" : "max-w-5xl"
+      } w-full mx-auto rounded-[28px] border border-[#dfe3dc] bg-white focus-within:border-[#28645b] px-3.5 py-2 shadow-[0_8px_24px_rgba(13,36,41,0.06)] transition`}
     >
       {/* Attached File Pills */}
       {attachedFiles.length > 0 && (
@@ -2910,40 +2941,56 @@ export default function CitizenPortal({
               ? `Reply or add details to ${selectedTicket.ticket_id} (stays on this complaint)...`
               : "Message Saahayak in मराठी, हिंदी, or English..."
           }
-          className="flex-1 resize-none bg-transparent text-sm text-[#0d2429] placeholder:text-[#647478]/65 focus:outline-none py-2 max-h-32 overflow-y-auto leading-snug"
+          className="flex-1 resize-none bg-transparent text-sm text-[#0d2429] placeholder:text-[#647478]/65 focus:outline-none py-2 max-h-32 overflow-y-auto no-scrollbar leading-snug"
         />
 
         <div className="flex items-center gap-1.5 shrink-0 pb-0.5">
           {!selectedTicket?.ticket_id && (
             <button
               type="button"
-              onClick={() => {
-                setGpsAutoEnabled(true);
-                captureDeviceLocation({ timeoutMs: 5000 });
-              }}
+              onClick={handleToggleGps}
+              aria-pressed={gpsAutoEnabled}
+              aria-label={gpsAutoEnabled ? "Turn off device GPS" : "Turn on device GPS"}
               title={
-                deviceLocation.status === "ready"
-                  ? `Device GPS ready (${deviceLocation.address || deviceLocation.taluka}). Click to refresh.`
+                !gpsAutoEnabled
+                  ? "GPS is OFF — click to turn ON and use device location"
+                  : deviceLocation.status === "ready"
+                  ? `GPS is ON (${deviceLocation.address || deviceLocation.taluka}) — click to turn OFF`
                   : deviceLocation.status === "denied"
-                  ? "Location permission denied — allow location in browser or click to retry"
-                  : "Auto-capture your device GPS address & landmark"
-              }
-              aria-label="Capture device GPS location"
-              className={`inline-flex items-center gap-1 rounded-full border px-2.5 py-1.5 font-mono text-[11px] transition max-w-[140px] ${
-                deviceLocation.status === "ready"
-                  ? "bg-[#edf6d4] border-[#b9d95e] text-[#15803d] font-bold"
+                  ? "GPS permission blocked in browser — allow location or click to turn OFF"
+                  : deviceLocation.status === "error" || deviceLocation.status === "unavailable"
+                  ? `GPS could not get coordinates (${deviceLocation.errorMessage || "turn on Windows/Browser Location"}). Click to turn OFF.`
                   : deviceLocation.status === "locating"
-                  ? "bg-[#f7f6f1] border-[#28645b]/50 text-[#28645b] animate-pulse"
-                  : "bg-[#f7f6f1] border-[#dfe3dc] text-[#647478] hover:border-[#28645b] hover:text-[#0d2429]"
+                  ? "Locating device GPS... Click to turn OFF"
+                  : "GPS is ON — click to turn OFF"
+              }
+              className={`inline-flex items-center gap-1.5 h-9 rounded-full border px-3 font-mono text-[11px] transition max-w-[148px] ${
+                !gpsAutoEnabled
+                  ? "bg-[#f7f6f1] border-[#dfe3dc] text-[#647478] hover:border-[#28645b] hover:text-[#0d2429]"
+                  : deviceLocation.status === "locating"
+                  ? "bg-[#f7f6f1] border-[#28645b]/50 text-[#28645b] animate-pulse font-bold"
+                  : deviceLocation.status === "denied" ||
+                    deviceLocation.status === "unavailable" ||
+                    deviceLocation.status === "error"
+                  ? "bg-[#fdeaea] border-[#f2b8b5] text-[#7f1d1d] font-bold"
+                  : "bg-[#edf6d4] border-[#b9d95e] text-[#15803d] font-bold"
               }`}
             >
               <LocateFixed className="w-3.5 h-3.5 shrink-0" />
               <span className="truncate">
-                {deviceLocation.status === "locating"
+                {!gpsAutoEnabled
+                  ? "GPS OFF"
+                  : deviceLocation.status === "locating"
                   ? "GPS..."
-                  : deviceLocation.status === "ready"
-                  ? deviceLocation.taluka || "GPS ON"
-                  : "GPS"}
+                  : deviceLocation.status === "denied"
+                  ? "GPS Denied"
+                  : deviceLocation.status === "unavailable"
+                  ? "GPS N/A"
+                  : deviceLocation.status === "error"
+                  ? "GPS Retry"
+                  : deviceLocation.taluka
+                  ? `${deviceLocation.taluka} • ON`
+                  : "GPS ON"}
               </span>
             </button>
           )}
@@ -2952,7 +2999,7 @@ export default function CitizenPortal({
             aria-label="Speech language"
             value={speechLang}
             onChange={(e) => setSpeechLang(e.target.value)}
-            className="rounded-full border border-[#dfe3dc] bg-[#f7f6f1] px-2.5 py-1.5 font-mono text-[11px] text-[#0d2429] focus:outline-none focus:border-[#28645b]"
+            className="h-9 rounded-full border border-[#dfe3dc] bg-[#f7f6f1] px-2.5 font-mono text-[11px] text-[#0d2429] focus:outline-none focus:border-[#28645b]"
           >
             {SPEECH_LANGS.map((l) => (
               <option key={l.code} value={l.code} className="bg-[#f7f6f1] text-[#0d2429]">
@@ -2969,7 +3016,7 @@ export default function CitizenPortal({
             }}
             title={voiceReplyEnabled ? "Voice replies on" : "Voice replies off"}
             aria-label="Toggle voice replies"
-            className={`w-8 h-8 rounded-full grid place-items-center transition ${
+            className={`w-9 h-9 rounded-full grid place-items-center transition ${
               voiceReplyEnabled
                 ? "bg-[#edf0e9] text-[#28645b]"
                 : "text-[#647478] hover:bg-[#edf0e9]/60"
@@ -3003,8 +3050,8 @@ export default function CitizenPortal({
             aria-label={listening ? "Cancel voice recording" : "Start voice recording"}
             className={
               listening
-                ? "w-8 h-8 rounded-full border border-[#b91c1c]/70 text-[#991b1b] hover:border-[#b91c1c] grid place-items-center transition"
-                : "w-8 h-8 rounded-full text-[#28645b] hover:bg-[#edf0e9] grid place-items-center transition"
+                ? "w-9 h-9 rounded-full border border-[#b91c1c]/70 text-[#991b1b] hover:border-[#b91c1c] grid place-items-center transition"
+                : "w-9 h-9 rounded-full text-[#28645b] hover:bg-[#edf0e9] grid place-items-center transition"
             }
           >
             {listening ? <X className="w-4 h-4" /> : <Mic className="w-4 h-4" />}
@@ -3168,7 +3215,7 @@ export default function CitizenPortal({
         }
       }
       setInputText(editable);
-      requestAnimationFrame(() => composerTextareaRef.current?.focus());
+      requestAnimationFrame(() => composerTextareaRef.current?.focus({ preventScroll: true }));
     },
     [messages, pendingIntakeTurn, stopAudioPlayback]
   );
@@ -3196,7 +3243,7 @@ export default function CitizenPortal({
       if (!editable.startsWith("Attached follow-up file")) {
         setInputText(editable);
       }
-      requestAnimationFrame(() => composerTextareaRef.current?.focus());
+      requestAnimationFrame(() => composerTextareaRef.current?.focus({ preventScroll: true }));
     },
     [pendingTicketChatTurn, stopAudioPlayback]
   );
@@ -3231,9 +3278,9 @@ export default function CitizenPortal({
               <span>{msg.actor || "DEPARTMENT OFFICER UPDATE"}</span>
             </div>
           )}
-          <p>{msg.text}</p>
+          <p className="whitespace-pre-line">{msg.text}</p>
           {msg.role === "assistant" && (
-            <div className="flex items-center justify-end pt-0.5">
+            <div className="flex items-center justify-end">
               <button
                 type="button"
                 onClick={() =>
@@ -3247,7 +3294,7 @@ export default function CitizenPortal({
                         speakKey
                       )
                 }
-                className="btn-pill btn-ghost px-2 py-1 font-mono text-[11px] text-[#28645b]"
+                className="inline-flex items-center gap-1 rounded-full px-2 py-0.5 font-mono text-[10.5px] text-[#28645b] hover:bg-[#edf0e9] transition"
               >
                 {speakingIdx === speakKey ? (
                   <>
@@ -3386,7 +3433,7 @@ export default function CitizenPortal({
     );
 
   return (
-    <div className="relative bg-[#f7f6f1] rounded-[24px] border border-[#dfe3dc] shadow-[0_12px_36px_rgba(13,36,41,0.06)] overflow-hidden flex h-[calc(100vh-145px)] min-h-[620px]">
+    <div className="relative bg-[#f7f6f1] flex-1 overflow-x-clip flex min-h-[calc(100vh-58px)]">
       {/* Mobile Sidebar Backdrop */}
       {sidebarOpen && (
         <div
@@ -3397,7 +3444,7 @@ export default function CitizenPortal({
 
       {/* Collapsible Left Sidebar (ChatGPT-style layout with existing Saahayak palette) */}
       {sidebarOpen && (
-        <aside className="absolute md:relative inset-y-0 left-0 z-30 w-[264px] border-r border-[#dfe3dc] bg-white flex flex-col shrink-0">
+        <aside className="fixed md:sticky inset-y-0 md:top-[58px] md:bottom-auto md:self-start md:h-[calc(100vh-58px)] left-0 z-30 w-[260px] border-r border-[#dfe3dc] bg-white overflow-hidden flex flex-col shrink-0">
           {/* Sidebar Top Icons + New Chat */}
           <div className="px-2.5 pt-3 pb-2 space-y-1.5">
             <div className="flex items-center justify-between px-1.5 pb-1">
@@ -3563,7 +3610,7 @@ export default function CitizenPortal({
       {/* Main Conversation & Composer Column */}
       <div className="flex-1 flex flex-col min-w-0 bg-[#f7f6f1]">
         {/* Slim Chat Top Bar */}
-        <div className="px-4 py-2.5 flex items-center justify-between gap-2">
+        <div className="px-4 sm:px-6 py-2.5 border-b border-[#dfe3dc]/60 flex items-center justify-between gap-2">
           <div className="flex items-center gap-2">
             {!sidebarOpen && (
               <button
@@ -3628,17 +3675,42 @@ export default function CitizenPortal({
           </div>
         </div>
 
-        {/* Welcome Centered Layout vs Active Scrollable Conversation */}
+        {/* Welcome Centered Layout vs Full-Height Active Conversation */}
         {isWelcomeView ? (
-          <div className="flex-1 overflow-y-auto px-4 sm:px-6 py-8 flex flex-col items-center justify-center">
-            <div className="w-full max-w-2xl mx-auto space-y-5">
+          <div className="flex-1 px-4 sm:px-8 py-8 flex flex-col items-center justify-center">
+            <div className="w-full max-w-3xl mx-auto space-y-5">
               {renderNoticeBanners()}
 
-              <h3 className="text-2xl sm:text-[28px] font-semibold text-[#0d2429] tracking-tight text-center">
-                How can Saahayak assist today?
-              </h3>
+              <div className="text-center space-y-1.5">
+                <h3 className="text-2xl sm:text-[32px] font-semibold text-[#0d2429] tracking-tight">
+                  How can Saahayak assist today?
+                </h3>
+                <p className="text-xs sm:text-sm text-[#647478]">
+                  Describe your issue in मराठी, हिंदी, or English — attach photos or turn on GPS when needed.
+                </p>
+              </div>
 
               {renderComposer(true)}
+
+              <div className="flex flex-wrap items-center justify-center gap-2 pt-1">
+                {[
+                  "Potholes on main road near bus stand",
+                  "माझ्या भागात पाणी येत नाही",
+                  "मेरे इलाके में कचरा जमा है",
+                ].map((samplePrompt) => (
+                  <button
+                    key={samplePrompt}
+                    type="button"
+                    onClick={() => {
+                      setInputText(samplePrompt);
+                      requestAnimationFrame(() => composerTextareaRef.current?.focus({ preventScroll: true }));
+                    }}
+                    className="rounded-full border border-[#dfe3dc] bg-white hover:border-[#28645b] hover:bg-[#edf0e9]/50 px-3.5 py-1.5 text-xs text-[#0d2429] transition"
+                  >
+                    {samplePrompt}
+                  </button>
+                ))}
+              </div>
 
               {error && (
                 <div className="px-3.5 py-2 rounded-xl bg-[#fdeaea] border border-[#f2b8b5] text-xs font-semibold text-[#7f1d1d]">
@@ -3652,9 +3724,9 @@ export default function CitizenPortal({
           </div>
         ) : (
           <>
-            {/* Scrollable Canvas */}
-            <div className="flex-1 overflow-y-auto px-4 sm:px-6 py-4 bg-[#f7f6f1]">
-              <div className="max-w-3xl mx-auto space-y-5">
+            {/* Unclipped Wide Conversation & One-View Confirmation Card Flow */}
+            <div className="flex-1 px-4 sm:px-6 py-4 bg-[#f7f6f1]">
+              <div className="max-w-5xl mx-auto space-y-3.5">
 
                 {/* Ticket Inspection & Per-Complaint Follow-up Chat Mode */}
                 {selectedTicket ? (
@@ -3734,7 +3806,7 @@ export default function CitizenPortal({
 
                 {loadingDraft && (
                   <div className="flex items-start gap-3">
-                    <div className="w-8 h-8 bg-white border border-[#dfe3dc] text-[#28645b] flex items-center justify-center shrink-0">
+                    <div className="w-8 h-8 rounded-xl bg-white border border-[#dfe3dc] text-[#28645b] flex items-center justify-center shrink-0">
                       <Bot className="w-4 h-4 animate-pulse" />
                     </div>
                     <div className="card-paper px-4 py-3 font-mono text-xs text-[#647478] animate-pulse">
@@ -3743,57 +3815,47 @@ export default function CitizenPortal({
                   </div>
                 )}
 
-                {/* Inline Pre-Submission Confirmation Card */}
+                {/* Inline Pre-Submission Confirmation Card (Compact One-View Layout) */}
                 {draft && (() => {
                   const t = getConfirmationLocale(draft.language);
                   const isBilingual = t.key !== "en";
                   const fieldInputClass =
-                    "w-full bg-[#f7f6f1] rounded-xl border border-[#dfe3dc] px-3.5 py-2.5 text-sm text-[#0d2429] placeholder:text-[#647478]/60 focus:outline-none focus:border-[#28645b]";
+                    "w-full bg-[#f7f6f1] rounded-xl border border-[#dfe3dc] px-3 py-1.5 text-xs text-[#0d2429] placeholder:text-[#647478]/60 focus:outline-none focus:border-[#28645b]";
                   return (
-                    <div className="card-paper border-[#28645b]/35 p-5 sm:p-6 space-y-5">
-                      <div className="space-y-2.5">
-                        <div className="flex flex-wrap items-center justify-between gap-2">
-                          <span className="v-chip">
-                            <span className="w-1.5 h-1.5 rounded-full bg-[#28645b]" />
-                            <span>{t.badge}</span>
-                          </span>
-                          <div className="flex flex-wrap items-center gap-2 shrink-0">
-                            <span className="v-chip">
-                              <span className="w-1.5 h-1.5 rounded-full bg-[#b9c6db]" />
-                              <span>{t.langTag}: {draft.language}</span>
-                            </span>
-                            <span className="v-chip">
-                              <span className="w-1.5 h-1.5 rounded-full bg-[#15803d]" />
-                              <span>{t.confTag}: {(draft.confidence * 100).toFixed(0)}%</span>
-                            </span>
-                          </div>
-                        </div>
-                        <div>
-                          <h3 className="text-base sm:text-lg font-semibold text-[#0d2429] leading-snug">
+                    <div className="card-paper border-[#28645b]/35 p-3.5 sm:p-4 space-y-2.5">
+                      <div className="flex items-center justify-between gap-2 pb-1.5 border-b border-[#dfe3dc]">
+                        <div className="flex items-center gap-2 min-w-0">
+                          <span className="w-2 h-2 rounded-full bg-[#28645b] shrink-0" />
+                          <h3 className="text-sm sm:text-[15px] font-bold text-[#0d2429] truncate">
                             {t.title}
                           </h3>
-                          <p className="font-mono text-xs text-[#647478] mt-1">
-                            {t.subtitle}
-                          </p>
+                        </div>
+                        <div className="flex items-center gap-1.5 shrink-0">
+                          <span className="v-chip py-0.5 text-[10px]">
+                            <span className="w-1.5 h-1.5 rounded-full bg-[#b9c6db]" />
+                            <span>{t.langTag}: {draft.language}</span>
+                          </span>
+                          <span className="v-chip py-0.5 text-[10px]">
+                            <span className="w-1.5 h-1.5 rounded-full bg-[#15803d]" />
+                            <span>{t.confTag}: {(draft.confidence * 100).toFixed(0)}%</span>
+                          </span>
                         </div>
                       </div>
 
                       {Array.isArray(draft.security_flags) && draft.security_flags.length > 0 && (
-                        <div className="flex items-start gap-2.5 p-3.5 rounded-2xl bg-[#fceee6] border border-[#f2b59b] font-mono text-xs text-[#6e3116]">
-                          <ShieldCheck className="w-4 h-4 shrink-0 mt-0.5 text-[#c25e31]" />
-                          <div>
-                            <strong>SECURITY GUARDRAIL:</strong> Untrusted instruction-like phrasing was stripped ({draft.security_flags.map((f) => (typeof f === "string" ? f : f.code || f.reason || "BLOCKED")).join(", ")}), keeping your civic complaint intact.
-                          </div>
+                        <div className="flex items-center gap-2 px-3 py-1.5 rounded-xl bg-[#fceee6] border border-[#f2b59b] font-mono text-[11px] text-[#6e3116]">
+                          <ShieldCheck className="w-3.5 h-3.5 shrink-0 text-[#c25e31]" />
+                          <span className="truncate">
+                            <strong>SECURITY GUARDRAIL:</strong> Untrusted instruction phrasing stripped ({draft.security_flags.map((f) => (typeof f === "string" ? f : f.code || f.reason || "BLOCKED")).join(", ")}).
+                          </span>
                         </div>
                       )}
 
                       {(draft.sensitive || draft.identity_hiding) && (
-                        <div className="flex items-start gap-2.5 p-3.5 rounded-2xl bg-[#fdeaea] border border-[#f2b8b5] font-mono text-xs text-[#7f1d1d]">
-                          <Lock className="w-4 h-4 shrink-0 mt-0.5 text-[#b91c1c]" />
+                        <div className="flex items-center gap-2 px-3 py-1.5 rounded-xl bg-[#fdeaea] border border-[#f2b8b5] font-mono text-[11px] text-[#7f1d1d]">
+                          <Lock className="w-3.5 h-3.5 shrink-0 text-[#b91c1c]" />
                           <div>
-                            <span className="font-semibold text-[#7f1d1d]">
-                              {t.sensitiveTitle}
-                            </span>{" "}
+                            <span className="font-semibold">{t.sensitiveTitle}</span>{" "}
                             <span>{t.sensitiveBody}</span>
                           </div>
                         </div>
@@ -3804,30 +3866,20 @@ export default function CitizenPortal({
                         const cleanLoc = String(draft.location || "").trim();
                         const cleanLnd = String(draft.landmark || draftAnswers?.landmark || "").trim();
                         const liveMissing = [];
-                        if (!cleanTal) {
-                          liveMissing.push(t.missingTaluka);
-                        }
+                        if (!cleanTal) liveMissing.push(t.missingTaluka);
                         if (!cleanLoc || (cleanTal && cleanLoc.toLowerCase() === cleanTal.toLowerCase())) {
                           liveMissing.push(t.missingLocation);
                         }
-                        if (!cleanLnd) {
-                          liveMissing.push(t.missingLandmark);
-                        }
-                        if (draft.category_id === "C028") {
-                          liveMissing.push(t.missingCategory);
-                        }
+                        if (!cleanLnd) liveMissing.push(t.missingLandmark);
+                        if (draft.category_id === "C028") liveMissing.push(t.missingCategory);
                         return (
                           liveMissing.length > 0 && (
-                            <div className="p-3.5 rounded-2xl bg-[#fceee6] border border-[#f2b59b] font-mono text-xs text-[#6e3116] space-y-1.5">
-                              <div className="font-semibold flex items-center gap-1.5 text-[#6e3116]">
-                                <AlertTriangle className="w-4 h-4 text-[#c25e31] shrink-0" />
-                                <span>{t.missingTitle}</span>
+                            <div className="flex items-start gap-2 px-3 py-1.5 rounded-xl bg-[#fceee6] border border-[#f2b59b] font-mono text-[11px] text-[#6e3116]">
+                              <AlertTriangle className="w-3.5 h-3.5 text-[#c25e31] shrink-0 mt-0.5" />
+                              <div className="leading-snug">
+                                <span className="font-semibold">{t.missingTitle}</span>{" "}
+                                <span className="text-[#647478]">{liveMissing.join(" • ")}</span>
                               </div>
-                              <ul className="list-disc pl-5 space-y-0.5 text-[#647478]">
-                                {liveMissing.map((q, idx) => (
-                                  <li key={idx}>{q}</li>
-                                ))}
-                              </ul>
                             </div>
                           )
                         );
@@ -3836,7 +3888,7 @@ export default function CitizenPortal({
                       {draftAttachments.length > 0 && (
                         <div className="flex flex-wrap gap-1.5">
                           {draftAttachments.map((f, i) => (
-                            <span key={i} className="v-chip">
+                            <span key={i} className="v-chip py-0.5 text-[10px]">
                               <Paperclip className="w-3 h-3 text-[#28645b]" />
                               <span>{f.name}</span>
                             </span>
@@ -3844,11 +3896,14 @@ export default function CitizenPortal({
                         </div>
                       )}
 
-                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-x-4 gap-y-3.5 text-sm items-start">
-                        <div className="space-y-1.5">
-                          <label className="block font-mono text-[11px] leading-snug text-[#647478]">
-                            {t.citizenName}
-                          </label>
+                      {/* Compact 3-Column Form Grid */}
+                      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-x-3 gap-y-2.5 text-xs items-start">
+                        <div className="space-y-1">
+                          <div className="min-h-[24px] flex items-center">
+                            <label className="block font-mono text-[10.5px] leading-none text-[#647478] truncate">
+                              {t.citizenName}
+                            </label>
+                          </div>
                           <input
                             type="text"
                             value={citizenName}
@@ -3856,10 +3911,12 @@ export default function CitizenPortal({
                             className={fieldInputClass}
                           />
                         </div>
-                        <div className="space-y-1.5">
-                          <label className="block font-mono text-[11px] leading-snug text-[#647478]">
-                            {t.phone}
-                          </label>
+                        <div className="space-y-1">
+                          <div className="min-h-[24px] flex items-center">
+                            <label className="block font-mono text-[10.5px] leading-none text-[#647478] truncate">
+                              {t.phone}
+                            </label>
+                          </div>
                           <input
                             type="text"
                             value={citizenContact}
@@ -3868,10 +3925,12 @@ export default function CitizenPortal({
                             className={`${fieldInputClass} font-mono`}
                           />
                         </div>
-                        <div className="sm:col-span-2 space-y-1.5">
-                          <label className="block font-mono text-[11px] leading-snug text-[#647478]">
-                            {t.email}
-                          </label>
+                        <div className="space-y-1">
+                          <div className="min-h-[24px] flex items-center">
+                            <label className="block font-mono text-[10.5px] leading-none text-[#647478] truncate">
+                              {t.email}
+                            </label>
+                          </div>
                           <input
                             type="email"
                             value={citizenEmail}
@@ -3880,10 +3939,13 @@ export default function CitizenPortal({
                             className={`${fieldInputClass} font-mono`}
                           />
                         </div>
-                        <div className="space-y-1.5">
-                          <label className="block font-mono text-[11px] leading-snug text-[#647478]">
-                            {t.category}
-                          </label>
+
+                        <div className="space-y-1">
+                          <div className="min-h-[24px] flex items-center">
+                            <label className="block font-mono text-[10.5px] leading-none text-[#647478] truncate">
+                              {t.category}
+                            </label>
+                          </div>
                           <select
                             aria-label={t.category}
                             value={draft.category_id}
@@ -3907,10 +3969,12 @@ export default function CitizenPortal({
                             ))}
                           </select>
                         </div>
-                        <div className="space-y-1.5">
-                          <label className="block font-mono text-[11px] leading-snug text-[#647478]">
-                            {t.urgency}
-                          </label>
+                        <div className="space-y-1">
+                          <div className="min-h-[24px] flex items-center">
+                            <label className="block font-mono text-[10.5px] leading-none text-[#647478] truncate">
+                              {t.urgency}
+                            </label>
+                          </div>
                           <select
                             aria-label={t.urgency}
                             value={draft.urgency}
@@ -3926,46 +3990,19 @@ export default function CitizenPortal({
                             ))}
                           </select>
                         </div>
-                        <div className="sm:col-span-2 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[#dfe3dc] bg-[#f7f6f1] px-3.5 py-2 text-xs">
-                          <div className="flex items-center gap-2 min-w-0">
-                            <MapPin className="w-3.5 h-3.5 text-[#28645b] shrink-0" />
-                            <span className="font-mono text-[11px] text-[#0d2429] truncate">
-                              {deviceLocation.status === "ready"
-                                ? `Device GPS active: ${deviceLocation.address || deviceLocation.display_name}`
-                                : draft.gps_detected
-                                ? "Location auto-detected via device GPS"
-                                : deviceLocation.status === "denied"
-                                ? "Device GPS blocked in browser — enter address or allow location"
-                                : "Use device GPS to auto-fill address, taluka & landmark"}
-                            </span>
+                        <div className="space-y-1">
+                          <div className="min-h-[24px] flex items-center">
+                            <label className="block font-mono text-[10.5px] leading-none text-[#647478] truncate">
+                              {t.taluka} {!draft.taluka && <span className="text-[#0d2429]">*</span>}
+                            </label>
                           </div>
-                          <button
-                            type="button"
-                            disabled={deviceLocation.status === "locating"}
-                            onClick={() => captureDeviceLocation({ timeoutMs: 5000 })}
-                            className="btn-pill btn-ghost px-2.5 py-1 text-[11px] font-mono shrink-0"
-                          >
-                            <LocateFixed className="w-3 h-3 text-[#28645b]" />
-                            <span>
-                              {deviceLocation.status === "locating"
-                                ? "Locating..."
-                                : deviceLocation.status === "ready"
-                                ? "Refresh GPS"
-                                : "Use My GPS"}
-                            </span>
-                          </button>
-                        </div>
-                        <div className="space-y-1.5">
-                          <label className="block font-mono text-[11px] leading-snug text-[#647478]">
-                            {t.taluka} {!draft.taluka && <span className="text-[#0d2429]">*</span>}
-                          </label>
                           <select
                             aria-label={t.taluka}
                             value={draft.taluka || ""}
                             onChange={(e) =>
                               setDraft({ ...draft, taluka: e.target.value })
                             }
-                            className={`w-full bg-[#f7f6f1] rounded-xl border px-3.5 py-2.5 text-sm text-[#0d2429] focus:outline-none focus:border-[#28645b] ${
+                            className={`w-full bg-[#f7f6f1] rounded-xl border px-3 py-1.5 text-xs text-[#0d2429] focus:outline-none focus:border-[#28645b] ${
                               !draft.taluka ? "border-[#c25e31]/60" : "border-[#dfe3dc]"
                             }`}
                           >
@@ -3977,32 +4014,43 @@ export default function CitizenPortal({
                             ))}
                           </select>
                         </div>
-                        <div className="space-y-1.5">
-                          <label className="block font-mono text-[11px] leading-snug text-[#647478]">
-                            {t.landmark} {!String(draft.landmark || "").trim() && <span className="text-[#0d2429]">*</span>}
-                          </label>
-                          <input
-                            type="text"
-                            value={draft.landmark || ""}
-                            onChange={(e) =>
-                              setDraft({ ...draft, landmark: e.target.value })
-                            }
-                            placeholder={t.landmarkPlaceholder}
-                            className={`w-full bg-[#f7f6f1] rounded-xl border px-3.5 py-2.5 text-sm text-[#0d2429] focus:outline-none focus:border-[#28645b] ${
-                              !String(draft.landmark || "").trim() ? "border-[#c25e31]/60" : "border-[#dfe3dc]"
-                            }`}
-                          />
-                          {isBilingual && draft.landmark_local && (
-                            <div className="mt-1.5 font-mono text-xs text-[#28645b] bg-[#f7f6f1] rounded-xl border border-[#dfe3dc] px-3 py-2">
-                              <span className="font-semibold">{t.landmarkLocal}:</span>{" "}
-                              {draft.landmark_local}
+
+                        <div className="sm:col-span-2 lg:col-span-2 space-y-1">
+                          <div className="min-h-[24px] flex items-center justify-between gap-2">
+                            <label className="block font-mono text-[10.5px] leading-none text-[#647478] truncate">
+                              {t.locality} {!String(draft.location || "").trim() && <span className="text-[#0d2429]">*</span>}
+                            </label>
+                            <div className="flex items-center gap-1.5 shrink-0">
+                              {gpsAutoEnabled && deviceLocation.status === "ready" && (
+                                <span className="font-mono text-[10px] text-[#15803d] truncate max-w-[200px]">
+                                  GPS: {deviceLocation.address || deviceLocation.display_name}
+                                </span>
+                              )}
+                              {gpsAutoEnabled && (
+                                <button
+                                  type="button"
+                                  disabled={deviceLocation.status === "locating"}
+                                  onClick={() => captureDeviceLocation({ timeoutMs: 5000 })}
+                                  className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full border border-[#dfe3dc] bg-[#f7f6f1] hover:border-[#28645b] text-[10px] font-mono text-[#0d2429]"
+                                >
+                                  <LocateFixed className="w-2.5 h-2.5 text-[#28645b]" />
+                                  <span>{deviceLocation.status === "locating" ? "Locating..." : "Refresh GPS"}</span>
+                                </button>
+                              )}
+                              <button
+                                type="button"
+                                onClick={handleToggleGps}
+                                className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-full border text-[10px] font-mono ${
+                                  gpsAutoEnabled
+                                    ? "bg-[#fdeaea] text-[#7f1d1d] border-[#f2b8b5]"
+                                    : "bg-[#f7f6f1] text-[#0d2429] border-[#dfe3dc] hover:border-[#28645b]"
+                                }`}
+                              >
+                                <LocateFixed className="w-2.5 h-2.5" />
+                                <span>{gpsAutoEnabled ? "Turn Off GPS" : "Turn On GPS"}</span>
+                              </button>
                             </div>
-                          )}
-                        </div>
-                        <div className="sm:col-span-2 space-y-1.5">
-                          <label className="block font-mono text-[11px] leading-snug text-[#647478]">
-                            {t.locality} {!String(draft.location || "").trim() && <span className="text-[#0d2429]">*</span>}
-                          </label>
+                          </div>
                           <input
                             type="text"
                             value={draft.location || ""}
@@ -4010,41 +4058,43 @@ export default function CitizenPortal({
                               setDraft({ ...draft, location: e.target.value })
                             }
                             placeholder={t.localityPlaceholder}
-                            className={`w-full bg-[#f7f6f1] rounded-xl border px-3.5 py-2.5 text-sm text-[#0d2429] focus:outline-none focus:border-[#28645b] ${
+                            className={`w-full bg-[#f7f6f1] rounded-xl border px-3 py-1.5 text-xs text-[#0d2429] focus:outline-none focus:border-[#28645b] ${
                               !String(draft.location || "").trim() ? "border-[#c25e31]/60" : "border-[#dfe3dc]"
                             }`}
                           />
                           {isBilingual && draft.location_local && (
-                            <div className="mt-1.5 font-mono text-xs text-[#28645b] bg-[#f7f6f1] rounded-xl border border-[#dfe3dc] px-3 py-2">
-                              <span className="font-semibold">{t.localityLocal}:</span>{" "}
-                              {draft.location_local}
+                            <div className="font-mono text-[10.5px] text-[#28645b] truncate">
+                              <strong>{t.localityLocal}:</strong> {draft.location_local}
                             </div>
                           )}
                         </div>
-                        <div className="sm:col-span-2 space-y-1.5">
-                          <label className="block font-mono text-[11px] leading-snug text-[#647478]">
-                            {t.summary}
-                          </label>
-                          <textarea
-                            rows={2}
-                            value={draft.description}
+
+                        <div className="space-y-1">
+                          <div className="min-h-[24px] flex items-center">
+                            <label className="block font-mono text-[10.5px] leading-none text-[#647478] truncate">
+                              {t.landmark} {!String(draft.landmark || "").trim() && <span className="text-[#0d2429]">*</span>}
+                            </label>
+                          </div>
+                          <input
+                            type="text"
+                            value={draft.landmark || ""}
                             onChange={(e) =>
-                              setDraft({ ...draft, description: e.target.value })
+                              setDraft({ ...draft, landmark: e.target.value })
                             }
-                            className={fieldInputClass}
+                            placeholder={t.landmarkPlaceholder}
+                            className={`w-full bg-[#f7f6f1] rounded-xl border px-3 py-1.5 text-xs text-[#0d2429] focus:outline-none focus:border-[#28645b] ${
+                              !String(draft.landmark || "").trim() ? "border-[#c25e31]/60" : "border-[#dfe3dc]"
+                            }`}
                           />
-                          {isBilingual && (draft.description_local || draft.spoken_transcript) && (
-                            <div className="mt-2 rounded-xl border border-[#dfe3dc] bg-[#f7f6f1] px-3.5 py-2.5 text-xs text-[#0d2429]">
-                              <div className="font-mono text-[#28645b] mb-0.5">
-                                {t.summaryLocal}:
-                              </div>
-                              <div>{draft.description_local || draft.spoken_transcript}</div>
+                          {isBilingual && draft.landmark_local && (
+                            <div className="font-mono text-[10.5px] text-[#28645b] truncate">
+                              <strong>{t.landmarkLocal}:</strong> {draft.landmark_local}
                             </div>
                           )}
                         </div>
                       </div>
 
-                      {/* Dynamic Schema Fields from Active Policy Pack (fields.csv) */}
+                      {/* Summary + Policy Fields + Photo Verification Aligned Side by Side */}
                       {(() => {
                         const catMeta = categories.find((c) => c.category_id === draft.category_id);
                         const reqFieldIds = Array.isArray(catMeta?.required_fields)
@@ -4058,35 +4108,7 @@ export default function CitizenPortal({
                         const fieldsToShow = reqFieldIds
                           .map((fid) => fieldDefsMap.get(fid) || { field_id: fid, label: fid, field_type: "text", required: true })
                           .filter(Boolean);
-                        if (fieldsToShow.length === 0) return null;
-                        return (
-                          <div className="p-4 rounded-2xl bg-[#f7f6f1] border border-[#dfe3dc] space-y-3">
-                            <div className="flex flex-wrap items-center justify-between gap-2">
-                              <div className="font-mono text-xs font-semibold uppercase tracking-wider text-[#28645b]">
-                                Policy Fields ({metadata?.active_policy_version || "V1"})
-                              </div>
-                              <span className="font-mono text-[11px] text-[#647478]">
-                                Fill now or follow up later on same ID
-                              </span>
-                            </div>
-                            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5 items-stretch">
-                              {fieldsToShow.map((fdef) => (
-                                <DynamicFieldInput
-                                  key={fdef.field_id}
-                                  field={fdef}
-                                  value={draftAnswers[fdef.field_id] ?? ""}
-                                  onChange={(val) =>
-                                    setDraftAnswers((prev) => ({ ...prev, [fdef.field_id]: val }))
-                                  }
-                                />
-                              ))}
-                            </div>
-                          </div>
-                        );
-                      })()}
 
-                      {/* Photo Verification Recommendation Box */}
-                      {(() => {
                         const imgRequired =
                           (metadata?.image_required_categories || []).includes(
                             draft.category_id
@@ -4100,12 +4122,60 @@ export default function CitizenPortal({
                         const isVerifying = Boolean(draftImage?.verifying);
 
                         return (
-                          <div className="rounded-2xl border border-[#dfe3dc] bg-[#f7f6f1] p-4 text-xs space-y-2.5">
-                            <div className="flex flex-wrap items-center justify-between gap-3">
-                              <div className="flex flex-wrap items-center gap-2 font-medium text-[#0d2429]">
-                                <ImageIcon className="w-4 h-4 text-[#28645b] shrink-0" />
-                                <span>{t.photoTitle}</span>
-                                <span className="v-chip">
+                          <div className="grid grid-cols-1 lg:grid-cols-3 gap-3 items-stretch">
+                            <div className="lg:col-span-2 flex flex-col gap-2">
+                              <div className="space-y-1">
+                                <label className="block font-mono text-[10.5px] leading-none text-[#647478]">
+                                  {t.summary}
+                                </label>
+                                <textarea
+                                  rows={2}
+                                  value={draft.description}
+                                  onChange={(e) =>
+                                    setDraft({ ...draft, description: e.target.value })
+                                  }
+                                  className={`${fieldInputClass} no-scrollbar`}
+                                />
+                              </div>
+                              {isBilingual && (draft.description_local || draft.spoken_transcript) && (
+                                <div className="rounded-xl border border-[#dfe3dc] bg-[#f7f6f1] px-3 py-1.5 text-[11px] text-[#0d2429] leading-snug">
+                                  <span className="font-mono text-[#28645b] font-semibold">{t.summaryLocal}: </span>
+                                  <span>{draft.description_local || draft.spoken_transcript}</span>
+                                </div>
+                              )}
+                              {fieldsToShow.length > 0 && (
+                                <div className="p-2.5 rounded-xl bg-[#f7f6f1] border border-[#dfe3dc] space-y-1.5">
+                                  <div className="flex flex-wrap items-center justify-between gap-2">
+                                    <span className="font-mono text-[10px] font-semibold uppercase tracking-wider text-[#28645b]">
+                                      Policy Fields ({metadata?.active_policy_version || "V1"})
+                                    </span>
+                                    <span className="font-mono text-[10px] text-[#647478]">
+                                      Fill now or follow up later
+                                    </span>
+                                  </div>
+                                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 items-end">
+                                    {fieldsToShow.map((fdef) => (
+                                      <DynamicFieldInput
+                                        key={fdef.field_id}
+                                        field={fdef}
+                                        value={draftAnswers[fdef.field_id] ?? ""}
+                                        onChange={(val) =>
+                                          setDraftAnswers((prev) => ({ ...prev, [fdef.field_id]: val }))
+                                        }
+                                      />
+                                    ))}
+                                  </div>
+                                </div>
+                              )}
+                            </div>
+
+                            <div className="lg:col-span-1 rounded-xl border border-[#dfe3dc] bg-[#f7f6f1] p-3 text-[11px] flex flex-col justify-between gap-2 h-full">
+                              <div className="flex flex-wrap items-center justify-between gap-1.5">
+                                <div className="flex items-center gap-1.5 font-medium text-[#0d2429]">
+                                  <ImageIcon className="w-3.5 h-3.5 text-[#28645b] shrink-0" />
+                                  <span className="truncate">{t.photoTitle}</span>
+                                </div>
+                                <span className="v-chip py-0.5 text-[9.5px]">
                                   <span
                                     className="w-1.5 h-1.5 rounded-full"
                                     style={{
@@ -4126,7 +4196,38 @@ export default function CitizenPortal({
                                 </span>
                               </div>
 
-                              <div className="flex items-center gap-2 shrink-0">
+                              {draftImage?.dataUrl ? (
+                                <div className="flex items-center gap-2">
+                                  <img
+                                    src={draftImage.dataUrl}
+                                    alt={draftImage.name}
+                                    className="w-12 h-12 rounded-lg object-cover border border-[#dfe3dc] shrink-0"
+                                  />
+                                  <div className="min-w-0 flex-1 font-mono text-[10px]">
+                                    <div className="font-semibold text-[#0d2429] truncate">{draftImage.name}</div>
+                                    {isVerifying ? (
+                                      <div className="text-[#28645b]">{t.photoChecking}</div>
+                                    ) : vr ? (
+                                      <div style={{ color: vr.verified ? "#15803d" : "#b91c1c" }} className="truncate font-semibold">
+                                        {vr.verified
+                                          ? `${t.photoMatchLabel} (${((vr.confidence || 0) * 100).toFixed(0)}%)`
+                                          : t.photoMismatchLabel}
+                                      </div>
+                                    ) : null}
+                                    {vr?.reason && !isVerifying && (
+                                      <div className="text-[#647478] line-clamp-2" title={vr.reason}>{vr.reason}</div>
+                                    )}
+                                  </div>
+                                </div>
+                              ) : (
+                                <p className="font-mono text-[10.5px] leading-relaxed text-[#647478]">
+                                  {imgRequired && expectedHint
+                                    ? `${t.photoHintPrefix} ${expectedHint}`
+                                    : t.photoAdvisoryNote}
+                                </p>
+                              )}
+
+                              <div className="flex flex-wrap items-center gap-1.5 pt-1 border-t border-[#dfe3dc]/70">
                                 <input
                                   ref={draftImageInputRef}
                                   type="file"
@@ -4145,7 +4246,7 @@ export default function CitizenPortal({
                                         draft.description
                                       )
                                     }
-                                    className="btn-pill btn-ghost px-3 py-1.5 text-xs disabled:opacity-50"
+                                    className="btn-pill btn-ghost px-2.5 py-1 text-[10.5px] disabled:opacity-50"
                                   >
                                     {t.reverify}
                                   </button>
@@ -4156,112 +4257,25 @@ export default function CitizenPortal({
                                   onClick={() =>
                                     draftImageInputRef.current?.click()
                                   }
-                                  className="btn-pill btn-dark px-3.5 py-1.5 text-xs disabled:opacity-50"
+                                  className="btn-pill btn-dark px-3 py-1.5 text-[10.5px] disabled:opacity-50 ml-auto"
                                 >
-                                  <ImageIcon className="w-3.5 h-3.5" />
+                                  <ImageIcon className="w-3 h-3" />
                                   <span>
                                     {draftImage ? t.replacePhoto : t.uploadPhoto}
                                   </span>
                                 </button>
                               </div>
                             </div>
-
-                            {imgRequired && expectedHint && (
-                              <p className="font-mono text-[11px] leading-relaxed text-[#647478]">
-                                {t.photoHintPrefix} <strong className="text-[#0d2429]">{expectedHint}</strong>. {t.photoAdvisoryNote}
-                              </p>
-                            )}
-
-                            {draftImage?.dataUrl && (
-                              <div className="flex items-start gap-3 pt-1">
-                                <img
-                                  src={draftImage.dataUrl}
-                                  alt={draftImage.name}
-                                  className="w-20 h-20 rounded-xl object-cover border border-[#dfe3dc] shrink-0"
-                                />
-                                <div className="space-y-1 flex-1 font-mono text-[11px]">
-                                  <div className="font-semibold text-[#0d2429]">
-                                    {draftImage.name}
-                                  </div>
-                                  {isVerifying && (
-                                    <div className="text-[#28645b]">
-                                      {t.photoChecking}
-                                    </div>
-                                  )}
-                                  {vr && !isVerifying && (
-                                    <div
-                                      className="space-y-0.5"
-                                      style={{ color: vr.verified ? "#15803d" : "#b91c1c" }}
-                                    >
-                                      <div className="font-semibold">
-                                        {vr.verified
-                                          ? `${t.photoMatchLabel} (${((vr.confidence || 0) * 100).toFixed(0)}%)`
-                                          : t.photoMismatchLabel}
-                                        {vr.detected_subject
-                                          ? ` — ${vr.detected_subject}`
-                                          : ""}
-                                      </div>
-                                      <div className="flex flex-wrap gap-1.5 pt-0.5">
-                                        {vr.authenticity_verdict === "REAL_CAMERA" && (
-                                          <span className="v-chip">
-                                            <span className="w-1.5 h-1.5 rounded-full bg-[#15803d]" />
-                                            <span>
-                                              {vr.camera ? `REAL CAMERA (${vr.camera})` : "REAL FIELD PHOTO"}
-                                            </span>
-                                          </span>
-                                        )}
-                                        {vr.is_ai_generated && (
-                                          <span className="v-chip">
-                                            <span className="w-1.5 h-1.5 rounded-full bg-[#b91c1c]" />
-                                            <span>AI-GENERATED CUES</span>
-                                          </span>
-                                        )}
-                                        {vr.has_watermark_or_stock && (
-                                          <span className="v-chip">
-                                            <span className="w-1.5 h-1.5 rounded-full bg-[#b9c6db]" />
-                                            <span>STOCK / WATERMARKED</span>
-                                          </span>
-                                        )}
-                                        {!vr.is_ai_generated &&
-                                          !vr.has_watermark_or_stock &&
-                                          vr.authenticity_verdict === "UNCERTAIN_NEEDS_REVIEW" && (
-                                            <span className="v-chip">
-                                              <span className="w-1.5 h-1.5 rounded-full bg-[#b45309]" />
-                                              <span>EXIF MISSING • HUMAN REVIEW</span>
-                                            </span>
-                                          )}
-                                      </div>
-                                      <div className="text-[#647478]">{vr.reason}</div>
-                                      {Array.isArray(vr.ai_signals) && vr.ai_signals.length > 0 && (
-                                        <div className="text-[#991b1b]">
-                                          AI / Synthetic Signals: {vr.ai_signals.join("; ")}
-                                        </div>
-                                      )}
-                                      {Array.isArray(vr.real_signals) && vr.real_signals.length > 0 && (
-                                        <div className="text-[#28645b]">
-                                          Camera Signals: {vr.real_signals.join("; ")}
-                                        </div>
-                                      )}
-                                      {vr.forensic_notes && (
-                                        <div className="text-[#647478]">
-                                          Forensics: {vr.forensic_notes}
-                                        </div>
-                                      )}
-                                    </div>
-                                  )}
-                                </div>
-                              </div>
-                            )}
                           </div>
                         );
                       })()}
 
-                      <div className="flex flex-wrap items-center justify-between gap-2.5 pt-3 border-t border-[#dfe3dc]">
+                      <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-[#dfe3dc]">
                         <button
                           type="button"
                           disabled={savingDraft}
                           onClick={handleSaveUnfinishedDraft}
-                          className="btn-pill btn-ghost px-3.5 py-2.5 text-xs disabled:opacity-50"
+                          className="btn-pill btn-ghost px-3 py-1.5 text-xs disabled:opacity-50"
                         >
                           <Save className="w-3.5 h-3.5 text-[#28645b]" />
                           <span>{savingDraft ? "Saving..." : "Save Draft to Resume Later"}</span>
@@ -4273,7 +4287,7 @@ export default function CitizenPortal({
                               setDraft(null);
                               setDraftImage(null);
                             }}
-                            className="btn-pill btn-ghost px-4 py-2.5 text-xs sm:text-sm text-[#647478]"
+                            className="btn-pill btn-ghost px-3.5 py-1.5 text-xs text-[#647478]"
                           >
                             {t.cancel}
                           </button>
@@ -4281,9 +4295,9 @@ export default function CitizenPortal({
                             type="button"
                             disabled={submitting || Boolean(draftImage?.verifying)}
                             onClick={handleConfirmSubmit}
-                            className="btn-pill btn-dark px-5 py-2.5 text-xs sm:text-sm disabled:opacity-50"
+                            className="btn-pill btn-dark px-4 py-1.5 text-xs disabled:opacity-50"
                           >
-                            <CheckCircle2 className="w-4 h-4 text-[#d8f27b]" />
+                            <CheckCircle2 className="w-3.5 h-3.5 text-[#d8f27b]" />
                             <span>
                               {submitting ? t.submitting : t.submit}
                             </span>
@@ -4322,22 +4336,26 @@ export default function CitizenPortal({
                 {renderNoticeBanners()}
                 {renderPendingIntakeCard()}
                 {renderPendingQueueCard()}
-
-                <div ref={chatEndRef} />
               </div>
             </div>
 
             {/* Error Toast */}
             {error && (
-              <div className="max-w-3xl w-full mx-auto px-4 pb-2">
+              <div className="max-w-5xl w-full mx-auto px-4 sm:px-6 pb-2">
                 <div className="px-3.5 py-2 rounded-xl bg-[#fdeaea] border border-[#f2b8b5] text-xs font-semibold text-[#7f1d1d]">
                   {error}
                 </div>
               </div>
             )}
 
-            {/* Bottom-Docked Pill Composer */}
-            <div className="px-4 sm:px-6 pb-4 pt-2 bg-[#f7f6f1]">
+            {/* Bottom Pill Composer */}
+            <div
+              className={
+                draft
+                  ? "px-4 sm:px-6 pb-4 pt-2 bg-[#f7f6f1]"
+                  : "sticky bottom-0 z-20 px-4 sm:px-6 pb-4 pt-2 bg-gradient-to-t from-[#f7f6f1] via-[#f7f6f1] to-[#f7f6f1]/90"
+              }
+            >
               {renderComposer(false)}
             </div>
           </>
