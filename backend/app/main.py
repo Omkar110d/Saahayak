@@ -30,6 +30,7 @@ from app.agents import get_agent_catalog  # noqa: E402
 from app.agents.actions import (  # noqa: E402
     _dispatch_webhook,
     notify_citizen_status_update,
+    notify_department_supervisor_prebreach,
     record_status_transition,
 )
 from app.agents.intake import (  # noqa: E402
@@ -48,6 +49,7 @@ from app.agents.predictive import (  # noqa: E402
 )
 from app.clock import advance_clock, get_clock_status, get_effective_now, reset_clock, set_clock  # noqa: E402
 from app.database import (  # noqa: E402
+    AI_SYSTEM_ACTOR,
     AgentTrace,
     AuditLog,
     CategoryMaster,
@@ -65,11 +67,13 @@ from app.database import (  # noqa: E402
     TaskTransferLog,
     User,
     WebhookReceipt,
+    build_audit_log,
     get_db,
     init_db,
 )
 from app.graph import run_grievance_pipeline, run_intake_agent  # noqa: E402
 from app.policy_manager import (  # noqa: E402
+    CLOSED_STATUSES,
     activate_policy_bundle,
     activate_preset_pack,
     ensure_initial_policy_version,
@@ -79,7 +83,7 @@ from app.policy_manager import (  # noqa: E402
     resolve_effective_policy,
     validate_answers_against_fields,
 )
-from app.security import create_auth_token, verify_auth_token  # noqa: E402
+from app.security import create_auth_token, verify_auth_token, verify_draft_token  # noqa: E402
 from app.verification import verify_repair_evidence  # noqa: E402
 from app.workflows import (  # noqa: E402
     create_linked_tasks,
@@ -92,7 +96,6 @@ from app.workflows import (  # noqa: E402
 )
 
 REDACTED_VALUE = "[REDACTED - IDENTITY PROTECTED]"
-CLOSED_STATUSES = {"Resolved", "Closed", "AUTO_RESOLVED", "CLOSED"}
 
 
 @asynccontextmanager
@@ -191,6 +194,7 @@ class GrievanceConfirmRequest(BaseModel):
     answers_json: dict[str, Any] | str | None = None
     idempotency_key: str | None = None
     draft_id: str | None = None
+    draft_token: str | None = None
 
 
 class FollowUpAnswersRequest(BaseModel):
@@ -737,7 +741,12 @@ def _auto_link_multi_department_tasks(db: Session, ticket: Grievance) -> list[Gr
     """Delegate compound multi-department task generation to policy-aware graph coordinator."""
     from app.graph import maybe_link_multi_department_tasks
 
-    return maybe_link_multi_department_tasks(db, ticket, actor="MULTI_DEPT_ROUTER")
+    return maybe_link_multi_department_tasks(
+        db,
+        ticket,
+        actor="MULTI_DEPT_ROUTER",
+        audit_actor=AI_SYSTEM_ACTOR,
+    )
 
 
 def _get_auth_claims(
@@ -761,7 +770,7 @@ def _require_officer_claims(
         db.add(
             AuditLog(
                 ticket_id=ticket_id,
-                actor="SECURITY_GATE",
+                actor=AI_SYSTEM_ACTOR,
                 model="rbac-token-verifier",
                 confidence=1.0,
                 timestamp=get_effective_now(db),
@@ -1050,6 +1059,27 @@ def create_intake_draft(
     if payload.voice_reply or payload.audio_base64:
         tts = synthesize_speech_base64(reply_text, draft.get("language", "en"))
 
+    draft_summary = _mask_pii_in_text(
+        str(draft.get("description") or payload.raw_input or "")[:160]
+    ) or "(no summary)"
+    db.add(
+        build_audit_log(
+            ticket_id=None,
+            actor=AI_SYSTEM_ACTOR,
+            model=str(draft.get("model_used") or "intake-agent"),
+            confidence=float(draft.get("confidence") or 0.0),
+            timestamp=get_effective_now(db),
+            reasoning=(
+                f"Intake draft analyzed: category={draft.get('category_id')}, "
+                f"taluka={draft.get('taluka')}, urgency={draft.get('urgency')}, "
+                f"lang={draft.get('language')}, is_complaint={draft.get('is_complaint', True)}, "
+                f"missing_details={draft.get('missing_details') or []} | {draft_summary}"
+            ),
+            action_type="INTAKE_DRAFT_ANALYZED",
+        )
+    )
+    db.commit()
+
     return {
         "draft": draft,
         "trace_id": intake_result["trace_id"],
@@ -1072,13 +1102,90 @@ def verify_intake_image(
     payload: ImageVerifyRequest, db: Session = Depends(get_db)
 ) -> dict[str, Any]:
     """Verify that an uploaded photo is real and visually matches the reported civic issue."""
-    return verify_grievance_image(
+    res = verify_grievance_image(
         db=db,
         category_id=payload.category_id,
         description=payload.description,
         image_base64=payload.image_base64,
         image_mime_type=payload.image_mime_type,
     )
+    db.add(
+        build_audit_log(
+            ticket_id=None,
+            actor=AI_SYSTEM_ACTOR,
+            model=str(res.get("model_used") or "structural-validator"),
+            confidence=float(res.get("confidence") or 0.0),
+            timestamp=get_effective_now(db),
+            reasoning=(
+                f"Intake photo verification (verified={res.get('verified')}, "
+                f"real={res.get('is_real_photo')}, match={res.get('matches_complaint')}): "
+                f"{res.get('detected_subject')} — {res.get('reason')}"
+            ),
+            action_type="INTAKE_IMAGE_VERIFIED",
+        )
+    )
+    db.commit()
+    return res
+
+
+def _evaluate_verified_draft(
+    verified: dict[str, Any], client_conf: float, submitted_cat: str
+) -> tuple[float, str | None]:
+    srv_conf = min(client_conf, float(verified["confidence"]))
+    srv_cat = str(verified.get("category_id") or "").strip()
+    if srv_cat and submitted_cat != srv_cat:
+        return (
+            min(srv_conf, 0.75),
+            f"citizen manually changed category on confirmation ({srv_cat} -> {submitted_cat})",
+        )
+    return srv_conf, None
+
+
+def _resolve_verified_confidence(
+    db: Session, payload: GrievanceConfirmRequest
+) -> tuple[float, str | None]:
+    """
+    Validate server-signed draft confidence rather than trusting client-supplied values.
+    Forces HUMAN_REVIEW (< 0.85) if draft token is missing, tampered, or category was edited.
+    """
+    client_conf = max(0.0, min(1.0, float(payload.confidence)))
+    submitted_cat = (payload.category_id or "").strip()
+
+    raw_token = (payload.draft_token or "").strip()
+    if raw_token:
+        verified = verify_draft_token(raw_token, db)
+        if verified is None:
+            return 0.0, "invalid or expired intake draft token; mandatory HUMAN_REVIEW"
+        return _evaluate_verified_draft(verified, client_conf, submitted_cat)
+
+    if payload.draft_id:
+        draft_row = (
+            db.query(IntakeDraftSession)
+            .filter(IntakeDraftSession.draft_id == payload.draft_id.strip())
+            .first()
+        )
+        if draft_row and draft_row.draft_json:
+            try:
+                saved = json.loads(draft_row.draft_json)
+            except json.JSONDecodeError:
+                saved = {}
+            saved_token = str(saved.get("draft_token") or "").strip()
+            if saved_token:
+                verified = verify_draft_token(saved_token, db)
+                if verified is not None:
+                    return _evaluate_verified_draft(verified, client_conf, submitted_cat)
+            if saved.get("confidence") is not None:
+                try:
+                    conf, note = _evaluate_verified_draft(
+                        {"category_id": saved.get("category_id"), "confidence": saved["confidence"]},
+                        client_conf,
+                        submitted_cat,
+                    )
+                    return min(conf, 0.79), note
+                except (TypeError, ValueError):
+                    pass
+
+    return min(client_conf, 0.79), None
 
 
 @app.post("/api/grievances/confirm")
@@ -1096,6 +1203,8 @@ def confirm_grievance(
                 "idempotency_key": idem_key,
                 "message": f"Offline retry matched existing ticket {existing_ticket.ticket_id}; zero duplicate grievances or work orders created.",
             }
+
+    effective_confidence, draft_advisory_note = _resolve_verified_confidence(db, payload)
 
     img_verification: dict[str, Any] | None = None
     image_advisory_note: str | None = None
@@ -1155,7 +1264,7 @@ def confirm_grievance(
         category_id=payload.category_id,
         urgency=payload.urgency,
         sentiment=payload.sentiment,
-        confidence=payload.confidence,
+        confidence=effective_confidence,
         model_used=payload.model_used,
         citizen_email=payload.citizen_email,
         citizen_phone=payload.citizen_phone,
@@ -1163,10 +1272,26 @@ def confirm_grievance(
         answers_json=payload.answers_json,
         idempotency_key=idem_key or None,
         image_base64=payload.image_base64,
+        draft_advisory_note=draft_advisory_note,
     )
 
     attachment_records = [a.model_dump() for a in payload.attachments]
     if img_verification is not None:
+        db.add(
+            build_audit_log(
+                ticket_id=result["ticket"].ticket_id,
+                actor=AI_SYSTEM_ACTOR,
+                model=str(img_verification.get("model_used") or "structural-validator"),
+                confidence=float(img_verification.get("confidence") or 0.0),
+                timestamp=eff_now,
+                reasoning=(
+                    f"Submission photo verification (verified={img_verification.get('verified')}, "
+                    f"real={img_verification.get('is_real_photo')}, match={img_verification.get('matches_complaint')}): "
+                    f"{img_verification.get('detected_subject')} — {img_verification.get('reason')}"
+                ),
+                action_type="INTAKE_IMAGE_VERIFIED",
+            )
+        )
         attachment_records.append(
             {
                 "name": "photo_verification",
@@ -1673,15 +1798,16 @@ def dispatch_work_order(
 
 @app.post("/api/predictive/scan")
 def run_predictive_sla_scan(db: Session = Depends(get_db)) -> dict[str, Any]:
-    """Run proactive SLA breach detection, deadline escalations, silence reminders, and root-cause analysis."""
+    """Run proactive SLA breach detection, supervisor alerts, deadline escalations, and root-cause analysis."""
     active_tickets = (
         db.query(Grievance)
-        .filter(~Grievance.status.in_(CLOSED_STATUSES))
+        .filter(~Grievance.status.in_(list(CLOSED_STATUSES)))
         .all()
     )
     active_ver = get_active_policy_version(db)
     alerts: list[dict[str, Any]] = []
     newly_escalated: list[str] = []
+    newly_alerted_items: list[dict[str, Any]] = []
     now = get_effective_now(db)
 
     for ticket in active_tickets:
@@ -1689,6 +1815,7 @@ def run_predictive_sla_scan(db: Session = Depends(get_db)) -> dict[str, Any]:
             db, category_id=ticket.category_id, taluka=ticket.taluka, version_id=active_ver
         )
         sla_days = int(eff["sla_days"])
+        dept_id = ticket.department_id or eff["department_id"]
         sla_info = evaluate_sla_risk(
             db=db,
             category_id=ticket.category_id,
@@ -1696,6 +1823,10 @@ def run_predictive_sla_scan(db: Session = Depends(get_db)) -> dict[str, Any]:
             sla_days=sla_days,
             created_at=ticket.created_at,
             is_resolved=False,
+            department_id=dept_id,
+            level_deadline_at=ticket.level_deadline_at or ticket.sla_deadline,
+            escalation_hours=ticket.escalation_hours or eff["escalation_hours"],
+            escalation_level=int(ticket.escalation_level or 1),
         )
         ticket.predicted_breach_risk = sla_info["predicted_breach_risk"]
         was_alerted = bool(ticket.escalation_alert_sent)
@@ -1703,19 +1834,23 @@ def run_predictive_sla_scan(db: Session = Depends(get_db)) -> dict[str, Any]:
 
         if is_alerted:
             ticket.escalation_alert_sent = True
-            alerts.append(
-                {
-                    "ticket_id": ticket.ticket_id,
-                    "category_id": ticket.category_id,
-                    "taluka": ticket.taluka,
-                    "predicted_breach_risk": sla_info["predicted_breach_risk"],
-                    "p80_duration_hours": sla_info["p80_duration_hours"],
-                    "sla_hours": sla_info["sla_hours"],
-                    "alert_message": sla_info["alert_message"],
-                }
-            )
+            alert_row = {
+                "ticket_id": ticket.ticket_id,
+                "department_id": dept_id,
+                "category_id": ticket.category_id,
+                "taluka": ticket.taluka,
+                "predicted_breach_risk": sla_info["predicted_breach_risk"],
+                "p80_duration_hours": sla_info["p80_duration_hours"],
+                "backlog_count": sla_info["backlog_count"],
+                "congestion_hours": sla_info["congestion_hours"],
+                "level_risk": sla_info["level_risk"],
+                "sla_hours": sla_info["sla_hours"],
+                "alert_message": sla_info["alert_message"],
+            }
+            alerts.append(alert_row)
             if not was_alerted:
                 newly_escalated.append(ticket.ticket_id)
+                newly_alerted_items.append(alert_row)
                 db.add(
                     AuditLog(
                         ticket_id=ticket.ticket_id,
@@ -1730,14 +1865,17 @@ def run_predictive_sla_scan(db: Session = Depends(get_db)) -> dict[str, Any]:
                 db.add(
                     WebhookReceipt(
                         ticket_id=ticket.ticket_id,
-                        webhook_id=f"MOCK-ESCALATION-{ticket.department_id or 'D020'}",
+                        webhook_id=f"MOCK-ESCALATION-{dept_id or 'D020'}",
                         channel="MOCK_WEBHOOK",
                         payload=json.dumps(
                             {
                                 "simulated": True,
                                 "event": "SLA_BREACH_RISK_ALERT",
                                 "ticket_id": ticket.ticket_id,
+                                "department_id": dept_id,
                                 "predicted_breach_risk": sla_info["predicted_breach_risk"],
+                                "backlog_count": sla_info["backlog_count"],
+                                "congestion_hours": sla_info["congestion_hours"],
                                 "message": sla_info["alert_message"],
                             },
                             ensure_ascii=False,
@@ -1747,6 +1885,7 @@ def run_predictive_sla_scan(db: Session = Depends(get_db)) -> dict[str, Any]:
                 )
 
     db.commit()
+    supervisor_notifications = notify_department_supervisor_prebreach(db, newly_alerted_items)
     esc_tick = evaluate_deadlines_and_silence(db)
     recurring_hotspots = detect_recurring_hotspots(db)
     bottlenecks = get_supervisor_bottlenecks(db)
@@ -1755,6 +1894,7 @@ def run_predictive_sla_scan(db: Session = Depends(get_db)) -> dict[str, Any]:
         "scanned_count": len(active_tickets),
         "at_risk_count": len(alerts),
         "newly_escalated_tickets": newly_escalated,
+        "supervisor_notifications": supervisor_notifications,
         "alerts": alerts,
         "recurring_hotspots": recurring_hotspots,
         "bottlenecks": bottlenecks,
@@ -1797,6 +1937,20 @@ def list_agents(db: Session = Depends(get_db)) -> dict[str, Any]:
     return {
         "count": len(agents),
         "agents": agents,
+    }
+
+
+def _serialize_audit_log(a: AuditLog) -> dict[str, Any]:
+    """Serialize an AuditLog row in the canonical audit actor format."""
+    return {
+        "id": a.id,
+        "ticket_id": a.ticket_id,
+        "actor": a.actor,
+        "model": a.model,
+        "confidence": a.confidence,
+        "timestamp": a.timestamp.isoformat() if a.timestamp else None,
+        "reasoning": _mask_pii_in_text(a.reasoning),
+        "action_type": a.action_type,
     }
 
 
@@ -1904,19 +2058,7 @@ def get_observability_traces(
             }
             for t in traces
         ],
-        "audit_logs": [
-            {
-                "id": a.id,
-                "ticket_id": a.ticket_id,
-                "actor": a.actor,
-                "model": a.model,
-                "confidence": a.confidence,
-                "timestamp": a.timestamp.isoformat() if a.timestamp else None,
-                "reasoning": _mask_pii_in_text(a.reasoning),
-                "action_type": a.action_type,
-            }
-            for a in audits
-        ],
+        "audit_logs": [_serialize_audit_log(a) for a in audits],
         "webhook_receipts": [
             {
                 "id": w.id,
@@ -2118,19 +2260,7 @@ def list_audit_logs(
     rows = query.order_by(AuditLog.id.desc()).limit(limit).all()
     return {
         "count": len(rows),
-        "audit_logs": [
-            {
-                "id": a.id,
-                "ticket_id": a.ticket_id,
-                "actor": a.actor,
-                "model": a.model,
-                "confidence": a.confidence,
-                "timestamp": a.timestamp.isoformat() if a.timestamp else None,
-                "reasoning": _mask_pii_in_text(a.reasoning),
-                "action_type": a.action_type,
-            }
-            for a in rows
-        ],
+        "audit_logs": [_serialize_audit_log(a) for a in rows],
     }
 
 
@@ -2478,7 +2608,7 @@ def post_ticket_chat_message(
         db.add(
             AuditLog(
                 ticket_id=ticket_id,
-                actor="SECURITY_GUARD",
+                actor=AI_SYSTEM_ACTOR,
                 model="prompt-injection-classifier",
                 confidence=1.0,
                 timestamp=now_eff,
@@ -2509,7 +2639,7 @@ def post_ticket_chat_message(
     db.add(
         AuditLog(
             ticket_id=ticket_id,
-            actor="SAAHAYAK_AI",
+            actor=AI_SYSTEM_ACTOR,
             model=f"{used_model}|{lang}",
             confidence=1.0,
             timestamp=now_eff,
@@ -2752,9 +2882,9 @@ def submit_repair_verification(
     db.add(
         AuditLog(
             ticket_id=ticket_id,
-            actor="REPAIR_VERIFIER",
-            model="anti-spoof-forensics",
-            confidence=1.0,
+            actor=AI_SYSTEM_ACTOR,
+            model=str(report.get("model_used") or "anti-spoof-forensics"),
+            confidence=float(report.get("confidence", 0.9)),
             timestamp=now_eff,
             reasoning=(
                 f"Repair comparison ({report['decision']}): {report['what_changed']} | "
@@ -2922,17 +3052,7 @@ def get_ticket_unified_timeline(
     )
     return {
         "ticket": _serialize_single_grievance(db, grievance, include_pii=is_officer),
-        "audit_timeline": [
-            {
-                "id": a.id,
-                "actor": a.actor,
-                "action_type": a.action_type,
-                "model": a.model,
-                "reasoning": _mask_pii_in_text(a.reasoning),
-                "timestamp": a.timestamp.isoformat() if a.timestamp else None,
-            }
-            for a in audits
-        ],
+        "audit_timeline": [_serialize_audit_log(a) for a in audits],
         "transfer_timeline": [
             {
                 "id": tr.id,

@@ -153,28 +153,46 @@ export default function ObservabilityExplorer({ observability }) {
             {audits.length === 0 ? (
               <EmptyState text="No audit logs recorded yet." />
             ) : (
-              audits.map((a) => (
-                <div
-                  key={a.id}
-                  className="border border-[#dfe3dc] rounded-2xl p-3.5 text-xs space-y-1 bg-[#f7f6f1]"
-                >
-                  <div className="flex flex-wrap items-center justify-between gap-2">
-                    <div className="flex items-center gap-2">
-                      <span className="v-chip">{a.actor}</span>
-                      <span className="font-mono font-bold text-[#0d2429]">
-                        {a.ticket_id}
-                      </span>
+              audits.map((a) => {
+                const actorBadgeClass =
+                  a.actor === "AI_SYSTEM"
+                    ? "bg-[#edf6d4] border-[#cde09b] text-[#0d2429]"
+                    : a.actor === "HUMAN_OFFICER"
+                    ? "bg-[#e7f1fb] border-[#b6d4f4] text-[#0d2429]"
+                    : "bg-white border-[#dfe3dc] text-[#0d2429]";
+                return (
+                  <div
+                    key={a.id}
+                    className="border border-[#dfe3dc] rounded-2xl p-3.5 text-xs space-y-1 bg-[#f7f6f1]"
+                  >
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span
+                          className={`inline-flex items-center rounded-full px-2.5 py-0.5 border font-mono font-bold text-[10px] ${actorBadgeClass}`}
+                        >
+                          {a.actor}
+                        </span>
+                        <span className="font-mono font-bold text-[#0d2429]">
+                          {a.ticket_id || "PRE-TICKET"}
+                        </span>
+                        <span className="font-mono text-[11px] text-[#647478]">
+                          {a.action_type}
+                        </span>
+                      </div>
                       <span className="font-mono text-[11px] text-[#647478]">
-                        {a.action_type}
+                        Model: {a.model || "n/a"} • Conf:{" "}
+                        {a.confidence != null
+                          ? `${Math.round(a.confidence * 100)}%`
+                          : "n/a"}
+                        {a.timestamp
+                          ? ` • ${String(a.timestamp).slice(0, 19).replace("T", " ")}`
+                          : ""}
                       </span>
                     </div>
-                    <span className="font-mono text-[11px] text-[#647478]">
-                      Model: {a.model} • Conf: {((a.confidence || 0) * 100).toFixed(0)}%
-                    </span>
+                    <p className="text-[#0d2429]">{a.reasoning}</p>
                   </div>
-                  <p className="text-[#0d2429]">{a.reasoning}</p>
-                </div>
-              ))
+                );
+              })
             )}
           </div>
         )}

@@ -342,7 +342,8 @@ export default function OfficerQueue({
     const escalationAuditMap = new Map();
     (observability?.audit_logs || []).forEach((a) => {
       if (
-        a.action_type === "PREEMPTIVE_SLA_ESCALATION" &&
+        (a.action_type === "PREEMPTIVE_SLA_ESCALATION" ||
+          a.action_type === "PREEMPTIVE_SLA_SCAN_ALERT") &&
         a.ticket_id &&
         !escalationAuditMap.has(a.ticket_id)
       ) {
@@ -1401,41 +1402,98 @@ export default function OfficerQueue({
                   Click dept to filter queue
                 </span>
               </div>
-              <div className="space-y-2 max-h-56 overflow-y-auto pr-1">
+              <div className="space-y-2 max-h-72 overflow-y-auto pr-1">
                 {bottlenecks.map((b) => (
-                  <button
+                  <div
                     key={b.department_id}
-                    type="button"
-                    onClick={() =>
-                      setDepartmentFilter((prev) =>
-                        prev === b.department_id ? "ALL" : b.department_id
-                      )
-                    }
-                    className={`w-full text-left p-2.5 border text-xs flex items-center justify-between gap-3 transition ${
+                    className={`p-3 border text-xs space-y-2 transition ${
                       departmentFilter === b.department_id
                         ? "border-[#28645b] bg-[#edf0e9]"
-                        : "border-[#dfe3dc] bg-[#f7f6f1] hover:bg-[#edf0e9]"
+                        : "border-[#dfe3dc] bg-[#f7f6f1]"
                     }`}
                   >
-                    <div className="min-w-0">
-                      <div className="font-medium text-[#0d2429] truncate">
-                        <span className="font-mono text-[#28645b]">{b.department_id}</span> • {b.department_name}
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setDepartmentFilter((prev) =>
+                          prev === b.department_id ? "ALL" : b.department_id
+                        )
+                      }
+                      className="w-full text-left flex items-start justify-between gap-3 hover:opacity-85"
+                    >
+                      <div className="min-w-0">
+                        <div className="font-medium text-[#0d2429] truncate">
+                          <span className="font-mono text-[#28645b]">{b.department_id}</span> • {b.department_name}
+                        </div>
+                        <div className="font-mono text-[11px] text-[#647478] mt-0.5 flex flex-wrap gap-x-2.5 gap-y-0.5">
+                          <span>ACTIVE: {b.active_tickets}</span>
+                          <span>OVERDUE: {b.overdue_tickets ?? 0}</span>
+                          <span>REVIEW: {b.human_review_backlog}</span>
+                          <span>L2/L3: {b.escalated_l2_l3 ?? 0}</span>
+                          <span>BLOCKED TASKS: {b.blocked_tasks ?? 0}</span>
+                          <span>AVG AGE: {b.avg_age_hours ?? 0}h</span>
+                        </div>
                       </div>
-                      <div className="font-mono text-[11px] text-[#647478]">
-                        ACTIVE: {b.active_tickets} • REVIEW BACKLOG: {b.human_review_backlog}
-                      </div>
-                    </div>
-                    <span className="v-chip shrink-0">
-                      <span
-                        className={`w-1.5 h-1.5 rounded-full ${
-                          b.at_risk_tickets > 0 ? "bg-[#b45309]" : "bg-[#15803d]"
-                        }`}
-                      />
-                      <span className={b.at_risk_tickets > 0 ? "text-[#0d2429]" : "text-[#15803d]"}>
-                        {b.at_risk_tickets} AT RISK
+                      <span className="v-chip shrink-0">
+                        <span
+                          className={`w-1.5 h-1.5 rounded-full ${
+                            (b.overdue_tickets || 0) > 0
+                              ? "bg-[#b91c1c]"
+                              : b.at_risk_tickets > 0
+                              ? "bg-[#b45309]"
+                              : "bg-[#15803d]"
+                          }`}
+                        />
+                        <span className={b.at_risk_tickets > 0 ? "text-[#0d2429]" : "text-[#15803d]"}>
+                          {b.at_risk_tickets} AT RISK
+                        </span>
                       </span>
-                    </span>
-                  </button>
+                    </button>
+
+                    {(b.top_bottleneck_talukas?.length > 0 || b.top_bottleneck_categories?.length > 0 || b.oldest_ticket_id) && (
+                      <div className="pt-1.5 border-t border-[#dfe3dc]/80 flex flex-wrap items-center gap-1.5 font-mono text-[10px]">
+                        {b.oldest_ticket_id && (
+                          <span className="px-2 py-0.5 bg-white border border-[#dfe3dc] text-[#647478]">
+                            OLDEST: {b.oldest_ticket_id} ({b.oldest_age_hours}h)
+                          </span>
+                        )}
+                        {(b.top_bottleneck_talukas || []).map((tl) => (
+                          <button
+                            key={tl.taluka}
+                            type="button"
+                            onClick={() =>
+                              setTalukaFilter((prev) => (prev === tl.taluka ? "ALL" : tl.taluka))
+                            }
+                            className={`px-2 py-0.5 border transition ${
+                              talukaFilter === tl.taluka
+                                ? "bg-[#28645b] text-white border-[#28645b]"
+                                : "bg-white text-[#0d2429] border-[#dfe3dc] hover:border-[#28645b]"
+                            }`}
+                          >
+                            {tl.taluka}: {tl.count} ({tl.at_risk} risk)
+                          </button>
+                        ))}
+                        {(b.top_bottleneck_categories || []).map((ct) => (
+                          <button
+                            key={ct.category_id}
+                            type="button"
+                            onClick={() =>
+                              setSearchQuery((prev) =>
+                                prev === ct.category_id ? "" : ct.category_id
+                              )
+                            }
+                            className={`px-2 py-0.5 border transition ${
+                              searchQuery === ct.category_id
+                                ? "bg-[#0d2429] text-white border-[#0d2429]"
+                                : "bg-white text-[#28645b] border-[#dfe3dc] hover:border-[#28645b]"
+                            }`}
+                          >
+                            {ct.category_id}: {ct.count}
+                          </button>
+                        ))}
+                      </div>
+                    )}
+                  </div>
                 ))}
               </div>
             </div>
@@ -2506,13 +2564,19 @@ export default function OfficerQueue({
                   {drawerTimeline.audit_timeline.map((ev) => (
                     <div
                       key={ev.id}
-                      className="p-2.5 bg-white border border-[#dfe3dc] space-y-0.5"
+                      className="p-2.5 bg-white border border-[#dfe3dc] space-y-1"
                     >
-                      <div className="flex items-center justify-between font-mono text-[10px]">
-                        <span className="text-[#28645b]">{ev.action_type}</span>
+                      <div className="flex flex-wrap items-center justify-between gap-1 font-mono text-[10px]">
+                        <span className="font-bold text-[#28645b]">{ev.action_type}</span>
                         <span className="text-[#647478]">
-                          {ev.actor} • {String(ev.timestamp || "").slice(0, 19).replace("T", " ")}
+                          <strong className="text-[#0d2429]">{ev.actor}</strong>
+                          {" • "}
+                          {String(ev.timestamp || "").slice(0, 19).replace("T", " ")}
                         </span>
+                      </div>
+                      <div className="font-mono text-[10px] text-[#647478]">
+                        Model: {ev.model || "n/a"} • Conf:{" "}
+                        {ev.confidence != null ? `${Math.round(ev.confidence * 100)}%` : "n/a"}
                       </div>
                       <p className="text-[11px] text-[#0d2429]">{ev.reasoning}</p>
                     </div>

@@ -273,6 +273,8 @@ def verify_repair_evidence(
                 "suspicious": suspicious,
                 "uncertain": uncertain,
                 "decision": "HUMAN_REVIEW_REQUIRED",
+                "model_used": "before-after-policy-check",
+                "confidence": 1.0,
             }
         matched.append(f"Officer field note provided under policy mode '{evidence_mode}'.")
         uncertain.append("No after photo supplied; human oversight relies on officer work note.")
@@ -286,6 +288,8 @@ def verify_repair_evidence(
             "suspicious": suspicious,
             "uncertain": uncertain,
             "decision": "OFFICER_NOTE_RECORDED",
+            "model_used": "officer-note-policy",
+            "confidence": 0.78,
         }
 
     try:
@@ -303,6 +307,8 @@ def verify_repair_evidence(
             "suspicious": suspicious,
             "uncertain": uncertain,
             "decision": "HUMAN_REVIEW_REQUIRED",
+            "model_used": "anti-spoof-forensics",
+            "confidence": 1.0,
         }
 
     if after_sig["width"] < 64 or after_sig["height"] < 64 or after_sig["stddev_max"] < 4.5:
@@ -405,6 +411,7 @@ def verify_repair_evidence(
     # Gemini Vision Pairwise Comparison (optional when key present)
     what_changed = officer_note.strip() or "Visual repair assessment completed."
     ai_plausible = True
+    vision_model = "anti-spoof-forensics"
     if get_gemini_api_keys(purpose="vision"):
         try:
             prompt = (
@@ -424,13 +431,15 @@ def verify_repair_evidence(
                 contents.append(types.Part.from_bytes(data=_decode_image_bytes(before_image_base64), mime_type=before_mime_type or "image/jpeg"))
             contents.append(types.Part.from_bytes(data=after_bytes, mime_type=after_mime_type or "image/jpeg"))
 
-            parsed, _ = run_gemini_structured(
+            parsed, candidate_model = run_gemini_structured(
                 contents=contents,
                 schema_cls=RepairComparisonSchema,
                 purpose="vision",
                 temperature=0.05,
             )
             if parsed is not None:
+                if candidate_model:
+                    vision_model = f"{candidate_model}+anti-spoof-forensics"
                 what_changed = parsed.what_changed or what_changed
                 ai_plausible = bool(parsed.repair_plausible and parsed.same_scene_and_location)
                 matched.extend([x for x in parsed.matched_points if x not in matched])
@@ -445,6 +454,15 @@ def verify_repair_evidence(
     register_photo_fingerprint(db, ticket_id=ticket.ticket_id, role="after", image_base64=after_image_base64)
 
     needs_human_review = bool(suspicious) or (not ai_plausible) or (evidence_mode == "before_after" and bool(uncertain))
+    if suspicious or not ai_plausible:
+        ver_confidence = 0.94
+    elif uncertain:
+        ver_confidence = 0.68
+    elif "+" in vision_model:
+        ver_confidence = 0.92
+    else:
+        ver_confidence = 0.85
+
     return {
         "evidence_mode": evidence_mode,
         "plausible_repair": bool(ai_plausible and not suspicious),
@@ -455,4 +473,6 @@ def verify_repair_evidence(
         "suspicious": suspicious,
         "uncertain": uncertain,
         "decision": "HUMAN_REVIEW_REQUIRED" if needs_human_review else "PLAUSIBLE_FOR_OFFICER_SIGNOFF",
+        "model_used": vision_model,
+        "confidence": ver_confidence,
     }

@@ -10,11 +10,20 @@ import numpy as np
 from sqlalchemy.orm import Session
 
 from app.agents.base import AgentSpec, BaseAgent
+from app.clock import get_effective_now
 from app.database import Grievance, IncidentCluster
 
 DUPLICATE_SIMILARITY_THRESHOLD = 0.82
 DUPLICATE_WINDOW_HOURS = 72
-OPEN_STATUSES = {"Submitted", "In Progress", "Human Review Required", "Reopened", "DISPUTED_REOPENED", "OPEN"}
+OPEN_STATUSES = {
+    "Submitted",
+    "In Progress",
+    "Approved",
+    "Human Review Required",
+    "Reopened",
+    "DISPUTED_REOPENED",
+    "OPEN",
+}
 
 
 def _compute_holistic_priority(urgency: str, ticket_count: int) -> float:
@@ -63,9 +72,8 @@ def cluster_duplicate(
     if norm > 0:
         query_vec = query_vec / norm
 
-    cutoff = datetime.now(timezone.utc).replace(tzinfo=None) - timedelta(
-        hours=DUPLICATE_WINDOW_HOURS
-    )
+    eff_now = get_effective_now(db)
+    cutoff = _as_naive_utc(eff_now) - timedelta(hours=DUPLICATE_WINDOW_HOURS)
     normalized_taluka = (taluka or "").strip().lower()
 
     candidates_query = db.query(Grievance).filter(Grievance.status.in_(OPEN_STATUSES))
@@ -73,14 +81,15 @@ def cluster_duplicate(
         candidates_query = candidates_query.filter(Grievance.category_id == category_id)
 
     candidates: list[Grievance] = []
-    for ticket in candidates_query.all():
-        created = _as_naive_utc(ticket.created_at)
-        if created < cutoff:
-            continue
-        ticket_taluka = (ticket.taluka or "").strip().lower()
-        if normalized_taluka and ticket_taluka != normalized_taluka:
-            continue
-        candidates.append(ticket)
+    if normalized_taluka:
+        for ticket in candidates_query.all():
+            created = _as_naive_utc(ticket.created_at)
+            if created < cutoff:
+                continue
+            ticket_taluka = (ticket.taluka or "").strip().lower()
+            if ticket_taluka != normalized_taluka:
+                continue
+            candidates.append(ticket)
 
     best_ticket: Grievance | None = None
     best_similarity = 0.0
@@ -115,7 +124,7 @@ def cluster_duplicate(
             )
 
         if cluster is None:
-            new_inc_id = f"INC-{datetime.now(timezone.utc).strftime('%Y%m%d')}-{uuid.uuid4().hex[:6].upper()}"
+            new_inc_id = f"INC-{eff_now.strftime('%Y%m%d')}-{uuid.uuid4().hex[:6].upper()}"
             cluster = IncidentCluster(
                 incident_id=new_inc_id,
                 root_summary=summary or best_ticket.description or best_ticket.raw_input,
@@ -144,7 +153,7 @@ def cluster_duplicate(
             "root_summary": cluster.root_summary,
         }
 
-    new_inc_id = f"INC-{datetime.now(timezone.utc).strftime('%Y%m%d')}-{uuid.uuid4().hex[:6].upper()}"
+    new_inc_id = f"INC-{eff_now.strftime('%Y%m%d')}-{uuid.uuid4().hex[:6].upper()}"
     priority_score = _compute_holistic_priority(urgency, 1)
     cluster = IncidentCluster(
         incident_id=new_inc_id,
