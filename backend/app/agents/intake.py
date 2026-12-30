@@ -643,9 +643,13 @@ CATEGORY_KEYWORD_RULES: list[tuple[str, str, list[str]]] = [
         [
             "women safety",
             "woman safety",
+            "women harassment",
+            "woman harassed",
+            "harassed",
             "harassment",
             "stalking",
             "molest",
+            "molestation",
             "eve teasing",
             "unsafe for women",
             "mahila",
@@ -681,10 +685,18 @@ CATEGORY_KEYWORD_RULES: list[tuple[str, str, list[str]]] = [
             "exposed wire",
             "live wire",
             "hanging wire",
+            "electric wire",
+            "electrical wire",
+            "wires fallen",
+            "fallen wire",
             "electrical hazard",
             "electric shock",
             "short circuit",
             "sparking wire",
+            "sparks",
+            "sparking",
+            "transformer spark",
+            "high tension wire",
             "current",
             "खुला तार",
             "तांबेचा तार",
@@ -700,6 +712,9 @@ CATEGORY_KEYWORD_RULES: list[tuple[str, str, list[str]]] = [
         [
             "public safety threat",
             "immediate threat",
+            "car accident",
+            "road accident",
+            "accident",
             "bribe",
             "bribery",
             "extortion",
@@ -785,7 +800,12 @@ CATEGORY_KEYWORD_RULES: list[tuple[str, str, list[str]]] = [
             "contaminated water",
             "water quality",
             "smell in water",
+            "water smells",
+            "smells bad",
             "muddy water",
+            "muddy",
+            "contaminated",
+            "foul water",
             "unusual colour",
             "विचित्र वास",
             "वासाचे पाणी",
@@ -894,9 +914,14 @@ CATEGORY_KEYWORD_RULES: list[tuple[str, str, list[str]]] = [
         "MEDIUM",
         [
             "streetlight",
+            "streetlights",
             "street light",
+            "street lights",
+            "traffic signal",
+            "traffic light",
             "lamp post",
             "light not working",
+            "lights not working",
             "dark street",
             "स्ट्रीट लाइट",
             "पथदिवे",
@@ -1136,9 +1161,12 @@ def _greeting_reply_for_language(language: str) -> str:
 
 def _keyword_matches(kw: str, text: str, lowered: str) -> bool:
     # Guard short non-ASCII tokens (e.g. "पूर" meaning flood) against matching inside town suffixes ("अर्धापूर")
-    if not kw.isascii() and " " not in kw and len(kw) <= 4:
-        return bool(re.search(rf"(?:^|[\s,।.!?]){re.escape(kw)}(?:$|[\s,।.!?])", text))
-    return kw in lowered
+    if not kw.isascii():
+        if " " not in kw and len(kw) <= 4:
+            return bool(re.search(rf"(?:^|[\s,।.!?]){re.escape(kw)}(?:$|[\s,।.!?])", text))
+        return kw in lowered
+    # Enforce ASCII word boundaries so e.g. "park" never matches inside "sparks"
+    return bool(re.search(rf"(?<![a-z0-9]){re.escape(kw)}(?![a-z0-9])", lowered))
 
 
 def _build_non_complaint_response(draft: IntakeDraft, model_used: str) -> dict[str, Any]:
@@ -2861,12 +2889,48 @@ def _deterministic_fallback(
     matched_cat_id = "C028"
     confidence = 0.58
 
-    for cat_id, _default_urg, keywords in CATEGORY_KEYWORD_RULES:
-        hits = sum(1 for kw in keywords if _keyword_matches(kw, text, lowered))
-        if hits > 0 and cat_id in cat_map:
+    safety_bonus_cats = {"C017", "C018", "C010", "C026", "C027", "C030"}
+    best_score = 0.0
+    best_hits = 0
+
+    for idx_rule, (cat_id, _default_urg, keywords) in enumerate(CATEGORY_KEYWORD_RULES):
+        if cat_id not in cat_map:
+            continue
+        matched_kws = [kw for kw in keywords if _keyword_matches(kw, text, lowered)]
+        if not matched_kws:
+            continue
+        # Score by phrase specificity + hit count + safety precedence over incidental venue words
+        phrase_weight = sum(2.0 if " " in kw else 1.2 for kw in matched_kws)
+        safety_bonus = 2.5 if cat_id in safety_bonus_cats else 0.0
+        tie_breaker = (len(CATEGORY_KEYWORD_RULES) - idx_rule) * 0.001
+        total_score = phrase_weight + safety_bonus + tie_breaker
+        if total_score > best_score:
+            best_score = total_score
             matched_cat_id = cat_id
-            confidence = 0.89 if (hits >= 2 or location or taluka) else 0.86
-            break
+            best_hits = len(matched_kws)
+
+    # Dynamic CategoryMaster fallback for any active categories outside fixed rules (e.g. C031-C060)
+    if matched_cat_id == "C028" or best_score < 1.5:
+        stop_words = {"and", "or", "the", "of", "for", "in", "issue", "issues", "service", "services", "general", "review", "department", "public", "civic", "facility", "delay"}
+        text_tokens = set(re.findall(r"[a-z]{3,}", lowered))
+        for c in categories:
+            if c.category_id == "C028":
+                continue
+            c_tokens = {
+                tok
+                for tok in re.findall(r"[a-z]{3,}", f"{c.category} {c.subcategory}".lower())
+                if tok not in stop_words
+            }
+            overlap = c_tokens & text_tokens
+            if len(overlap) >= 2:
+                dyn_score = len(overlap) * 1.1 + (2.0 if (c.sensitive or c.category_id in safety_bonus_cats) else 0.0)
+                if dyn_score > best_score:
+                    best_score = dyn_score
+                    matched_cat_id = c.category_id
+                    best_hits = len(overlap)
+
+    if matched_cat_id != "C028" or best_hits > 0:
+        confidence = 0.89 if (best_hits >= 2 or location or taluka) else 0.86
 
     matched_urgency = resolve_dataset_priority(db, matched_cat_id, cat_map)
 

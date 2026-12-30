@@ -17,7 +17,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
-from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request
+from fastapi import BackgroundTasks, Depends, FastAPI, Header, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
@@ -236,6 +236,7 @@ class GrievanceConfirmRequest(BaseModel):
     idempotency_key: str | None = None
     draft_id: str | None = None
     draft_token: str | None = None
+    async_pipeline: bool = False
 
 
 class FollowUpAnswersRequest(BaseModel):
@@ -1518,11 +1519,179 @@ def _resolve_verified_confidence(
     return min(client_conf, 0.79), None
 
 
+def _evaluate_submission_image(
+    *,
+    db: Session,
+    category_id: str,
+    description: str,
+    raw_input: str,
+    image_base64: str | None,
+    image_mime_type: str | None,
+) -> tuple[dict[str, Any] | None, str | None]:
+    """Run advisory vision check on submission photo or flag omitted mandatory evidence."""
+    img_verification: dict[str, Any] | None = None
+    image_advisory_note: str | None = None
+    if image_base64:
+        img_verification = verify_grievance_image(
+            db=db,
+            category_id=category_id,
+            description=description or raw_input,
+            image_base64=image_base64,
+            image_mime_type=image_mime_type,
+        )
+        if not img_verification["verified"]:
+            if img_verification.get("is_ai_generated"):
+                image_advisory_note = (
+                    "AI image forensics flagged synthetic/AI-generated cues (advisory only; routed to Human Review)"
+                )
+            elif img_verification.get("has_watermark_or_stock"):
+                image_advisory_note = (
+                    "Stock/watermarked image cues detected (advisory only; routed to Human Review)"
+                )
+            else:
+                image_advisory_note = (
+                    "AI image assessment flagged uncertainty/mismatch (recommendation only, never auto-rejected)"
+                )
+    elif category_requires_image(category_id):
+        image_advisory_note = (
+            "Physical evidence photo omitted (advisory recommendation only; requires field/human verification)"
+        )
+    return img_verification, image_advisory_note
+
+
+def _attach_submission_artifacts(
+    *,
+    db: Session,
+    ticket: Grievance,
+    attachments: list[AttachmentMeta],
+    img_verification: dict[str, Any] | None,
+    eff_now: datetime,
+    draft_id: str | None,
+) -> None:
+    """Attach verification logs, attachment metadata, draft completion, and multi-dept tasks."""
+    attachment_records = [a.model_dump() for a in attachments]
+    if img_verification is not None:
+        db.add(
+            build_audit_log(
+                ticket_id=ticket.ticket_id,
+                actor=AI_SYSTEM_ACTOR,
+                model=str(img_verification.get("model_used") or "structural-validator"),
+                confidence=float(img_verification.get("confidence") or 0.0),
+                timestamp=eff_now,
+                reasoning=(
+                    f"Submission photo verification (verified={img_verification.get('verified')}, "
+                    f"real={img_verification.get('is_real_photo')}, match={img_verification.get('matches_complaint')}): "
+                    f"{img_verification.get('detected_subject')} — {img_verification.get('reason')}"
+                ),
+                action_type="INTAKE_IMAGE_VERIFIED",
+            )
+        )
+        attachment_records.append(
+            {
+                "name": "photo_verification",
+                "type": "image/verification",
+                "size": 0,
+                "note": (
+                    f"{'ADVISORY MATCH' if img_verification['verified'] else 'ADVISORY FLAG (HUMAN REVIEW)'}: "
+                    f"{img_verification['detected_subject']} ({img_verification['confidence']:.0%})"
+                ),
+            }
+        )
+
+    if attachment_records:
+        ticket.attachments_json = json.dumps(attachment_records, ensure_ascii=False)
+
+    if draft_id:
+        draft_row = db.query(IntakeDraftSession).filter(IntakeDraftSession.draft_id == draft_id).first()
+        if draft_row:
+            draft_row.status = "SUBMITTED"
+            draft_row.updated_at = eff_now
+
+    _auto_link_multi_department_tasks(db, ticket)
+
+
+def _run_background_submission_pipeline(
+    *,
+    ticket_id: str,
+    payload_dict: dict[str, Any],
+    combined_contact: str | None,
+    combined_location: str,
+    effective_confidence: float,
+    effective_urgency: str,
+    draft_advisory_note: str | None,
+) -> None:
+    """Execute the full 6-agent pipeline asynchronously after instant citizen ticket creation."""
+    db = SessionLocal()
+    try:
+        grievance = db.query(Grievance).filter(Grievance.ticket_id == ticket_id).first()
+        if grievance is None:
+            return
+
+        payload = GrievanceConfirmRequest(**payload_dict)
+        eff_now = get_effective_now(db)
+        img_verification, image_advisory_note = _evaluate_submission_image(
+            db=db,
+            category_id=payload.category_id,
+            description=payload.description,
+            raw_input=payload.raw_input,
+            image_base64=payload.image_base64,
+            image_mime_type=payload.image_mime_type,
+        )
+        result = run_grievance_pipeline(
+            db=db,
+            ticket_id=ticket_id,
+            citizen_name=payload.citizen_name,
+            citizen_contact=combined_contact,
+            raw_input=payload.raw_input,
+            language=payload.language,
+            description=payload.description,
+            location=combined_location,
+            taluka=payload.taluka,
+            category_id=payload.category_id,
+            urgency=effective_urgency,
+            sentiment=payload.sentiment,
+            confidence=effective_confidence,
+            model_used=payload.model_used,
+            citizen_email=payload.citizen_email,
+            citizen_phone=payload.citizen_phone,
+            image_advisory_note=image_advisory_note,
+            answers_json=payload.answers_json,
+            idempotency_key=(payload.idempotency_key or "").strip() or None,
+            image_base64=payload.image_base64,
+            draft_advisory_note=draft_advisory_note,
+            existing_grievance=grievance,
+        )
+        _attach_submission_artifacts(
+            db=db,
+            ticket=result["ticket"],
+            attachments=payload.attachments,
+            img_verification=img_verification,
+            eff_now=eff_now,
+            draft_id=payload.draft_id,
+        )
+        db.commit()
+    except Exception as exc:
+        db.rollback()
+        try:
+            g = db.query(Grievance).filter(Grievance.ticket_id == ticket_id).first()
+            if g is not None:
+                g.status = "Human Review Required"
+                g.review_required = True
+                g.policy_gate_reason = f"Background pipeline encountered an error ({str(exc)[:180]}); routed safely to Human Review."
+                db.commit()
+        except Exception:
+            db.rollback()
+    finally:
+        db.close()
+
+
 @app.post("/api/grievances/confirm")
 def confirm_grievance(
-    payload: GrievanceConfirmRequest, db: Session = Depends(get_db)
+    payload: GrievanceConfirmRequest,
+    background_tasks: BackgroundTasks,
+    db: Session = Depends(get_db),
 ) -> dict[str, Any]:
-    """Execute the full agent pipeline after citizen confirmation with idempotent offline retry safety."""
+    """Execute the full agent pipeline (sync for API callers or background-queued for instant citizen UX)."""
     idem_key = (payload.idempotency_key or "").strip()
     if idem_key:
         existing_ticket = db.query(Grievance).filter(Grievance.idempotency_key == idem_key).first()
@@ -1563,34 +1732,6 @@ def confirm_grievance(
             else payload.urgency
         )
 
-    img_verification: dict[str, Any] | None = None
-    image_advisory_note: str | None = None
-    if payload.image_base64:
-        img_verification = verify_grievance_image(
-            db=db,
-            category_id=payload.category_id,
-            description=payload.description or payload.raw_input,
-            image_base64=payload.image_base64,
-            image_mime_type=payload.image_mime_type,
-        )
-        if not img_verification["verified"]:
-            if img_verification.get("is_ai_generated"):
-                image_advisory_note = (
-                    "AI image forensics flagged synthetic/AI-generated cues (advisory only; routed to Human Review)"
-                )
-            elif img_verification.get("has_watermark_or_stock"):
-                image_advisory_note = (
-                    "Stock/watermarked image cues detected (advisory only; routed to Human Review)"
-                )
-            else:
-                image_advisory_note = (
-                    "AI image assessment flagged uncertainty/mismatch (recommendation only, never auto-rejected)"
-                )
-    elif category_requires_image(payload.category_id):
-        image_advisory_note = (
-            "Physical evidence photo omitted (advisory recommendation only; requires field/human verification)"
-        )
-
     eff_now = get_effective_now(db)
     ticket_id = f"GRV-LIVE-{eff_now.strftime('%Y%m%d')}-{uuid.uuid4().hex[:6].upper()}"
 
@@ -1607,6 +1748,89 @@ def confirm_grievance(
         combined_location = (
             f"{clean_loc} (Landmark: {clean_landmark})" if clean_loc else clean_landmark
         )
+
+    if payload.async_pipeline:
+        cat_row = (
+            db.query(CategoryMaster)
+            .filter(
+                CategoryMaster.category_id == (payload.category_id or "").strip(),
+                CategoryMaster.active_in_version.isnot(False),
+            )
+            .first()
+        )
+        dept_id = cat_row.responsible_department_id if cat_row else "D020"
+        dept_row = db.query(Department).filter(Department.department_id == dept_id).first()
+        initial_review = bool(
+            (cat_row and (cat_row.sensitive or cat_row.identity_hiding))
+            or effective_confidence < 0.85
+            or payload.image_base64
+            or draft_advisory_note
+        )
+        grievance = Grievance(
+            ticket_id=ticket_id,
+            citizen_name=payload.citizen_name,
+            citizen_contact=combined_contact,
+            raw_input=payload.raw_input,
+            language=payload.language,
+            description=payload.description,
+            location=combined_location,
+            taluka=payload.taluka,
+            category_id=cat_row.category_id if cat_row else payload.category_id,
+            department_id=dept_id,
+            assignee=(cat_row.default_assignee if cat_row and cat_row.default_assignee else "District Duty Officer (Demo)"),
+            urgency=effective_urgency,
+            sentiment=payload.sentiment,
+            confidence=effective_confidence,
+            status="Human Review Required" if initial_review else "Submitted",
+            policy_gate_reason="Background AI verification, RAG precedent retrieval, clustering, SLA prediction, and notifications running.",
+            sla_deadline=(eff_now + timedelta(days=int(cat_row.sla_days if cat_row else 3))).isoformat(),
+            escalation_hours="24|12",
+            escalation_level=1,
+            review_required=initial_review,
+            idempotency_key=idem_key or None,
+            attachments_json=json.dumps([a.model_dump() for a in payload.attachments], ensure_ascii=False) if payload.attachments else None,
+            last_citizen_reply_at=eff_now,
+            created_at=eff_now,
+        )
+        db.add(grievance)
+        if payload.draft_id:
+            draft_row = db.query(IntakeDraftSession).filter(IntakeDraftSession.draft_id == payload.draft_id).first()
+            if draft_row:
+                draft_row.status = "SUBMITTED"
+                draft_row.updated_at = eff_now
+        db.commit()
+        db.refresh(grievance)
+
+        background_tasks.add_task(
+            _run_background_submission_pipeline,
+            ticket_id=ticket_id,
+            payload_dict=payload.model_dump(),
+            combined_contact=combined_contact,
+            combined_location=combined_location,
+            effective_confidence=effective_confidence,
+            effective_urgency=effective_urgency,
+            draft_advisory_note=draft_advisory_note,
+        )
+
+        cat_map = {cat_row.category_id: cat_row} if cat_row else {}
+        dept_map = {dept_row.department_id: dept_row} if dept_row else {}
+        serialized_ticket = _serialize_grievance(grievance, cat_map, dept_map, {}, include_pii=True)
+        return {
+            "ticket": serialized_ticket,
+            "replayed": False,
+            "background_processing": True,
+            "idempotency_key": idem_key or None,
+            "message": f"Ticket {ticket_id} submitted immediately; AI analysis, clustering, SLA forecasting, and notifications are completing in the background.",
+        }
+
+    img_verification, image_advisory_note = _evaluate_submission_image(
+        db=db,
+        category_id=payload.category_id,
+        description=payload.description,
+        raw_input=payload.raw_input,
+        image_base64=payload.image_base64,
+        image_mime_type=payload.image_mime_type,
+    )
 
     result = run_grievance_pipeline(
         db=db,
@@ -1632,47 +1856,14 @@ def confirm_grievance(
         draft_advisory_note=draft_advisory_note,
     )
 
-    attachment_records = [a.model_dump() for a in payload.attachments]
-    if img_verification is not None:
-        db.add(
-            build_audit_log(
-                ticket_id=result["ticket"].ticket_id,
-                actor=AI_SYSTEM_ACTOR,
-                model=str(img_verification.get("model_used") or "structural-validator"),
-                confidence=float(img_verification.get("confidence") or 0.0),
-                timestamp=eff_now,
-                reasoning=(
-                    f"Submission photo verification (verified={img_verification.get('verified')}, "
-                    f"real={img_verification.get('is_real_photo')}, match={img_verification.get('matches_complaint')}): "
-                    f"{img_verification.get('detected_subject')} — {img_verification.get('reason')}"
-                ),
-                action_type="INTAKE_IMAGE_VERIFIED",
-            )
-        )
-        attachment_records.append(
-            {
-                "name": "photo_verification",
-                "type": "image/verification",
-                "size": 0,
-                "note": (
-                    f"{'ADVISORY MATCH' if img_verification['verified'] else 'ADVISORY FLAG (HUMAN REVIEW)'}: "
-                    f"{img_verification['detected_subject']} ({img_verification['confidence']:.0%})"
-                ),
-            }
-        )
-
-    if attachment_records:
-        result["ticket"].attachments_json = json.dumps(
-            attachment_records, ensure_ascii=False
-        )
-
-    if payload.draft_id:
-        draft_row = db.query(IntakeDraftSession).filter(IntakeDraftSession.draft_id == payload.draft_id).first()
-        if draft_row:
-            draft_row.status = "SUBMITTED"
-            draft_row.updated_at = eff_now
-
-    _auto_link_multi_department_tasks(db, result["ticket"])
+    _attach_submission_artifacts(
+        db=db,
+        ticket=result["ticket"],
+        attachments=payload.attachments,
+        img_verification=img_verification,
+        eff_now=eff_now,
+        draft_id=payload.draft_id,
+    )
 
     db.commit()
     db.refresh(result["ticket"])

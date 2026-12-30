@@ -1266,6 +1266,35 @@ export default function CitizenPortal({
   }, [grievances, selectedTicket?.ticket_id, loadTicketChat]);
 
   useEffect(() => {
+    const tid = lastSubmittedResult?.ticket?.ticket_id;
+    if (!tid) return;
+    const fresh = grievances.find((g) => g.ticket_id === tid);
+    if (!fresh) return;
+    setLastSubmittedResult((prev) => {
+      if (!prev || prev.ticket?.ticket_id !== tid) return prev;
+      const cur = prev.ticket || {};
+      const changed =
+        fresh.incident_id !== cur.incident_id ||
+        fresh.status !== cur.status ||
+        fresh.policy_gate_reason !== cur.policy_gate_reason ||
+        fresh.sla_deadline !== cur.sla_deadline ||
+        (fresh.tasks?.length || 0) !== (cur.tasks?.length || 0);
+      if (!changed) return prev;
+      return {
+        ...prev,
+        background_processing: prev.background_processing && !fresh.incident_id,
+        ticket: {
+          ...cur,
+          ...fresh,
+          citizen_name: cur.citizen_name || fresh.citizen_name,
+          citizen_contact: cur.citizen_contact || fresh.citizen_contact,
+          location: cur.location || fresh.location,
+        },
+      };
+    });
+  }, [grievances, lastSubmittedResult?.ticket?.ticket_id]);
+
+  useEffect(() => {
     const tid = selectedTicket?.ticket_id;
     if (!tid) return undefined;
     const syncSelected = () => {
@@ -2569,11 +2598,17 @@ export default function CitizenPortal({
     const confirmLang = res.ticket?.language || "en";
     const confirmMsg = viaRetry
       ? `Queued submission synced cleanly as ${res.ticket.ticket_id} (replayed=${Boolean(res.replayed)}; zero duplicates created).`
-      : confirmLang === "mr"
-        ? `तुमची तक्रार ${res.ticket.ticket_id} यशस्वीरित्या नोंदवली गेली आहे. तुम्हाला Email आणि SMS द्वारे पुष्टी पाठवली आहे आणि लवकरच पुढील अपडेट्स मिळतील.`
-        : confirmLang === "hi"
-          ? `आपकी शिकायत ${res.ticket.ticket_id} सफलतापूर्वक दर्ज हो गई है। आपको Email और SMS के माध्यम से पुष्टि भेज दी गई है और जल्द ही आगे के अपडेट मिलेंगे।`
-          : `Ticket ${res.ticket.ticket_id} has been submitted! Email & SMS confirmations have been sent, and you will receive updates as soon as possible.`;
+      : res?.background_processing
+        ? confirmLang === "mr"
+          ? `तुमची तक्रार ${res.ticket.ticket_id} त्वरित नोंदवली आहे! पार्श्वभूमीत AI पडताळणी, संबंधित गट तपासणी, SLA अंदाज आणि Email/SMS पुष्टी सुरू आहे.`
+          : confirmLang === "hi"
+            ? `आपकी शिकायत ${res.ticket.ticket_id} तुरंत दर्ज हो गई है! बैकग्राउंड में AI सत्यापन, डुप्लिकेट क्लस्टरिंग, SLA आकलन और Email/SMS पुष्टि चल रही है।`
+            : `Ticket ${res.ticket.ticket_id} submitted! AI verification, duplicate clustering, SLA forecasting & Email/SMS confirmations are running in the background.`
+        : confirmLang === "mr"
+          ? `तुमची तक्रार ${res.ticket.ticket_id} यशस्वीरित्या नोंदवली गेली आहे. तुम्हाला Email आणि SMS द्वारे पुष्टी पाठवली आहे आणि लवकरच पुढील अपडेट्स मिळतील.`
+          : confirmLang === "hi"
+            ? `आपकी शिकायत ${res.ticket.ticket_id} सफलतापूर्वक दर्ज हो गई है। आपको Email और SMS के माध्यम से पुष्टि भेज दी गई है और जल्द ही आगे के अपडेट मिलेंगे।`
+            : `Ticket ${res.ticket.ticket_id} has been submitted! Email & SMS confirmations have been sent, and you will receive updates as soon as possible.`;
     const msgIdx = messages.length;
     setMessages((prev) => [
       ...prev,
@@ -2588,6 +2623,14 @@ export default function CitizenPortal({
     }
     // Refresh background lists without blocking the submit button / confirmation completion
     Promise.all([onDataChanged(), loadSavedDrafts()]).catch(() => {});
+    if (res?.background_processing) {
+      setTimeout(() => {
+        onDataChanged().catch(() => {});
+      }, 3500);
+      setTimeout(() => {
+        onDataChanged().catch(() => {});
+      }, 8500);
+    }
   };
 
   const handleConfirmSubmit = async () => {
@@ -2643,6 +2686,7 @@ export default function CitizenPortal({
       idempotency_key: makeIdempotencyKey(),
       draft_id: activeDraftId || undefined,
       draft_token: draft.draft_token || undefined,
+      async_pipeline: true,
     };
 
     if (offlineSimulated || (typeof navigator !== "undefined" && navigator.onLine === false)) {
@@ -4532,8 +4576,9 @@ function TicketSummaryCard({
         <span className="v-chip">
           <Layers className="w-3 h-3 text-[#28645b]" />
           <span>
-            {ticket.incident_id} ({ticket.incident_ticket_count} ticket
-            {ticket.incident_ticket_count === 1 ? "" : "s"})
+            {ticket.incident_id
+              ? `${ticket.incident_id} (${ticket.incident_ticket_count} ticket${ticket.incident_ticket_count === 1 ? "" : "s"})`
+              : "Syncing AI Cluster & RAG in background..."}
           </span>
         </span>
         {ticket.identity_hiding && (

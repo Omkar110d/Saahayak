@@ -300,6 +300,7 @@ def _step_duplicate_clustering(
     summary: str,
     location: str | None = None,
     precomputed_embedding: Any | None = None,
+    exclude_ticket_id: str | None = None,
 ) -> dict[str, Any]:
     embedding = precomputed_embedding if precomputed_embedding is not None else encode_text(query_text)
     embedding_json = cache_text_embedding(query_text, embedding)
@@ -311,6 +312,7 @@ def _step_duplicate_clustering(
         urgency=urgency,
         summary=summary,
         location=location,
+        exclude_ticket_id=exclude_ticket_id,
     )
     _update_langfuse_span(
         input_data={
@@ -792,6 +794,7 @@ def run_grievance_pipeline(
     idempotency_key: str | None = None,
     image_base64: str | None = None,
     draft_advisory_note: str | None = None,
+    existing_grievance: Grievance | None = None,
 ) -> dict[str, Any]:
     """
     Orchestrate the full pipeline with structured Chain-of-Thought Langfuse spans:
@@ -929,6 +932,7 @@ def run_grievance_pipeline(
             urgency=urgency,
             summary=safe_desc or safe_raw,
             precomputed_embedding=shared_embedding,
+            exclude_ticket_id=ticket_id if existing_grievance is not None else None,
         )
         embedding_json_val = cluster_info.pop("_embedding_json", None)
     buffered_spans.append((
@@ -1030,33 +1034,52 @@ def run_grievance_pipeline(
         t4["ms"],
     ))
 
-    # Create and flush Grievance BEFORE writing AgentTrace rows with ticket_id FK
-    grievance = Grievance(
-        ticket_id=ticket_id,
-        citizen_name=citizen_name,
-        citizen_contact=citizen_contact,
-        raw_input=raw_input,
-        language=language,
-        description=description,
-        location=location,
-        taluka=taluka,
-        category_id=category_id,
-        urgency=urgency,
-        sentiment=sentiment,
-        confidence=confidence,
-        policy_version=eff_policy["version_id"],
-        answers_json=json.dumps(ans_validation["answers"], ensure_ascii=False),
-        missing_fields_json=json.dumps(ans_validation["missing_fields"], ensure_ascii=False),
-        evidence_mode=eff_policy["evidence_mode"],
-        escalation_hours=eff_policy["escalation_hours"],
-        review_required=bool(eff_policy["review_required"] or policy_decision.requires_human_review),
-        idempotency_key=(idempotency_key or "").strip() or None,
-        security_flags_json=json.dumps(security_flags, ensure_ascii=False) if security_flags else None,
-        embedding_json=embedding_json_val,
-        last_citizen_reply_at=now,
-        created_at=now,
-    )
-    db.add(grievance)
+    # Reuse pre-persisted Grievance when running in background, else create and flush
+    if existing_grievance is not None:
+        grievance = existing_grievance
+        grievance.category_id = category_id
+        grievance.urgency = urgency
+        grievance.sentiment = sentiment
+        grievance.confidence = confidence
+        grievance.policy_version = eff_policy["version_id"]
+        grievance.answers_json = json.dumps(ans_validation["answers"], ensure_ascii=False)
+        grievance.missing_fields_json = json.dumps(ans_validation["missing_fields"], ensure_ascii=False)
+        grievance.evidence_mode = eff_policy["evidence_mode"]
+        grievance.escalation_hours = eff_policy["escalation_hours"]
+        grievance.review_required = bool(eff_policy["review_required"] or policy_decision.requires_human_review)
+        grievance.security_flags_json = json.dumps(security_flags, ensure_ascii=False) if security_flags else None
+        grievance.embedding_json = embedding_json_val
+        if not grievance.last_citizen_reply_at:
+            grievance.last_citizen_reply_at = now
+        if not grievance.created_at:
+            grievance.created_at = now
+    else:
+        grievance = Grievance(
+            ticket_id=ticket_id,
+            citizen_name=citizen_name,
+            citizen_contact=citizen_contact,
+            raw_input=raw_input,
+            language=language,
+            description=description,
+            location=location,
+            taluka=taluka,
+            category_id=category_id,
+            urgency=urgency,
+            sentiment=sentiment,
+            confidence=confidence,
+            policy_version=eff_policy["version_id"],
+            answers_json=json.dumps(ans_validation["answers"], ensure_ascii=False),
+            missing_fields_json=json.dumps(ans_validation["missing_fields"], ensure_ascii=False),
+            evidence_mode=eff_policy["evidence_mode"],
+            escalation_hours=eff_policy["escalation_hours"],
+            review_required=bool(eff_policy["review_required"] or policy_decision.requires_human_review),
+            idempotency_key=(idempotency_key or "").strip() or None,
+            security_flags_json=json.dumps(security_flags, ensure_ascii=False) if security_flags else None,
+            embedding_json=embedding_json_val,
+            last_citizen_reply_at=now,
+            created_at=now,
+        )
+        db.add(grievance)
     db.flush()
 
     if image_base64:

@@ -244,6 +244,14 @@ def _search_scored_candidates(
     }
 
 
+_COOCCURRING_RAG_FAMILIES: tuple[frozenset[str], ...] = (
+    frozenset({"C001", "C002", "C003", "C004", "C005", "C008", "C027"}),
+    frozenset({"C006", "C007", "C008", "C012"}),
+    frozenset({"C009", "C010"}),
+    frozenset({"C026", "C027"}),
+)
+
+
 def _find_live_matching_grievances(
     db: Any,
     *,
@@ -255,19 +263,25 @@ def _find_live_matching_grievances(
     exclude_ticket_id: str | None = None,
     k: int = 3,
 ) -> list[dict[str, Any]]:
-    """Retrieve matching non-sensitive live DB tickets (open or resolved) for advisory RAG context."""
+    """Retrieve matching non-sensitive live DB tickets (open or resolved) across languages for advisory RAG."""
     if db is None or not (query_text or "").strip():
         return []
     try:
         from app.database import CategoryMaster, Grievance
 
         cat_map = {c.category_id: c for c in db.query(CategoryMaster).all()}
+        cid_clean = (category_id or "").strip().upper()
+        eligible_cats = {cid_clean} if cid_clean else set()
+        if cid_clean:
+            for fam in _COOCCURRING_RAG_FAMILIES:
+                if cid_clean in fam:
+                    eligible_cats.update(fam)
         q = db.query(Grievance)
-        if category_id:
-            q = q.filter(Grievance.category_id == category_id)
+        if eligible_cats:
+            q = q.filter(Grievance.category_id.in_(eligible_cats))
         if exclude_ticket_id:
             q = q.filter(Grievance.ticket_id != exclude_ticket_id)
-        live_rows = q.order_by(Grievance.created_at.desc()).limit(100).all()
+        live_rows = q.order_by(Grievance.created_at.desc()).limit(400).all()
     except Exception:
         return []
 
@@ -276,8 +290,11 @@ def _find_live_matching_grievances(
         cat = cat_map.get(g.category_id)
         if cat and (cat.sensitive or cat.identity_hiding):
             continue
-        if category_id and g.category_id != category_id:
+        status_lower = str(g.status or "").strip().lower()
+        if status_lower in {"not approved", "rejected", "declined"}:
             continue
+        g_cid = (g.category_id or "").strip().upper()
+        same_cat = (not cid_clean) or (g_cid == cid_clean)
         cand_text = (g.description or g.raw_input or "").strip()
         if not cand_text:
             continue
@@ -292,6 +309,9 @@ def _find_live_matching_grievances(
             strict_duplicate=False,
         )
         if not geo_ok:
+            continue
+        # Co-occurring related categories require explicit locality overlap (never taluka-only)
+        if not same_cat and not loc_matched:
             continue
 
         cand_vec: np.ndarray | None = None
@@ -308,10 +328,13 @@ def _find_live_matching_grievances(
             cand_vec = encode_text(cand_text)
 
         sim = float(np.clip(float(cand_vec @ query_vec), 0.0, 1.0))
-        if sim < 0.50:
+        # Exact same locality & category uses a lower threshold (0.20) so Marathi/Hindi/English
+        # phrasing still surfaces together; broader taluka or co-occurring family uses 0.45.
+        min_sim = 0.20 if (same_cat and loc_matched) else 0.45
+        if sim < min_sim:
             continue
 
-        is_closed = str(g.status or "").strip() in {"Resolved", "Closed", "AUTO_RESOLVED", "CLOSED"}
+        is_closed = status_lower in {"resolved", "closed", "auto_resolved"}
         created_at = getattr(g, "created_at", None)
         sub_date = created_at.strftime("%Y-%m-%d") if created_at else ""
         res_summary = (g.resolution_text or "").strip() or (
@@ -319,6 +342,15 @@ def _find_live_matching_grievances(
             + (f", incident cluster: {g.incident_id}" if g.incident_id else "")
             + ")"
         )
+        if not same_cat:
+            scope = "LIVE_RELATED_LOCAL"
+        elif is_closed:
+            scope = "LIVE_RESOLVED"
+        elif loc_matched:
+            scope = "LIVE_LOCAL_MATCH"
+        else:
+            scope = "LIVE_TALUKA_MATCH"
+
         matches.append(
             {
                 "grievance_id": g.ticket_id,
@@ -341,15 +373,15 @@ def _find_live_matching_grievances(
                 "resolution_actor": "HUMAN_OFFICER" if is_closed else "NOT_RESOLVED",
                 "ai_auto_closed": False,
                 "source": "live_verified" if is_closed else "live_active",
-                "match_scope": "LIVE_LOCAL_MATCH" if (loc_matched and not is_closed) else ("LIVE_RESOLVED" if is_closed else "LIVE_TALUKA_MATCH"),
+                "match_scope": scope,
                 "advisory_only": True,
                 "similarity_score": round(sim, 4),
                 "duration_days": None,
-                "_loc_matched": bool(loc_matched),
+                "_rank_tier": 0 if (same_cat and loc_matched) else (1 if loc_matched else 2),
             }
         )
 
-    matches.sort(key=lambda item: (0 if item.pop("_loc_matched", False) else 1, -item["similarity_score"]))
+    matches.sort(key=lambda item: (item.pop("_rank_tier", 9), -item["similarity_score"]))
     return matches[:k]
 
 
@@ -522,6 +554,19 @@ def synthesize_case_evidence(
             fb_scope = top_fb.get("match_scope") or "CATEGORY_WIDE_FALLBACK"
             fb_stats = _summarize_precedent_set(fb)
             live_count = sum(1 for c in fb if c.get("source") in {"live_active", "live_verified"})
+            live_local_count = sum(
+                1
+                for c in fb
+                if c.get("match_scope") in {"LIVE_LOCAL_MATCH", "LIVE_RESOLVED", "LIVE_RELATED_LOCAL"}
+            )
+            if live_local_count:
+                return (
+                    f"Live Case Memory match(es) found in '{area or 'this locality'}' "
+                    f"({live_local_count} matching live ticket(s), {len(fb)} total contextual record(s); "
+                    f"advisory only — NOT used for auto-resolution; top {top_fb.get('grievance_id')} "
+                    f"in {top_fb.get('broad_location_locality') or 'N/A'}, {top_fb.get('broad_location_taluka')}, "
+                    f"sim={top_fb.get('similarity_score')}): {fb_stats}{lang_note}"
+                )
             scope_note = (
                 f"including {live_count} matching live ticket(s) — NOT used for auto-resolution"
                 if live_count

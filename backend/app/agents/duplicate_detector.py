@@ -210,6 +210,7 @@ def cluster_duplicate(
     urgency: str,
     summary: str | None = None,
     location: str | None = None,
+    exclude_ticket_id: str | None = None,
 ) -> dict[str, Any]:
     """
     Multi-factor clustering (same-category >= 0.82 or co-occurring infra cross-category >= 0.78
@@ -232,6 +233,8 @@ def cluster_duplicate(
     # Track (ticket, is_cross_category, loc_matched)
     candidates: list[tuple[Grievance, bool, bool]] = []
     for ticket in candidates_query.all():
+        if exclude_ticket_id and ticket.ticket_id == exclude_ticket_id:
+            continue
         created = _as_naive_utc(ticket.created_at)
         if created < cutoff:
             continue
@@ -407,6 +410,7 @@ class DuplicateDetectorAgent(BaseAgent):
         urgency: str,
         summary: str | None = None,
         location: str | None = None,
+        exclude_ticket_id: str | None = None,
     ) -> dict[str, Any]:
         return cluster_duplicate(
             db=db,
@@ -416,6 +420,7 @@ class DuplicateDetectorAgent(BaseAgent):
             urgency=urgency,
             summary=summary,
             location=location,
+            exclude_ticket_id=exclude_ticket_id,
         )
 
 

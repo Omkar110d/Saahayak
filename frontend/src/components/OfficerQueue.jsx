@@ -3428,9 +3428,19 @@ export default function OfficerQueue({
                     );
                   })}
                 </div>
+              ) : selectedTicket.fallback_precedents?.some((p) =>
+                  ["LIVE_LOCAL_MATCH", "LIVE_RESOLVED", "LIVE_RELATED_LOCAL"].includes(p.match_scope)
+                ) ? (
+                <p className="font-mono text-xs text-[#28645b]">
+                  Live Case Memory match(es) found in this locality (listed under Live &amp; Contextual RAG below; excluded from auto-resolution).
+                </p>
+              ) : selectedTicket.fallback_precedents?.length > 0 ? (
+                <p className="font-mono text-xs text-[#647478]">
+                  No exact neighborhood match in archived CSV history — nearby / same-category RAG context shown below (excluded from auto-resolution).
+                </p>
               ) : (
                 <p className="font-mono text-xs text-[#647478]">
-                  No exact location-matching historical precedents found in Case Memory (unrelated talukas and distant neighborhoods are excluded from auto-resolution).
+                  No location-matching historical precedents found in Case Memory (unrelated talukas and distant neighborhoods are excluded from auto-resolution).
                 </p>
               )}
 
