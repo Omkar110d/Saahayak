@@ -95,6 +95,77 @@ GEMINI_FALLBACK_MODELS = [
     if m
 ]
 
+
+def get_gemini_api_keys(purpose: str = "chat") -> list[str]:
+    """Return ordered Gemini API keys with task split (chat vs vision) and backup failover."""
+    chat_primary = (os.getenv("GEMINI_API_KEY") or "").strip()
+    vision_primary = (os.getenv("GEMINI_VISION_API_KEY") or "").strip()
+    backup_key = (
+        os.getenv("GEMINI_BACKUP_API_KEY") or os.getenv("GEMINI_API_KEY_2") or ""
+    ).strip()
+    extra_pool = [
+        k.strip()
+        for k in re.split(r"[,;\s]+", os.getenv("GEMINI_API_KEYS") or "")
+        if k.strip()
+    ]
+    raw_order = (
+        [vision_primary, chat_primary, backup_key, *extra_pool]
+        if purpose == "vision"
+        else [chat_primary, vision_primary, backup_key, *extra_pool]
+    )
+    valid: list[str] = []
+    for k in raw_order:
+        if k and not k.startswith("your_") and k not in valid:
+            valid.append(k)
+    return valid
+
+
+def run_gemini_structured(
+    *,
+    contents: Any,
+    schema_cls: type[BaseModel],
+    purpose: str = "chat",
+    system_instruction: str | None = None,
+    temperature: float = 0.1,
+    timeout_ms: int = 18000,
+) -> tuple[Any | None, str | None]:
+    """Execute Gemini structured JSON generation across configured keys and fallback models."""
+    keys = get_gemini_api_keys(purpose=purpose)
+    if not keys:
+        return None, None
+    config_kwargs: dict[str, Any] = {
+        "response_mime_type": "application/json",
+        "response_schema": schema_cls,
+        "temperature": temperature,
+    }
+    if system_instruction:
+        config_kwargs["system_instruction"] = system_instruction
+    config = types.GenerateContentConfig(**config_kwargs)
+
+    for api_key in keys:
+        client = genai.Client(
+            api_key=api_key,
+            http_options=types.HttpOptions(timeout=timeout_ms),
+        )
+        try:
+            for candidate_model in GEMINI_FALLBACK_MODELS:
+                try:
+                    response = client.models.generate_content(
+                        model=candidate_model,
+                        contents=contents,
+                        config=config,
+                    )
+                    parsed = schema_cls(**json.loads(response.text))
+                    return parsed, candidate_model
+                except Exception:
+                    continue
+        finally:
+            try:
+                client.close()
+            except Exception:
+                pass
+    return None, None
+
 TALUKA_LIST = [
     "Nanded",
     "Ardhapur",
@@ -1823,12 +1894,7 @@ def verify_grievance_image(
         "image/png" if img_format == "PNG" else "image/webp" if img_format == "WEBP" else "image/jpeg"
     )
 
-    api_key = (os.getenv("GEMINI_API_KEY") or "").strip()
-    if api_key and not api_key.startswith("your_"):
-        client = genai.Client(
-            api_key=api_key,
-            http_options=types.HttpOptions(timeout=18000),
-        )
+    if get_gemini_api_keys(purpose="vision"):
         meta_notes: list[str] = [
             f"Resolution={width}x{height} ({img_format})",
             f"CameraEXIF={'verified hardware EXIF (' + meta_info['camera'] + ')' if meta_info['has_camera_optics'] else ('present (' + meta_info['camera'] + ')' if meta_info['has_camera_exif'] else 'absent')}",
@@ -1867,77 +1933,70 @@ def verify_grievance_image(
             vision_prompt,
             types.Part.from_bytes(data=img_bytes, mime_type=mime),
         ]
-        for candidate_model in GEMINI_FALLBACK_MODELS:
-            try:
-                response = client.models.generate_content(
-                    model=candidate_model,
-                    contents=contents,
-                    config=types.GenerateContentConfig(
-                        response_mime_type="application/json",
-                        response_schema=ImageVerificationResult,
-                        temperature=0.05,
-                    ),
-                )
-                vr = ImageVerificationResult(**json.loads(response.text))
-                strong_synthetic_grid = bool(
-                    pixel_forensics["ai_grid_match"]
-                    and not meta_info["has_camera_exif"]
-                    and pixel_forensics["smooth_tile_ratio"] >= 0.45
-                )
-                ai_flag = bool(vr.is_ai_generated or meta_info["ai_marker"] or (strong_synthetic_grid and vr.confidence < 0.85))
-                stock_flag = bool(vr.has_watermark_or_stock or meta_info["stock_marker"])
-                effective_real = bool(vr.is_real_photo and not ai_flag and not stock_flag)
-                is_verified = bool(
-                    effective_real
-                    and vr.matches_complaint
-                    and vr.confidence >= 0.72
-                )
-                verdict = (
-                    "AI_GENERATED"
-                    if ai_flag
-                    else "STOCK_OR_SCREENSHOT"
-                    if stock_flag
-                    else "REAL_CAMERA"
-                    if effective_real
-                    else "UNCERTAIN_NEEDS_REVIEW"
-                )
-                reason_text = vr.reason
-                if meta_info["ai_marker"] and "ai" not in reason_text.lower():
-                    reason_text = f"Metadata detected AI signature ({meta_info['ai_marker']}). {reason_text}"
-                elif meta_info["stock_marker"] and "stock" not in reason_text.lower() and "watermark" not in reason_text.lower():
-                    reason_text = f"Metadata detected stock agency marker ({meta_info['stock_marker']}). {reason_text}"
-                elif strong_synthetic_grid and not meta_info["ai_marker"] and ai_flag and "resolution" not in reason_text.lower():
-                    reason_text = f"Synthetic resolution grid ({width}x{height}) without camera EXIF + smooth textures suggest AI generation (Human Review). {reason_text}"
+        vr, candidate_model = run_gemini_structured(
+            contents=contents,
+            schema_cls=ImageVerificationResult,
+            purpose="vision",
+            temperature=0.05,
+        )
+        if vr is not None:
+            strong_synthetic_grid = bool(
+                pixel_forensics["ai_grid_match"]
+                and not meta_info["has_camera_exif"]
+                and pixel_forensics["smooth_tile_ratio"] >= 0.45
+            )
+            ai_flag = bool(vr.is_ai_generated or meta_info["ai_marker"] or (strong_synthetic_grid and vr.confidence < 0.85))
+            stock_flag = bool(vr.has_watermark_or_stock or meta_info["stock_marker"])
+            effective_real = bool(vr.is_real_photo and not ai_flag and not stock_flag)
+            is_verified = bool(
+                effective_real
+                and vr.matches_complaint
+                and vr.confidence >= 0.72
+            )
+            verdict = (
+                "AI_GENERATED"
+                if ai_flag
+                else "STOCK_OR_SCREENSHOT"
+                if stock_flag
+                else "REAL_CAMERA"
+                if effective_real
+                else "UNCERTAIN_NEEDS_REVIEW"
+            )
+            reason_text = vr.reason
+            if meta_info["ai_marker"] and "ai" not in reason_text.lower():
+                reason_text = f"Metadata detected AI signature ({meta_info['ai_marker']}). {reason_text}"
+            elif meta_info["stock_marker"] and "stock" not in reason_text.lower() and "watermark" not in reason_text.lower():
+                reason_text = f"Metadata detected stock agency marker ({meta_info['stock_marker']}). {reason_text}"
+            elif strong_synthetic_grid and not meta_info["ai_marker"] and ai_flag and "resolution" not in reason_text.lower():
+                reason_text = f"Synthetic resolution grid ({width}x{height}) without camera EXIF + smooth textures suggest AI generation (Human Review). {reason_text}"
 
-                return {
-                    "required": required,
-                    "verified": is_verified,
-                    "is_real_photo": effective_real,
-                    "is_ai_generated": ai_flag,
-                    "has_watermark_or_stock": stock_flag,
-                    "has_camera_exif": meta_info["has_camera_exif"],
-                    "has_camera_optics": meta_info["has_camera_optics"],
-                    "camera": meta_info["camera"],
-                    "authenticity_verdict": verdict,
-                    "real_signals": pixel_forensics["real_signals"],
-                    "ai_signals": pixel_forensics["ai_signals"],
-                    "uncertain_signals": pixel_forensics["uncertain_signals"],
-                    "pixel_forensics": {
-                        "hf_noise_median": pixel_forensics["hf_noise_median"],
-                        "smooth_tile_ratio": pixel_forensics["smooth_tile_ratio"],
-                        "ela_mean": pixel_forensics["ela_mean"],
-                        "ai_grid_match": pixel_forensics["ai_grid_match"],
-                    },
-                    "matches_complaint": vr.matches_complaint,
-                    "detected_subject": vr.detected_subject,
-                    "forensic_notes": vr.forensic_notes,
-                    "confidence": round(float(vr.confidence), 4),
-                    "expected_evidence": expected_scene,
-                    "reason": reason_text,
-                    "model_used": candidate_model,
-                }
-            except Exception:
-                continue
+            return {
+                "required": required,
+                "verified": is_verified,
+                "is_real_photo": effective_real,
+                "is_ai_generated": ai_flag,
+                "has_watermark_or_stock": stock_flag,
+                "has_camera_exif": meta_info["has_camera_exif"],
+                "has_camera_optics": meta_info["has_camera_optics"],
+                "camera": meta_info["camera"],
+                "authenticity_verdict": verdict,
+                "real_signals": pixel_forensics["real_signals"],
+                "ai_signals": pixel_forensics["ai_signals"],
+                "uncertain_signals": pixel_forensics["uncertain_signals"],
+                "pixel_forensics": {
+                    "hf_noise_median": pixel_forensics["hf_noise_median"],
+                    "smooth_tile_ratio": pixel_forensics["smooth_tile_ratio"],
+                    "ela_mean": pixel_forensics["ela_mean"],
+                    "ai_grid_match": pixel_forensics["ai_grid_match"],
+                },
+                "matches_complaint": vr.matches_complaint,
+                "detected_subject": vr.detected_subject,
+                "forensic_notes": vr.forensic_notes,
+                "confidence": round(float(vr.confidence), 4),
+                "expected_evidence": expected_scene,
+                "reason": reason_text,
+                "model_used": candidate_model,
+            }
 
     offline_ai = bool(
         meta_info["ai_marker"]
@@ -2297,12 +2356,7 @@ def extract_intake_draft(
     effective_fallback_text = _merge_unsubmitted_context(cleaned_raw_input, conversation_history)
     sticky_lang = _resolve_sticky_language(current_draft, cleaned_raw_input, conversation_history)
 
-    api_key = (os.getenv("GEMINI_API_KEY") or "").strip()
-    if api_key and not api_key.startswith("your_"):
-        client = genai.Client(
-            api_key=api_key,
-            http_options=types.HttpOptions(timeout=18000),
-        )
+    if get_gemini_api_keys(purpose="chat"):
         catalog_summary = "\n".join(
             f"- {c.category_id}: {c.category} / {c.subcategory} (dept={c.responsible_department}, sla={c.sla_days}d, sensitive={bool(c.sensitive)}, priority={c.default_priority})"
             for c in categories
@@ -2380,26 +2434,14 @@ def extract_intake_draft(
                 )
             )
 
-        parsed_draft: IntakeDraft | None = None
-        used_model = "deterministic-offline-fallback"
-        for candidate_model in GEMINI_FALLBACK_MODELS:
-            try:
-                response = client.models.generate_content(
-                    model=candidate_model,
-                    contents=contents,
-                    config=types.GenerateContentConfig(
-                        system_instruction=system_prompt,
-                        response_mime_type="application/json",
-                        response_schema=IntakeDraft,
-                        temperature=0.1,
-                    ),
-                )
-                parsed = json.loads(response.text)
-                parsed_draft = IntakeDraft(**parsed)
-                used_model = candidate_model
-                break
-            except Exception:
-                continue
+        parsed_draft, used_model_res = run_gemini_structured(
+            contents=contents,
+            schema_cls=IntakeDraft,
+            purpose="chat",
+            system_instruction=system_prompt,
+            temperature=0.1,
+        )
+        used_model = used_model_res or "deterministic-offline-fallback"
 
         if parsed_draft is not None:
             # Guard against accidental language drift across en / hi / mr while respecting sticky language
@@ -2628,13 +2670,8 @@ def reply_to_ticket_followup(
     if detected_lang not in {"en", "mr", "hi"}:
         detected_lang = "en"
 
-    api_key = (os.getenv("GEMINI_API_KEY") or "").strip()
-    if api_key and not api_key.startswith("your_") and (cleaned_msg or audio_base64):
+    if get_gemini_api_keys(purpose="chat") and (cleaned_msg or audio_base64):
         try:
-            client = genai.Client(
-                api_key=api_key,
-                http_options=types.HttpOptions(timeout=18000),
-            )
             sys_prompt = (
                 "You are Saahayak Civic Follow-Up Assistant helping a citizen inside one EXISTING grievance ticket.\n"
                 "NEVER start a new grievance or switch tickets. Answer STRICTLY based on this ticket's JSON facts below.\n"
@@ -2665,36 +2702,29 @@ def reply_to_ticket_followup(
                     )
                 )
 
-            for candidate_model in GEMINI_FALLBACK_MODELS:
-                try:
-                    resp = client.models.generate_content(
-                        model=candidate_model,
-                        contents=contents,
-                        config=types.GenerateContentConfig(
-                            system_instruction=sys_prompt,
-                            response_mime_type="application/json",
-                            response_schema=TicketFollowupReply,
-                            temperature=0.15,
-                        ),
-                    )
-                    parsed = TicketFollowupReply(**json.loads(resp.text))
-                    final_user_msg = (parsed.spoken_transcript or cleaned_msg or "🎤 Voice follow-up").strip()
-                    if parsed.spoken_transcript:
-                        v_inj = inspect_untrusted_text(parsed.spoken_transcript, source="ticket_followup_voice")
-                        if v_inj["detected"]:
-                            security_flags.extend(v_inj["findings"])
-                            final_user_msg = (v_inj["sanitized_text"] or final_user_msg).strip()
-                    final_lang = parsed.language if parsed.language in {"en", "mr", "hi"} else detected_lang
-                    return {
-                        "user_message": final_user_msg,
-                        "spoken_transcript": parsed.spoken_transcript or "",
-                        "language": final_lang,
-                        "assistant_reply": parsed.assistant_reply.strip(),
-                        "model_used": candidate_model,
-                        "security_flags": security_flags,
-                    }
-                except Exception:
-                    continue
+            parsed, candidate_model = run_gemini_structured(
+                contents=contents,
+                schema_cls=TicketFollowupReply,
+                purpose="chat",
+                system_instruction=sys_prompt,
+                temperature=0.15,
+            )
+            if parsed is not None:
+                final_user_msg = (parsed.spoken_transcript or cleaned_msg or "🎤 Voice follow-up").strip()
+                if parsed.spoken_transcript:
+                    v_inj = inspect_untrusted_text(parsed.spoken_transcript, source="ticket_followup_voice")
+                    if v_inj["detected"]:
+                        security_flags.extend(v_inj["findings"])
+                        final_user_msg = (v_inj["sanitized_text"] or final_user_msg).strip()
+                final_lang = parsed.language if parsed.language in {"en", "mr", "hi"} else detected_lang
+                return {
+                    "user_message": final_user_msg,
+                    "spoken_transcript": parsed.spoken_transcript or "",
+                    "language": final_lang,
+                    "assistant_reply": parsed.assistant_reply.strip(),
+                    "model_used": candidate_model,
+                    "security_flags": security_flags,
+                }
         except Exception:
             pass
 

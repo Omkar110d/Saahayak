@@ -11,16 +11,16 @@ import os
 from datetime import datetime
 from typing import Any
 
-from google import genai
 from google.genai import types
 from PIL import ExifTags, Image, ImageStat, UnidentifiedImageError
 from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 
 from app.agents.intake import (
-    GEMINI_FALLBACK_MODELS,
     _inspect_image_metadata,
     analyze_pixel_forensics,
+    get_gemini_api_keys,
+    run_gemini_structured,
 )
 from app.clock import get_effective_now
 from app.database import Grievance, PhotoFingerprint
@@ -405,10 +405,8 @@ def verify_repair_evidence(
     # Gemini Vision Pairwise Comparison (optional when key present)
     what_changed = officer_note.strip() or "Visual repair assessment completed."
     ai_plausible = True
-    api_key = (os.getenv("GEMINI_API_KEY") or "").strip()
-    if api_key and not api_key.startswith("your_"):
+    if get_gemini_api_keys(purpose="vision"):
         try:
-            client = genai.Client(api_key=api_key, http_options=types.HttpOptions(timeout=18000))
             prompt = (
                 "You are a Forensic Civic Repair Reviewer comparing an original complaint with an officer's after-repair photo.\n"
                 f"Ticket ID: {ticket.ticket_id} | Category: {ticket.category_id} | Taluka: {ticket.taluka} | Location: {ticket.location}\n"
@@ -426,26 +424,18 @@ def verify_repair_evidence(
                 contents.append(types.Part.from_bytes(data=_decode_image_bytes(before_image_base64), mime_type=before_mime_type or "image/jpeg"))
             contents.append(types.Part.from_bytes(data=after_bytes, mime_type=after_mime_type or "image/jpeg"))
 
-            for model_name in GEMINI_FALLBACK_MODELS:
-                try:
-                    resp = client.models.generate_content(
-                        model=model_name,
-                        contents=contents,
-                        config=types.GenerateContentConfig(
-                            response_mime_type="application/json",
-                            response_schema=RepairComparisonSchema,
-                            temperature=0.05,
-                        ),
-                    )
-                    parsed = RepairComparisonSchema(**json.loads(resp.text))
-                    what_changed = parsed.what_changed or what_changed
-                    ai_plausible = bool(parsed.repair_plausible and parsed.same_scene_and_location)
-                    matched.extend([x for x in parsed.matched_points if x not in matched])
-                    suspicious.extend([x for x in parsed.suspicious_points if x not in suspicious])
-                    uncertain.extend([x for x in parsed.uncertain_points if x not in uncertain])
-                    break
-                except Exception:
-                    continue
+            parsed, _ = run_gemini_structured(
+                contents=contents,
+                schema_cls=RepairComparisonSchema,
+                purpose="vision",
+                temperature=0.05,
+            )
+            if parsed is not None:
+                what_changed = parsed.what_changed or what_changed
+                ai_plausible = bool(parsed.repair_plausible and parsed.same_scene_and_location)
+                matched.extend([x for x in parsed.matched_points if x not in matched])
+                suspicious.extend([x for x in parsed.suspicious_points if x not in suspicious])
+                uncertain.extend([x for x in parsed.uncertain_points if x not in uncertain])
         except Exception:
             uncertain.append("Gemini Vision repair comparison unavailable offline; metadata & perceptual forensics applied.")
     else:
