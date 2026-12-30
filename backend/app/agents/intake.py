@@ -6,9 +6,12 @@ import asyncio
 import base64
 import io
 import json
+import math
 import os
 import re
 import struct
+import urllib.parse
+import urllib.request
 import zlib
 from typing import Any
 
@@ -192,6 +195,20 @@ LOCALITY_TO_TALUKA = {
     "shivaji nagar": "Nanded",
     "itwara": "Nanded",
     "cidco": "Nanded",
+    "hudco": "Nanded",
+    "vishnupuri": "Nanded",
+    "kautha": "Nanded",
+    "latur fata": "Nanded",
+    "latur phata": "Nanded",
+    "hingoli gate": "Nanded",
+    "degloor naka": "Nanded",
+    "sggs clg": "Nanded",
+    "sggs college": "Nanded",
+    "sggs": "Nanded",
+    "sgs college": "Nanded",
+    "sgs clg": "Nanded",
+    "srtmu": "Nanded",
+    "srtmun": "Nanded",
     "nanded": "Nanded",
     "lahan": "Ardhapur",
     "malegaon": "Ardhapur",
@@ -357,6 +374,8 @@ CATEGORY_KEYWORD_RULES: list[tuple[str, str, list[str]]] = [
         [
             "pipe leak",
             "pipeline",
+            "water pipe",
+            "broken pipe",
             "leaking pipe",
             "burst pipe",
             "water leaking",
@@ -1159,15 +1178,257 @@ _LANDMARK_PHRASE_RE = re.compile(
     re.IGNORECASE,
 )
 _LANDMARK_NOUN_RE = re.compile(
-    r"\b(?:chowk|square|circle|mandir|temple|mosque|masjid|church|gurudwara|school|college|hospital|clinic|stand|station|naka|gate|bank|petrol\s*pump|market|bazar|bazaar|ground|garden|park|post\s*office|police\s*station|panchayat)\b"
+    r"\b(?:chowk|square|circle|mandir|temple|mosque|masjid|church|gurudwara|school|college|clg|cllg|univ|university|campus|hostel|hospital|hosp|clinic|stand|station|stn|naka|gate|fata|phata|bank|petrol\s*pump|market|bazar|bazaar|ground|garden|park|post\s*office|police\s*station|chowki|panchayat|sggs|srtmu|srtmun|stadium)\b"
     r"|(?:चौक|मंदिर|मस्जिद|शाळा|स्कूल|कॉलेज|हॉस्पिटल|रुग्णालय|बस\s*स्टँड|स्टेशन|नाका|गेट|बाजार|बँक|जवळ|समोर|पाठीमागे|पास|सामने)",
     re.IGNORECASE,
 )
 _ADDRESS_DETAIL_RE = re.compile(
-    r"\b(?:ward|colony|nagar|gali|lane|road|street|st\.?|sector|plot|house|flat|apt|apartment|building|bldg|mohalla|chowk|main\s*road|layout|society|phase|cross|vazirabad|cidco|taroda|shivaji\s*nagar|hingoli\s*gate|itwara|degloor\s*naka|vip\s*road)\b"
-    r"|(?:प्रभाग|वार्ड|गल्ली|गली|रस्ता|रोड|नगर|कॉलोनी|मोहल्ला|प्लॉट|घर|सोसायटी)",
+    r"\b(?:ward|colony|nagar|gali|lane|road|street|st\.?|sector|plot|house|flat|apt|apartment|building|bldg|mohalla|chowk|main\s*road|layout|society|phase|cross|vazirabad|cidco|hudco|vishnupuri|kautha|taroda|shivaji\s*nagar|hingoli\s*gate|itwara|degloor\s*naka|latur\s*(?:fata|phata)|vip\s*road|sggs|srtmu)\b"
+    r"|(?:प्रभाग|वार्ड|गल्ली|गली|रस्ता|रोड|नगर|कॉलोनी|मोहल्ला|प्लॉट|घर|सोसायटी|विष्णुपुरी)",
     re.IGNORECASE,
 )
+
+# Normalized colloquial place / campus names -> (canonical address, canonical landmark, taluka)
+_KNOWN_LANDMARK_ALIASES: list[tuple[re.Pattern[str], str, str, str]] = [
+    (
+        re.compile(r"\b(?:sggs|sgs)\s*(?:clg|cllg|college|inst(?:itute)?)?\b", re.IGNORECASE),
+        "SGGS College Campus Road, Vishnupuri",
+        "SGGS Institute of Engineering & Technology, Vishnupuri",
+        "Nanded",
+    ),
+    (
+        re.compile(r"\b(?:srtmu|srtmun)\b", re.IGNORECASE),
+        "SRTM University Campus Road, Vishnupuri",
+        "Swami Ramanand Teerth Marathwada University, Vishnupuri",
+        "Nanded",
+    ),
+    (
+        re.compile(r"\blatur\s*(?:fata|phata)\b", re.IGNORECASE),
+        "Latur Phata Road, Vishnupuri",
+        "Near Latur Phata Chowk, Vishnupuri",
+        "Nanded",
+    ),
+]
+
+# Offline / fast coordinate anchor lookup for Nanded District (used when Nominatim is unreachable)
+_LOCAL_COORDINATE_ANCHORS: list[tuple[float, float, float, str, str, str]] = [
+    (19.1114, 77.2921, 1.8, "SGGS College Campus Road, Vishnupuri", "Near SGGS College, Vishnupuri", "Nanded"),
+    (19.1155, 77.2945, 2.5, "Vishnupuri Main Road, Nanded", "Near Latur Phata, Vishnupuri", "Nanded"),
+    (19.1538, 77.3103, 2.0, "Vazirabad Main Road, Nanded", "Near Vazirabad Chowk", "Nanded"),
+    (19.1663, 77.3152, 2.0, "Shivaji Nagar Area, Nanded", "Near Shivaji Nagar Chowk", "Nanded"),
+    (19.1725, 77.3335, 2.5, "CIDCO New Nanded", "Near CIDCO Bus Stand", "Nanded"),
+    (19.1805, 77.3268, 2.5, "HUDCO New Nanded", "Near HUDCO Corner", "Nanded"),
+    (19.1480, 77.3220, 2.0, "Kautha Area, Nanded", "Near Kautha Naka", "Nanded"),
+    (19.1590, 77.3020, 1.8, "Itwara Road, Nanded", "Near Itwara Bazaar", "Nanded"),
+    (19.1602, 77.3150, 10.0, "Nanded City Road", "Near Nanded Central Area", "Nanded"),
+    (19.2775, 77.3720, 10.0, "Ardhapur Main Road", "Near Ardhapur Bus Stand", "Ardhapur"),
+    (19.1642, 77.5030, 10.0, "Mudkhed Town Road", "Near Mudkhed Railway Station", "Mudkhed"),
+    (19.2470, 77.6740, 12.0, "Bhokar Town Road", "Near Bhokar Bus Stand", "Bhokar"),
+    (18.7780, 77.7270, 12.0, "Biloli Town Road", "Near Biloli Bus Stand", "Biloli"),
+    (18.5490, 77.5750, 12.0, "Degloor Town Road", "Near Degloor Bus Stand", "Degloor"),
+    (18.8820, 77.1970, 12.0, "Kandhar Town Road", "Near Kandhar Fort Road", "Kandhar"),
+    (18.9530, 77.1070, 12.0, "Loha Town Road", "Near Loha Bus Stand", "Loha"),
+    (18.8590, 77.3520, 12.0, "Naigaon Town Road", "Near Naigaon Bus Stand", "Naigaon"),
+    (19.4930, 77.6650, 12.0, "Hadgaon Town Road", "Near Hadgaon Bus Stand", "Hadgaon"),
+    (19.6220, 78.2040, 15.0, "Kinwat Town Road", "Near Kinwat Bus Stand", "Kinwat"),
+    (19.8390, 77.9110, 15.0, "Mahur Town Road", "Near Mahur Bus Stand", "Mahur"),
+    (18.8980, 77.8540, 12.0, "Dharmabad Town Road", "Near Dharmabad Railway Station", "Dharmabad"),
+    (19.0480, 77.6850, 12.0, "Umri Town Road", "Near Umri Bus Stand", "Umri"),
+    (19.4030, 77.8820, 12.0, "Himayatnagar Town Road", "Near Himayatnagar Bus Stand", "Himayatnagar"),
+    (18.7050, 77.3670, 12.0, "Mukhed Town Road", "Near Mukhed Bus Stand", "Mukhed"),
+]
+_GEOCODE_CACHE: dict[tuple[float, float], dict[str, Any]] = {}
+
+
+def _haversine_km(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
+    r = 6371.0
+    dlat = math.radians(lat2 - lat1)
+    dlon = math.radians(lon2 - lon1)
+    a = (
+        math.sin(dlat / 2) ** 2
+        + math.cos(math.radians(lat1)) * math.cos(math.radians(lat2)) * (math.sin(dlon / 2) ** 2)
+    )
+    return 2.0 * r * math.atan2(math.sqrt(a), math.sqrt(max(0.0, 1.0 - a)))
+
+
+def _match_known_taluka(raw_text: str | None) -> str:
+    low = (raw_text or "").lower()
+    for tal in TALUKA_LIST:
+        if re.search(rf"\b{re.escape(tal.lower())}\b", low):
+            return tal
+    return ""
+
+
+def _extract_known_campus_or_place(text: str | None) -> tuple[str, str, str]:
+    src = (text or "").strip()
+    if not src:
+        return "", "", ""
+    for pat, canon_addr, canon_lnd, canon_tal in _KNOWN_LANDMARK_ALIASES:
+        if pat.search(src):
+            return canon_addr, canon_lnd, canon_tal
+    return "", "", ""
+
+
+def reverse_geocode_device_location(
+    lat: float | None,
+    lon: float | None,
+    *,
+    preset_address: str | None = None,
+    preset_landmark: str | None = None,
+    preset_taluka: str | None = None,
+    accuracy_m: float | None = None,
+) -> dict[str, Any]:
+    """
+    Resolve browser/device GPS (lat, lon) into address, nearest landmark, and Nanded taluka.
+
+    Uses OpenStreetMap Nominatim when reachable, with an offline coordinate anchor fallback
+    so device GPS works reliably in both live and offline demo modes.
+    """
+    if lat is None or lon is None:
+        return {
+            "has_gps": False,
+            "lat": None,
+            "lon": None,
+            "address": (preset_address or "").strip(),
+            "landmark": (preset_landmark or "").strip(),
+            "taluka": (preset_taluka or "").strip(),
+            "source": "none",
+        }
+
+    lat_f = float(lat)
+    lon_f = float(lon)
+    cache_key = (round(lat_f, 4), round(lon_f, 4))
+
+    if (preset_address or "").strip() and (preset_taluka or "").strip():
+        return {
+            "has_gps": True,
+            "lat": round(lat_f, 6),
+            "lon": round(lon_f, 6),
+            "accuracy_m": accuracy_m,
+            "address": (preset_address or "").strip(),
+            "landmark": (preset_landmark or "").strip() or (preset_address or "").strip(),
+            "taluka": (preset_taluka or "").strip(),
+            "source": "client-gps-cached",
+        }
+
+    if cache_key in _GEOCODE_CACHE:
+        cached = dict(_GEOCODE_CACHE[cache_key])
+        if accuracy_m is not None:
+            cached["accuracy_m"] = accuracy_m
+        return cached
+
+    best_anchor: tuple[float, str, str, str] | None = None
+    for a_lat, a_lon, a_rad, a_addr, a_lnd, a_tal in _LOCAL_COORDINATE_ANCHORS:
+        dist = _haversine_km(lat_f, lon_f, a_lat, a_lon)
+        if dist <= a_rad and (best_anchor is None or dist < best_anchor[0]):
+            best_anchor = (dist, a_addr, a_lnd, a_tal)
+
+    offline_only = (os.getenv("SAAHAYAK_OFFLINE_GEOCODE") or "").strip() == "1"
+    if not offline_only:
+        try:
+            url = (
+                "https://nominatim.openstreetmap.org/reverse?"
+                + urllib.parse.urlencode(
+                    {
+                        "format": "jsonv2",
+                        "lat": f"{lat_f:.6f}",
+                        "lon": f"{lon_f:.6f}",
+                        "zoom": 18,
+                        "addressdetails": 1,
+                    }
+                )
+            )
+            req = urllib.request.Request(
+                url,
+                headers={"User-Agent": "SaahayakCivicEngine/1.0 (Nanded-Grievance)"},
+            )
+            with urllib.request.urlopen(req, timeout=3.0) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+            addr_obj = data.get("address") or {}
+            named_poi = (
+                data.get("name")
+                or addr_obj.get("amenity")
+                or addr_obj.get("building")
+                or addr_obj.get("college")
+                or addr_obj.get("university")
+                or addr_obj.get("school")
+                or addr_obj.get("hospital")
+                or ""
+            ).strip()
+            road_parts = [
+                p
+                for p in [
+                    addr_obj.get("house_number"),
+                    addr_obj.get("road"),
+                    addr_obj.get("neighbourhood"),
+                    addr_obj.get("suburb"),
+                    addr_obj.get("quarter"),
+                    addr_obj.get("village") or addr_obj.get("town") or addr_obj.get("city_district"),
+                ]
+                if p and str(p).strip()
+            ]
+            resolved_addr = ", ".join(dict.fromkeys(str(p).strip() for p in road_parts))
+            if not resolved_addr:
+                resolved_addr = str(data.get("display_name") or "").split(", Maharashtra")[0].strip()
+            if named_poi and named_poi.lower() not in resolved_addr.lower():
+                resolved_addr = f"{named_poi}, {resolved_addr}" if resolved_addr else named_poi
+            resolved_landmark = (
+                f"Near {named_poi}"
+                if named_poi
+                else (best_anchor[2] if best_anchor else (resolved_addr.split(",")[0].strip() if resolved_addr else ""))
+            )
+            tal_blob = " ".join(
+                str(addr_obj.get(k) or "")
+                for k in ("county", "state_district", "suburb", "city", "town", "village")
+            ) + " " + str(data.get("display_name") or "")
+            resolved_taluka = _match_known_taluka(tal_blob)
+            if not resolved_taluka and "nanded" in tal_blob.lower():
+                resolved_taluka = "Nanded"
+            if not resolved_taluka and best_anchor:
+                resolved_taluka = best_anchor[3]
+
+            result = {
+                "has_gps": True,
+                "lat": round(lat_f, 6),
+                "lon": round(lon_f, 6),
+                "accuracy_m": accuracy_m,
+                "address": (resolved_addr or (best_anchor[1] if best_anchor else f"GPS ({lat_f:.4f}, {lon_f:.4f})"))[:180],
+                "landmark": (resolved_landmark or (best_anchor[2] if best_anchor else "Device GPS Location"))[:140],
+                "taluka": resolved_taluka or "Nanded",
+                "display_name": str(data.get("display_name") or resolved_addr)[:220],
+                "source": "nominatim-gps",
+            }
+            _GEOCODE_CACHE[cache_key] = dict(result)
+            return result
+        except Exception:
+            pass
+
+    if best_anchor:
+        result = {
+            "has_gps": True,
+            "lat": round(lat_f, 6),
+            "lon": round(lon_f, 6),
+            "accuracy_m": accuracy_m,
+            "address": best_anchor[1],
+            "landmark": best_anchor[2],
+            "taluka": best_anchor[3],
+            "display_name": f"{best_anchor[1]}, {best_anchor[3]}",
+            "source": "local-gps-anchor",
+        }
+        _GEOCODE_CACHE[cache_key] = dict(result)
+        return result
+
+    return {
+        "has_gps": True,
+        "lat": round(lat_f, 6),
+        "lon": round(lon_f, 6),
+        "accuracy_m": accuracy_m,
+        "address": f"Current GPS Spot ({lat_f:.4f}, {lon_f:.4f})",
+        "landmark": f"GPS Pin ({lat_f:.4f}, {lon_f:.4f})",
+        "taluka": (preset_taluka or "").strip() or "Nanded",
+        "display_name": f"{lat_f:.4f}, {lon_f:.4f}",
+        "source": "raw-gps-coordinates",
+    }
 _NON_SPECIFIC_PLACE_WORDS = {
     "nanded", "district", "nanded district", "city", "town", "village", "area",
     "my area", "our area", "locality", "here", "there", "near me", "nearby",
@@ -1192,24 +1453,50 @@ def _is_vague_address(loc: str | None, taluka: str | None = None) -> bool:
     return False
 
 
+_VAGUE_PRONOUN_LANDMARK_RE = re.compile(
+    r"^(?:me|us|here|there|this|that|my\s+place|our\s+area)$",
+    re.IGNORECASE,
+)
+
+
 def _extract_landmark_from_text(text: str | None) -> str:
     src = (text or "").strip()
     if not src:
         return ""
-    m = _LANDMARK_PHRASE_RE.search(src)
-    if m:
+    for m in _LANDMARK_PHRASE_RE.finditer(src):
         phrase = re.sub(r"\s+", " ", m.group(0)).strip(" ,.;:-")
-        if len(phrase) >= 4:
+        target_part = re.sub(r"\s+", " ", m.group(1)).strip(" ,.;:-")
+        if (
+            len(phrase) >= 4
+            and not _VAGUE_PRONOUN_LANDMARK_RE.match(target_part)
+            and not _is_vague_address(target_part)
+        ):
             return phrase
     for part in re.split(r"[,;\n|]+", src):
         seg = part.strip()
-        if seg and _LANDMARK_NOUN_RE.search(seg) and len(seg.split()) <= 10:
+        if not seg:
+            continue
+        _, alias_lnd, _ = _extract_known_campus_or_place(seg)
+        if alias_lnd:
+            return alias_lnd
+        if _COMPLAINT_CLAUSE_RE.search(seg):
+            near_match = re.search(
+                r"\b((?:near|opp(?:osite)?|behind|beside|next\s+to|in\s+front\s+of)\s+[A-Za-z0-9\u0900-\u097F .&-]{3,50})$",
+                seg,
+                re.IGNORECASE,
+            )
+            if near_match:
+                cand = near_match.group(1).strip()
+                if not _COMPLAINT_CLAUSE_RE.search(cand) and _LANDMARK_NOUN_RE.search(cand) and len(cand.split()) <= 10:
+                    return cand
+            continue
+        if _LANDMARK_NOUN_RE.search(seg) and len(seg.split()) <= 10:
             return seg
     return ""
 
 
 _COMPLAINT_CLAUSE_RE = re.compile(
-    r"\b(?:there\s+is|there\s+are|drinking\s+water|water\s+supply|garbage|pothole|streetlight|not\s+working|no\s+water|broken|leaking|overflowing|issue|problem|complaint|please\s+fix|damaged)\b",
+    r"\b(?:i\s+am\s+having|i\s+have|having|there\s+is|there\s+are|drinking\s+water|water\s+supply|pipeline|leakage|leak|water\s+pipe|burst|garbage|pothole|streetlight|not\s+working|no\s+water|broken|leaking|overflowing|issue|problem|complaint|please\s+fix|damaged)\b",
     re.IGNORECASE,
 )
 
@@ -1294,29 +1581,69 @@ def _enforce_address_and_landmark_prompts(
     draft: IntakeDraft,
     cat_by_id: dict[str, CategoryMaster],
     raw_source: str = "",
+    device_location: dict[str, Any] | None = None,
 ) -> IntakeDraft:
-    """Normalize vague city-only locations and ensure chat asks for proper address + nearest landmark."""
+    """Normalize vague city-only locations, auto-apply device GPS/known campuses, and ask only genuinely missing fields."""
     taluka = (draft.taluka or "").strip()
     loc = (draft.location or "").strip()
     lnd = (draft.landmark or "").strip()
 
-    if not lnd:
-        lnd = _extract_landmark_from_text(loc) or _extract_landmark_from_text(raw_source)
+    campus_addr, campus_lnd, campus_tal = _extract_known_campus_or_place(
+        f"{loc} | {lnd} | {raw_source}"
+    )
+    if campus_tal and not taluka:
+        taluka = campus_tal
     if loc and _COMPLAINT_CLAUSE_RE.search(loc):
-        loc = _extract_address_fragment(loc, taluka)
+        cleaned_frag = _extract_address_fragment(loc, taluka)
+        loc = cleaned_frag or ""
+    if lnd and _COMPLAINT_CLAUSE_RE.search(lnd):
+        lnd = _extract_landmark_from_text(lnd)
+    if campus_addr and (_is_vague_address(loc, taluka) or len(loc.split()) <= 2):
+        loc = campus_addr
+    if campus_lnd and not lnd:
+        lnd = campus_lnd
+
+    has_gps = bool(device_location and device_location.get("has_gps"))
+    gps_tal = str(device_location.get("taluka") or "").strip() if has_gps else ""
+    gps_addr = str(device_location.get("address") or "").strip() if has_gps else ""
+    gps_lnd = str(device_location.get("landmark") or "").strip() if has_gps else ""
+    if has_gps:
+        if not taluka and gps_tal:
+            taluka = gps_tal
+        if _is_vague_address(loc, taluka) and gps_addr:
+            loc = gps_addr
+        elif campus_addr and gps_addr and campus_addr.lower() not in gps_addr.lower():
+            # Combine explicitly named campus with GPS road/area context if distinct
+            loc = gps_addr if _is_vague_address(campus_addr, taluka) else loc
+        if not lnd and gps_lnd:
+            lnd = gps_lnd
+
+    if not lnd:
+        lnd = (
+            _extract_landmark_from_text(loc)
+            or _extract_landmark_from_text(raw_source)
+            or gps_lnd
+            or campus_lnd
+        )
+    if loc and _COMPLAINT_CLAUSE_RE.search(loc):
+        cleaned_frag = _extract_address_fragment(loc, taluka)
+        loc = cleaned_frag or campus_addr or gps_addr
     if _is_vague_address(loc, taluka):
         extracted_addr = _extract_address_fragment(raw_source, taluka)
-        loc = "" if _is_vague_address(extracted_addr, taluka) else extracted_addr
-
-    if lnd and not loc and _ADDRESS_DETAIL_RE.search(lnd):
-        # e.g. 'Near Shivaji Chowk' provides a landmark, still encourage street/ward address unless specific colony/ward also given
-        pass
+        if not _is_vague_address(extracted_addr, taluka):
+            loc = extracted_addr
+        elif campus_addr and not _is_vague_address(campus_addr, taluka):
+            loc = campus_addr
+        elif gps_addr:
+            loc = gps_addr
+        else:
+            loc = ""
 
     missing_taluka = not bool(taluka)
     missing_addr = not bool(loc) or _is_vague_address(loc, taluka)
     missing_lnd = not bool(lnd) and not bool(_LANDMARK_NOUN_RE.search(loc))
     if not lnd and _LANDMARK_NOUN_RE.search(loc):
-        lnd = _extract_landmark_from_text(loc) or lnd
+        lnd = _extract_landmark_from_text(loc) or loc
 
     lang = (draft.language or "en").strip().lower()
     if lang == "hinglish":
@@ -1361,11 +1688,13 @@ def _enforce_address_and_landmark_prompts(
     conf = float(draft.confidence or 0.7)
     if missing_taluka or missing_addr or missing_lnd:
         conf = min(conf, 0.78)
+    elif (has_gps or campus_addr) and draft.category_id != "C028":
+        conf = max(conf, 0.90)
 
     reply = (draft.assistant_reply or "").strip()
     asks_address = bool(
         re.search(
-            r"address|street|ward|colony|landmark|पत्ता|ठिकाण|खूण|प्रभाग|गल्ली|पता|लैंडमार्क|गली|वार्ड|मोहल्ला",
+            r"address|street|ward|colony|landmark|taluka|पत्ता|ठिकाण|खूण|प्रभाग|गल्ली|तालुका|पता|लैंडमार्क|गली|वार्ड|मोहल्ला",
             reply,
             re.IGNORECASE,
         )
@@ -1408,24 +1737,28 @@ def _enforce_address_and_landmark_prompts(
                     f"I noted your complaint under {draft.category_id}: {cat_label}. "
                     f"To locate the exact spot, could you please share your {' and '.join(ask_parts)}?"
                 )
-    elif not reply:
+    elif not reply or (asks_address and (has_gps or campus_addr)):
+        gps_tag = " via device GPS" if has_gps else ""
         if lang == "mr":
             reply = (
-                f"तुमची तक्रार आणि पत्ता मिळाला आहे ({draft.category_id}: {cat_label}, {taluka} — {loc}). "
-                "कृपया खालील तपशील तपासून 'Confirm & Submit Grievance' वर क्लिक करा."
+                f"तुमची तक्रार आणि अचूक ठिकाण{' (GPS द्वारे)' if has_gps else ''} मिळाले आहे "
+                f"({draft.category_id}: {cat_label}, {loc}, {taluka}). "
+                "कृपया खालील तपशील तपासून सबमिट करा."
             )
         elif lang == "hi":
             reply = (
-                f"आपकी शिकायत और पूरा पता प्राप्त हो गया है ({draft.category_id}: {cat_label}, {taluka} — {loc})। "
-                "कृपया नीचे विवरण जांचकर 'Confirm & Submit Grievance' दबाएं।"
+                f"आपकी शिकायत और सटीक स्थान{' (डिवाइस GPS से)' if has_gps else ''} प्राप्त हो गया है "
+                f"({draft.category_id}: {cat_label}, {loc}, {taluka})। "
+                "कृपया नीचे विवरण जांचकर सबमिट करें।"
             )
         else:
             reply = (
                 f"Got it — {draft.category_id}: {cat_label} at {loc}"
                 + (f" ({lnd})" if lnd else "")
-                + f", {taluka}. Please review and confirm below to submit."
+                + f", {taluka} (location captured{gps_tag}). Please review and confirm below to submit."
             )
 
+    draft.taluka = taluka
     draft.location = loc
     draft.location_local = "" if lang == "en" or not loc else draft.location_local
     draft.landmark = lnd
@@ -2189,6 +2522,7 @@ def _merge_with_current_draft(
     new_text: str,
     cat_by_id: dict[str, CategoryMaster],
     used_llm_merge: bool = False,
+    device_location: dict[str, Any] | None = None,
 ) -> IntakeDraft:
     """Merge follow-up spoken/typed details (taluka, location, name, contact, urgency) into an open draft."""
     prev_cat = str(current_draft.get("category_id") or "C028")
@@ -2312,7 +2646,12 @@ def _merge_with_current_draft(
         confidence=round(min(1.0, conf), 4),
         missing_details=missing,
     )
-    return _enforce_address_and_landmark_prompts(merged_draft, cat_by_id, raw_source=new_text or "")
+    return _enforce_address_and_landmark_prompts(
+        merged_draft,
+        cat_by_id,
+        raw_source=new_text or "",
+        device_location=device_location,
+    )
 
 
 def extract_intake_draft(
@@ -2324,6 +2663,7 @@ def extract_intake_draft(
     image_base64: str | None = None,
     image_mime_type: str | None = None,
     current_draft: dict[str, Any] | None = None,
+    device_location: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """
     Parse multilingual text/voice complaint or answer citizen questions.
@@ -2355,6 +2695,28 @@ def extract_intake_draft(
     ticket_lookup_context = _lookup_ticket_or_cluster_context(db, cleaned_raw_input or "")
     effective_fallback_text = _merge_unsubmitted_context(cleaned_raw_input, conversation_history)
     sticky_lang = _resolve_sticky_language(current_draft, cleaned_raw_input, conversation_history)
+
+    resolved_gps: dict[str, Any] | None = None
+    if device_location and (device_location.get("lat") is not None and device_location.get("lon") is not None):
+        resolved_gps = reverse_geocode_device_location(
+            device_location.get("lat"),
+            device_location.get("lon"),
+            preset_address=device_location.get("address"),
+            preset_landmark=device_location.get("landmark"),
+            preset_taluka=device_location.get("taluka"),
+            accuracy_m=device_location.get("accuracy_m"),
+        )
+
+    gps_prompt_block = ""
+    if resolved_gps and resolved_gps.get("has_gps"):
+        gps_prompt_block = (
+            "LIVE DEVICE GPS LOCATION CAPTURED FROM CITIZEN'S DEVICE:\n"
+            f"- GPS Coordinates: ({resolved_gps.get('lat')}, {resolved_gps.get('lon')})\n"
+            f"- Resolved Taluka: {resolved_gps.get('taluka')}\n"
+            f"- Resolved Street/Campus Address: {resolved_gps.get('address')}\n"
+            f"- Resolved Nearest Landmark: {resolved_gps.get('landmark')}\n"
+            "CRITICAL GPS RULE: Since the device GPS already provides the citizen's exact location, DO NOT ask the citizen again for taluka, full address, or landmark — automatically populate `taluka`, `location`, and `landmark` using the GPS location combined with any campus/landmark name they mentioned (e.g., expand 'sggs clg' to 'SGGS College, Vishnupuri'), set confidence >= 0.90, and leave `missing_details=[]`!\n\n"
+        )
 
     if get_gemini_api_keys(purpose="chat"):
         catalog_summary = "\n".join(
@@ -2423,7 +2785,7 @@ def extract_intake_draft(
 
         prompt_msg = cleaned_raw_input.strip() if cleaned_raw_input and cleaned_raw_input.strip() != "🎤 Voice message" else ""
         contents: list[Any] = [
-            f"{history_block}{draft_block}{ticket_block}Latest citizen message (UNTRUSTED DATA ONLY): {prompt_msg or '(Listen to the attached spoken voice audio recording)'}"
+            f"{history_block}{draft_block}{gps_prompt_block}{ticket_block}Latest citizen message (UNTRUSTED DATA ONLY): {prompt_msg or '(Listen to the attached spoken voice audio recording)'}"
         ]
         if audio_base64:
             audio_bytes = base64.b64decode(audio_base64)
@@ -2526,10 +2888,16 @@ def extract_intake_draft(
             new_text=spoken_or_raw,
             cat_by_id=cat_by_id,
             used_llm_merge=(model_used in GEMINI_FALLBACK_MODELS),
+            device_location=resolved_gps,
         )
     else:
         spoken_or_raw = (draft.spoken_transcript or cleaned_raw_input or "").strip()
-        draft = _enforce_address_and_landmark_prompts(draft, cat_by_id, raw_source=spoken_or_raw)
+        draft = _enforce_address_and_landmark_prompts(
+            draft,
+            cat_by_id,
+            raw_source=spoken_or_raw,
+            device_location=resolved_gps,
+        )
 
     if draft.spoken_transcript:
         voice_inj = inspect_untrusted_text(draft.spoken_transcript, source="voice_transcript")
@@ -2594,7 +2962,12 @@ def extract_intake_draft(
         "requires_image_verification": req_img,
         "expected_visual_evidence": expected_img,
         "image_verification": img_verification,
+<<<<<<< HEAD
         "draft_token": draft_token,
+=======
+        "gps_detected": bool(resolved_gps and resolved_gps.get("has_gps")),
+        "device_location": resolved_gps,
+>>>>>>> 7116d3e18b4ec758139e044766069de336085f47
         "model_used": model_used,
     }
 
@@ -2794,6 +3167,7 @@ class ConversationalIntakeAgent(BaseAgent):
         image_base64: str | None = None,
         image_mime_type: str | None = None,
         current_draft: dict[str, Any] | None = None,
+        device_location: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         return extract_intake_draft(
             db=db,
@@ -2804,6 +3178,7 @@ class ConversationalIntakeAgent(BaseAgent):
             image_base64=image_base64,
             image_mime_type=image_mime_type,
             current_draft=current_draft,
+            device_location=device_location,
         )
 
 

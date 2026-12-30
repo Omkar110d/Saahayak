@@ -14,10 +14,13 @@ from pathlib import Path
 _TMP_DIR = tempfile.TemporaryDirectory(prefix="saahayak_ext_test_", ignore_cleanup_errors=True)
 os.environ["DATABASE_URL"] = f"sqlite:///{Path(_TMP_DIR.name) / 'test_extensions.db'}"
 os.environ["GOOGLE_API_KEY"] = ""
+os.environ["SMTP_HOST"] = ""
 os.environ["SMTP_USER"] = ""
+os.environ["SMTP_PASS"] = ""
 os.environ["SMTP_PASSWORD"] = ""
 os.environ["LANGFUSE_PUBLIC_KEY"] = ""
 os.environ["LANGFUSE_SECRET_KEY"] = ""
+os.environ["SAAHAYAK_OFFLINE_GEOCODE"] = "1"
 
 BACKEND_DIR = Path(__file__).resolve().parent
 if str(BACKEND_DIR) not in sys.path:
@@ -1006,6 +1009,372 @@ def run_all_extension_tests() -> None:
         same_chat = client.get(f"/api/grievances/{single_w_tid}/chat")
         assert same_chat.status_code == 200
         assert len(same_chat.json()["messages"]) == 2
+
+        # Verify resolved/closed/not-approved tickets clear and suppress SLA breach alerts
+        with SessionLocal() as db:
+            resolved_row = db.query(Grievance).filter(Grievance.ticket_id == single_w_tid).first()
+            assert resolved_row is not None
+            resolved_row.status = "Resolved"
+            resolved_row.escalation_alert_sent = True
+            db.commit()
+
+        listed_res = client.get("/api/grievances")
+        assert listed_res.status_code == 200, listed_res.text
+        fetched_resolved = next(
+            t for t in listed_res.json()["grievances"] if t["ticket_id"] == single_w_tid
+        )
+        assert fetched_resolved["escalation_alert_sent"] is False, fetched_resolved
+        scan_after = client.post("/api/predictive/scan")
+        assert scan_after.status_code == 200, scan_after.text
+        with SessionLocal() as db:
+            refreshed = db.query(Grievance).filter(Grievance.ticket_id == single_w_tid).first()
+            assert refreshed is not None and refreshed.escalation_alert_sent is False
+
+        # Verify department-scoped SLA days change (5 -> 4 days) notifies citizen via Email + Chat
+        assert (
+            client.patch(
+                f"/api/grievances/{v4_multi_tid}/sla-days",
+                json={"sla_days": 4, "reason": "Unauthorized dept check"},
+                headers=san_headers,
+            ).status_code
+            == 403
+        )
+        # Attach a citizen email on v4_multi_tid so Email receipt explicitly targets citizen
+        with SessionLocal() as db:
+            v4_row = db.query(Grievance).filter(Grievance.ticket_id == v4_multi_tid).first()
+            assert v4_row is not None
+            v4_row.citizen_contact = "kiran.jadhav@example.com | +91-9844455577"
+            db.commit()
+
+        sla_patch_res = client.patch(
+            f"/api/grievances/{v4_multi_tid}/sla-days",
+            json={
+                "sla_days": 4,
+                "reason": "Expedited road inspection timeline from 5 days to 4 days.",
+            },
+            headers=road_insp_headers,
+        )
+        assert sla_patch_res.status_code == 200, sla_patch_res.text
+        sla_body = sla_patch_res.json()
+        assert sla_body["new_sla_days"] == 4, sla_body
+        assert sla_body["ticket"]["sla_days"] == 4, sla_body["ticket"]
+        assert sla_body["ticket"]["sla_days_override"] == 4, sla_body["ticket"]
+        assert sla_body["ticket"]["sla_deadline"] == sla_body["ticket"]["level_deadline_at"]
+        assert sla_body["notifications"]["email"]["to"] == "kiran.jadhav@example.com"
+        assert "4d" in sla_body["notifications"]["email"]["subject"], sla_body["notifications"]["email"]
+
+        # Verify citizen complaint chat thread immediately shows the department's SLA update
+        v4_chat = client.get(f"/api/grievances/{v4_multi_tid}/chat")
+        assert v4_chat.status_code == 200, v4_chat.text
+        v4_msgs = v4_chat.json()["messages"]
+        assert len(v4_msgs) == 1, v4_msgs
+        assert v4_msgs[0]["action_type"] == "OFFICER_CHAT_UPDATE", v4_msgs[0]
+        assert "4 day(s)" in v4_msgs[0]["text"], v4_msgs[0]
+        assert "Expedited road inspection timeline" in v4_msgs[0]["text"], v4_msgs[0]
+
+        # Verify Forgot Password + Reset Password OTP lifecycle
+        fp_signup = client.post(
+            "/api/auth/signup",
+            json={
+                "name": "Meera Deshmukh",
+                "email": "meera.reset@example.com",
+                "contact": "+91-9877711223",
+                "password": "oldpass123",
+                "role": "citizen",
+                "taluka": "Nanded",
+            },
+        )
+        assert fp_signup.status_code == 200, fp_signup.text
+
+        fp_req = client.post(
+            "/api/auth/forgot-password",
+            json={"email": "meera.reset@example.com", "expected_role": "citizen"},
+        )
+        assert fp_req.status_code == 200, fp_req.text
+        reset_code_val = fp_req.json().get("preview_code")
+        assert reset_code_val and len(reset_code_val) == 6, fp_req.json()
+
+        # Synthetic .invalid demo officers reject OTP cleanly
+        assert (
+            client.post(
+                "/api/auth/forgot-password",
+                json={"email": "demo-water@example.invalid", "expected_role": "officer"},
+            ).status_code
+            == 400
+        )
+
+        # Officer email requested via citizen role or officer role NEVER leaks preview_code
+        off_fp = client.post(
+            "/api/auth/forgot-password",
+            json={"email": MAIN_OFFICER_EMAIL, "expected_role": "officer"},
+        )
+        assert off_fp.status_code == 200, off_fp.text
+        assert "preview_code" not in off_fp.json(), off_fp.json()
+
+        # Wrong OTP fails, valid OTP resets password, old password stops working, new password signs in
+        assert (
+            client.post(
+                "/api/auth/reset-password",
+                json={
+                    "email": "meera.reset@example.com",
+                    "code": "000000" if reset_code_val != "000000" else "999999",
+                    "new_password": "newpass456",
+                    "expected_role": "citizen",
+                },
+            ).status_code
+            == 400
+        )
+        fp_reset_ok = client.post(
+            "/api/auth/reset-password",
+            json={
+                "email": "meera.reset@example.com",
+                "code": reset_code_val,
+                "new_password": "newpass456",
+                "expected_role": "citizen",
+            },
+        )
+        assert fp_reset_ok.status_code == 200, fp_reset_ok.text
+        # OTP cannot be reused
+        assert (
+            client.post(
+                "/api/auth/reset-password",
+                json={
+                    "email": "meera.reset@example.com",
+                    "code": reset_code_val,
+                    "new_password": "anotherpass",
+                    "expected_role": "citizen",
+                },
+            ).status_code
+            == 400
+        )
+        assert (
+            client.post(
+                "/api/auth/login",
+                json={"email": "meera.reset@example.com", "password": "oldpass123", "expected_role": "citizen"},
+            ).status_code
+            == 401
+        )
+        assert (
+            client.post(
+                "/api/auth/login",
+                json={"email": "meera.reset@example.com", "password": "newpass456", "expected_role": "citizen"},
+            ).status_code
+            == 200
+        )
+
+        # Verify direct Email Reset Link token flow (shr1 token -> verify -> reset password -> single-use replay blocked)
+        fp_req_2 = client.post(
+            "/api/auth/forgot-password",
+            json={"email": "meera.reset@example.com", "expected_role": "citizen"},
+        )
+        assert fp_req_2.status_code == 200, fp_req_2.text
+        link_token = fp_req_2.json().get("preview_reset_token")
+        assert link_token and link_token.startswith("shr1."), fp_req_2.json()
+
+        ver_link = client.get(f"/api/auth/reset-token/verify?token={link_token}")
+        assert ver_link.status_code == 200 and ver_link.json()["valid"] is True, ver_link.text
+        assert ver_link.json()["email"] == "meera.reset@example.com"
+
+        link_reset = client.post(
+            "/api/auth/reset-password",
+            json={"reset_token": link_token, "new_password": "linkpass789"},
+        )
+        assert link_reset.status_code == 200, link_reset.text
+        # Token cannot be verified or reused after password update
+        assert client.get(f"/api/auth/reset-token/verify?token={link_token}").status_code == 400
+        assert (
+            client.post(
+                "/api/auth/reset-password",
+                json={"reset_token": link_token, "new_password": "hackpass"},
+            ).status_code
+            == 400
+        )
+        assert (
+            client.post(
+                "/api/auth/login",
+                json={"email": "meera.reset@example.com", "password": "linkpass789", "expected_role": "citizen"},
+            ).status_code
+            == 200
+        )
+
+        # Verify Location-Scoped RAG & Duplicate Clustering (Vishnupuri vs Shivaji Nagar vs Bhokar)
+        shivaji_res = client.post(
+            "/api/grievances/confirm",
+            json={
+                "citizen_name": "Rohan Kulkarni",
+                "citizen_contact": "+91-9811122233",
+                "raw_input": "Water leakage on the road and non-functional street lights in Shivaji Nagar industrial area for 10 days.",
+                "language": "en",
+                "category_id": "C003",
+                "description": "Water leakage on the road and non-functional street lights in Shivaji Nagar industrial area.",
+                "location": "Shivaji Nagar Industrial Area",
+                "taluka": "Nanded",
+                "urgency": "HIGH",
+                "sentiment": "CONCERNED",
+                "confidence": 0.90,
+            },
+        )
+        assert shivaji_res.status_code == 200, shivaji_res.text
+        shivaji_data = shivaji_res.json()
+        # Shivaji Nagar RAG precedents must stay inside Shivaji Nagar / Nanded (no Bhokar/Himayatnagar)
+        for p in shivaji_data["similar_cases"]:
+            assert (p.get("broad_location_taluka") or "").lower() == "nanded", p
+            assert "shivaji" in (p.get("broad_location_locality") or "").lower(), p
+
+        vishnu_1 = client.post(
+            "/api/grievances/confirm",
+            json={
+                "citizen_name": "Omkar Test",
+                "citizen_contact": "+91-9811122244",
+                "raw_input": "Water pipeline leakage, non-functional streetlights, and fallen electric cables near SGS College, Vishnupuri.",
+                "language": "en",
+                "category_id": "C003",
+                "description": "Water pipeline leakage, non-functional streetlights, and fallen electric cables near SGS College, Vishnupuri.",
+                "location": "Near SGS College, Vishnupuri (Landmark: SGGS College Vishnupuri)",
+                "taluka": "Nanded",
+                "urgency": "CRITICAL",
+                "sentiment": "URGENT",
+                "confidence": 0.90,
+            },
+        )
+        assert vishnu_1.status_code == 200, vishnu_1.text
+        v1_data = vishnu_1.json()
+        # Vishnupuri must NEVER pull cross-locality precedents from Bhokar or Shivaji Nagar, nor cluster with Shivaji Nagar!
+        assert v1_data["similar_cases"] == [], v1_data["similar_cases"]
+        assert v1_data["ticket"]["incident_id"] != shivaji_data["ticket"]["incident_id"]
+        assert v1_data["cluster_info"]["is_duplicate"] is False
+
+        vishnu_2 = client.post(
+            "/api/grievances/confirm",
+            json={
+                "citizen_name": "Asha Test",
+                "citizen_contact": "+91-9811122255",
+                "raw_input": "Water leakage problem in Vishnupuri area along with non-functional streetlights and fallen cables.",
+                "language": "en",
+                "category_id": "C003",
+                "description": "Water leakage problem in Vishnupuri area along with non-functional streetlights and fallen electricity cables.",
+                "location": "gali no.4 (Landmark: latur fata)",
+                "taluka": "Nanded",
+                "urgency": "CRITICAL",
+                "sentiment": "URGENT",
+                "confidence": 0.90,
+            },
+        )
+        assert vishnu_2.status_code == 200, vishnu_2.text
+        v2_data = vishnu_2.json()
+        assert v2_data["ticket"]["incident_id"] == v1_data["ticket"]["incident_id"], v2_data
+        assert v2_data["ticket"]["incident_id"] != shivaji_data["ticket"]["incident_id"]
+
+        # Verify universal location guard across other categories, vague locations, numbered wards & Marathi
+        from app.agents.location_utils import are_locations_compatible
+
+        # 1) Vague 'Local street' must NOT merge with 'Near Bus Stand, Hudco New Nanded'
+        assert not are_locations_compatible(
+            taluka_a="Nanded",
+            location_a="Local street",
+            text_a="Pothole on local street",
+            taluka_b="Nanded",
+            location_b="Near Bus Stand, Hudco New Nanded",
+            text_b="Potholes near Hudco New Nanded",
+            strict_duplicate=True,
+        )[0]
+        # 2) Different wards/sectors in same area must NOT merge
+        assert not are_locations_compatible(
+            taluka_a="Nanded",
+            location_a="Ward 4, CIDCO",
+            taluka_b="Nanded",
+            location_b="Ward 9, CIDCO",
+            strict_duplicate=True,
+        )[0]
+        # 3) Different garbage/ration categories & villages in Bhokar / Kinwat stay separated
+        assert not are_locations_compatible(
+            taluka_a="Kinwat",
+            location_a="Open dumping near Kinhi",
+            text_a="Open dumping near Kinhi",
+            taluka_b="Kinwat",
+            location_b="Open dumping near Islapur",
+            text_b="Open dumping near Islapur",
+            strict_duplicate=True,
+        )[0]
+        # 4) Marathi/Devanagari locations compare properly without collapsing
+        assert not are_locations_compatible(
+            taluka_a="Nanded",
+            location_a="विष्णुपुरी",
+            text_a="विष्णुपुरी येथे कचरा समस्या",
+            taluka_b="Nanded",
+            location_b="शिवाजी नगर",
+            text_b="शिवाजी नगर येथे कचरा समस्या",
+            strict_duplicate=True,
+        )[0]
+        assert are_locations_compatible(
+            taluka_a="Nanded",
+            location_a="विष्णुपुरी",
+            taluka_b="Nanded",
+            location_b="Vishnupuri",
+            strict_duplicate=True,
+        )[0]
+        # 5) Empty taluka & empty location never auto-merge blindly
+        assert not are_locations_compatible(
+            taluka_a="",
+            location_a="",
+            text_a="Pothole issue",
+            taluka_b="",
+            location_b="",
+            text_b="Pothole issue",
+            strict_duplicate=True,
+        )[0]
+
+        # Verify Device GPS reverse-geocoding & automatic intake completion without redundant prompts
+        rev_res = client.post(
+            "/api/location/reverse-geocode",
+            json={"lat": 19.1114, "lon": 77.2921, "accuracy_m": 15.0},
+        )
+        assert rev_res.status_code == 200, rev_res.text
+        rev_body = rev_res.json()
+        assert rev_body["has_gps"] is True and rev_body["taluka"] == "Nanded", rev_body
+        assert "Vishnupuri" in rev_body["address"], rev_body
+
+        # 1) Citizen complains with GPS active ("broken water pipe right here") -> AI skips address prompts!
+        gps_intake = client.post(
+            "/api/intake/draft",
+            json={
+                "raw_input": "There is a broken water pipe right here in front of me.",
+                "device_location": {"lat": 19.2470, "lon": 77.6740},
+            },
+        )
+        assert gps_intake.status_code == 200, gps_intake.text
+        gps_draft = gps_intake.json()["draft"]
+        assert gps_draft["taluka"] == "Bhokar", gps_draft
+        assert "Bhokar" in gps_draft["location"], gps_draft
+        assert gps_draft["landmark"], gps_draft
+        assert gps_draft["missing_details"] == [], gps_draft
+        assert gps_draft["gps_detected"] is True, gps_draft
+
+        # 2) Citizen mentions 'sggs clg' (even with raw GPS or colloquially) -> resolves cleanly without nagging
+        sggs_intake = client.post(
+            "/api/intake/draft",
+            json={
+                "raw_input": "i am having water pipeline leakage in sggs clg",
+                "device_location": {"lat": 19.1114, "lon": 77.2921},
+            },
+        )
+        assert sggs_intake.status_code == 200, sggs_intake.text
+        sggs_draft = sggs_intake.json()["draft"]
+        assert sggs_draft["taluka"] == "Nanded", sggs_draft
+        assert "SGGS" in sggs_draft["location"] and "Vishnupuri" in sggs_draft["location"], sggs_draft
+        assert "SGGS" in sggs_draft["landmark"], sggs_draft
+        assert sggs_draft["missing_details"] == [], sggs_draft
+
+        # 3) Without GPS or campus name, 'sggs clg' alone also resolves cleanly
+        sggs_text_only = client.post(
+            "/api/intake/draft",
+            json={"raw_input": "water pipeline leakage in sggs clg"},
+        )
+        assert sggs_text_only.status_code == 200, sggs_text_only.text
+        sggs_t_draft = sggs_text_only.json()["draft"]
+        assert sggs_t_draft["taluka"] == "Nanded", sggs_t_draft
+        assert "SGGS" in sggs_t_draft["location"], sggs_t_draft
+        assert sggs_t_draft["missing_details"] == [], sggs_t_draft
 
         print("[PASS] Department Officer Scoping + Address/Landmark Intake + AI vs Real Photo Forensics + Per-Ticket Chat")
         print("\nALL 7 HACKFUSION EXTENSIONS + DEPARTMENT SCOPING VERIFIED SUCCESSFULLY!")

@@ -211,6 +211,7 @@ class Grievance(Base):
     policy_gate_reason = Column(Text, nullable=True)
     retrieved_precedents = Column(Text, nullable=True)
     sla_deadline = Column(String, nullable=True)
+    sla_days_override = Column(Integer, nullable=True)
     predicted_breach_risk = Column(Float, nullable=True)
     escalation_alert_sent = Column(Boolean, default=False)
     resolution_text = Column(Text, nullable=True)
@@ -250,9 +251,26 @@ class User(Base):
     created_at = Column(DateTime, default=_utcnow)
 
 
+<<<<<<< HEAD
 AI_SYSTEM_ACTOR = "AI_SYSTEM"
 HUMAN_OFFICER_ACTOR = "HUMAN_OFFICER"
 CITIZEN_ACTOR = "CITIZEN"
+=======
+class PasswordResetCode(Base):
+    """Short-lived password reset OTP codes for Sign In account recovery."""
+
+    __tablename__ = "password_reset_codes"
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    user_id = Column(Integer, ForeignKey("users.id"), nullable=False, index=True)
+    email = Column(String, nullable=False, index=True)
+    role = Column(String, nullable=False)
+    code_hash = Column(String, nullable=False)
+    attempts = Column(Integer, default=0)
+    used = Column(Boolean, default=False)
+    expires_at = Column(DateTime, nullable=False)
+    created_at = Column(DateTime, default=_utcnow)
+>>>>>>> 7116d3e18b4ec758139e044766069de336085f47
 
 
 class AuditLog(Base):
@@ -533,6 +551,7 @@ def init_db() -> None:
             ("citizen_reminder_sent_at", "TIMESTAMP"),
             ("repair_verification_json", "TEXT"),
             ("security_flags_json", "TEXT"),
+            ("sla_days_override", "INTEGER"),
         ],
     )
     with engine.begin() as conn:

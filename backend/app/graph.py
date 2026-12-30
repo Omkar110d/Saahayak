@@ -124,8 +124,20 @@ def _timed_step():
 
 
 @_safe_observe(name="rag_memory_retrieval", as_type="retriever")
-def _step_rag_retrieval(query_text: str, category_id: str | None, k: int = 3) -> dict[str, Any]:
-    return case_memory_agent.run(query_text=query_text, category_id=category_id, k=k)
+def _step_rag_retrieval(
+    query_text: str,
+    category_id: str | None,
+    k: int = 3,
+    taluka: str | None = None,
+    location: str | None = None,
+) -> dict[str, Any]:
+    return case_memory_agent.run(
+        query_text=query_text,
+        category_id=category_id,
+        k=k,
+        taluka=taluka,
+        location=location,
+    )
 
 
 @_safe_observe(name="duplicate_clustering", as_type="span")
@@ -136,6 +148,7 @@ def _step_duplicate_clustering(
     category_id: str | None,
     urgency: str,
     summary: str,
+    location: str | None = None,
 ) -> dict[str, Any]:
     embedding = encode_text(query_text)
     return duplicate_detector_agent.run(
@@ -145,6 +158,7 @@ def _step_duplicate_clustering(
         category_id=category_id,
         urgency=urgency,
         summary=summary,
+        location=location,
     )
 
 
@@ -233,6 +247,7 @@ def run_intake_agent(
     image_base64: str | None = None,
     image_mime_type: str | None = None,
     current_draft: dict[str, Any] | None = None,
+    device_location: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Execute Agent 01 (Conversational Intake) with Langfuse + SQLite tracing."""
     lf_trace_id, langfuse_url = _current_langfuse_info()
@@ -248,6 +263,7 @@ def run_intake_agent(
             image_base64=image_base64,
             image_mime_type=image_mime_type,
             current_draft=current_draft,
+            device_location=device_location,
         )
 
     _record_span(
@@ -482,7 +498,13 @@ def run_grievance_pipeline(
 
     # 1. RAG Case Memory (Agent 03) + Prompt-Injection Sanitization of Retrieved Precedents
     with _timed_step() as t1:
-        rag_result = _step_rag_retrieval(query_text=query_text, category_id=category_id, k=3)
+        rag_result = _step_rag_retrieval(
+            query_text=query_text,
+            category_id=category_id,
+            k=3,
+            taluka=taluka,
+            location=location,
+        )
         raw_similar_cases = rag_result["similar_cases"]
         similar_cases, rag_findings = sanitize_precedents_for_prompt(raw_similar_cases)
         if rag_findings:
@@ -491,7 +513,7 @@ def run_grievance_pipeline(
     buffered_spans.append((
         "rag_retrieval",
         case_memory_agent.display_name,
-        {"query_text": query_text, "category_id": category_id, "k": 3},
+        {"query_text": query_text, "category_id": category_id, "taluka": taluka, "location": location, "k": 3},
         {
             "match_count": len(similar_cases),
             "evidence_rationale": evidence_rationale,
@@ -507,6 +529,7 @@ def run_grievance_pipeline(
             db=db,
             query_text=query_text,
             taluka=taluka,
+            location=location,
             category_id=category_id,
             urgency=urgency,
             summary=safe_desc or safe_raw,
@@ -514,7 +537,7 @@ def run_grievance_pipeline(
     buffered_spans.append((
         "duplicate_clustering",
         duplicate_detector_agent.display_name,
-        {"taluka": taluka, "category_id": category_id, "urgency": urgency},
+        {"taluka": taluka, "location": location, "category_id": category_id, "urgency": urgency},
         cluster_info,
         t2["ms"],
     ))

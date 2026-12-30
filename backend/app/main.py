@@ -7,14 +7,16 @@ import hmac
 import json
 import os
 import re
+import secrets
 import sys
+import urllib.parse
 import uuid
 from contextlib import asynccontextmanager
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
-from fastapi import Depends, FastAPI, Header, HTTPException, Query
+from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
@@ -32,12 +34,14 @@ from app.agents.actions import (  # noqa: E402
     notify_citizen_status_update,
     notify_department_supervisor_prebreach,
     record_status_transition,
+    send_password_reset_email,
 )
 from app.agents.intake import (  # noqa: E402
     IMAGE_REQUIRED_CATEGORIES,
     TALUKA_LIST,
     category_requires_image,
     reply_to_ticket_followup,
+    reverse_geocode_device_location,
     synthesize_speech_base64,
     verify_grievance_image,
 )
@@ -61,6 +65,7 @@ from app.database import (  # noqa: E402
     IncidentCluster,
     IntakeDraftSession,
     LocalRule,
+    PasswordResetCode,
     PolicyVersion,
     PolicyVersionLog,
     SessionLocal,
@@ -83,7 +88,16 @@ from app.policy_manager import (  # noqa: E402
     resolve_effective_policy,
     validate_answers_against_fields,
 )
+<<<<<<< HEAD
 from app.security import create_auth_token, verify_auth_token, verify_draft_token  # noqa: E402
+=======
+from app.security import (  # noqa: E402
+    create_auth_token,
+    create_password_reset_token,
+    verify_auth_token,
+    verify_password_reset_token,
+)
+>>>>>>> 7116d3e18b4ec758139e044766069de336085f47
 from app.verification import verify_repair_evidence  # noqa: E402
 from app.workflows import (  # noqa: E402
     create_linked_tasks,
@@ -146,6 +160,21 @@ class ChatTurn(BaseModel):
     text: str
 
 
+class DeviceLocationInput(BaseModel):
+    lat: float | None = None
+    lon: float | None = None
+    accuracy_m: float | None = None
+    address: str | None = None
+    landmark: str | None = None
+    taluka: str | None = None
+
+
+class ReverseGeocodeRequest(BaseModel):
+    lat: float = Field(..., ge=-90.0, le=90.0)
+    lon: float = Field(..., ge=-180.0, le=180.0)
+    accuracy_m: float | None = None
+
+
 class IntakeDraftRequest(BaseModel):
     raw_input: str = Field(default="")
     citizen_name: str | None = None
@@ -158,6 +187,7 @@ class IntakeDraftRequest(BaseModel):
     attachments: list[AttachmentMeta] = Field(default_factory=list)
     conversation_history: list[ChatTurn] = Field(default_factory=list)
     current_draft: dict[str, Any] | None = None
+    device_location: DeviceLocationInput | None = None
 
 
 class TTSRequest(BaseModel):
@@ -308,6 +338,19 @@ class LoginRequest(BaseModel):
     expected_role: str | None = None
 
 
+class ForgotPasswordRequest(BaseModel):
+    email: str = Field(..., min_length=4)
+    expected_role: str | None = None
+
+
+class ResetPasswordRequest(BaseModel):
+    email: str | None = None
+    code: str | None = None
+    reset_token: str | None = None
+    new_password: str = Field(..., min_length=4)
+    expected_role: str | None = None
+
+
 class DemoAuthRequest(BaseModel):
     role: str = Field(default="citizen")
     department_id: str | None = None
@@ -340,6 +383,12 @@ class ReassignRequest(BaseModel):
     assignee: str | None = None
     officer_name: str = "District Duty Officer"
     notes: str = "Reassigned via Officer Command Centre."
+
+
+class UpdateSlaDaysRequest(BaseModel):
+    sla_days: int = Field(..., ge=1, le=90)
+    reason: str = ""
+    officer_name: str = "Department Duty Officer"
 
 
 class WorkOrderRequest(BaseModel):
@@ -404,6 +453,21 @@ def _sanitize_trace_value(value: Any) -> Any:
                 cleaned[k] = _sanitize_trace_value(v)
         return cleaned
     return value
+
+
+_TERMINAL_NO_ALERT_STATUSES = {
+    "resolved",
+    "closed",
+    "not approved",
+    "rejected",
+    "declined",
+    "auto_resolved",
+}
+
+
+def _is_terminal_no_alert_status(status: str | None) -> bool:
+    """Return True for finished or declined statuses that must never display active SLA alerts."""
+    return str(status or "").strip().lower() in _TERMINAL_NO_ALERT_STATUSES
 
 
 def _derive_approval_state(g: Grievance) -> tuple[str, str]:
@@ -497,7 +561,8 @@ def _serialize_grievance(
         "approval_label": _derive_approval_state(g)[1],
         "sensitive": sensitive,
         "identity_hiding": identity_hiding,
-        "sla_days": cat.sla_days if cat else None,
+        "sla_days": g.sla_days_override if g.sla_days_override is not None else (cat.sla_days if cat else None),
+        "sla_days_override": g.sla_days_override,
         "policy_version": g.policy_version or "V1",
         "answers": _safe_load_json(g.answers_json, {}),
         "missing_fields": _safe_load_json(g.missing_fields_json, []),
@@ -517,7 +582,7 @@ def _serialize_grievance(
         "retrieved_precedents": precedents,
         "sla_deadline": g.sla_deadline,
         "predicted_breach_risk": g.predicted_breach_risk,
-        "escalation_alert_sent": g.escalation_alert_sent,
+        "escalation_alert_sent": False if _is_terminal_no_alert_status(g.status) else g.escalation_alert_sent,
         "resolution_text": g.resolution_text,
         "attachments": attachments,
         "is_owner": is_owner,
@@ -838,6 +903,234 @@ def login_user(payload: LoginRequest, db: Session = Depends(get_db)) -> dict[str
     return {"user": _serialize_user(user, db), "token": create_auth_token(user, db=db)}
 
 
+def _resolve_frontend_base_url(request: Request) -> str:
+    configured = (os.getenv("FRONTEND_URL") or "").strip()
+    if configured:
+        return configured.rstrip("/")
+    origin = (request.headers.get("origin") or "").strip()
+    if origin.startswith("http://") or origin.startswith("https://"):
+        return origin.rstrip("/")
+    referer = (request.headers.get("referer") or "").strip()
+    if referer.startswith("http://") or referer.startswith("https://"):
+        parts = urllib.parse.urlsplit(referer)
+        if parts.scheme and parts.netloc:
+            return f"{parts.scheme}://{parts.netloc}"
+    return "http://localhost:5173"
+
+
+@app.post("/api/auth/forgot-password")
+def forgot_password(
+    payload: ForgotPasswordRequest,
+    request: Request,
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    """Issue a 6-digit password reset OTP + email verification link to the registered user."""
+    email = payload.email.strip().lower()
+    expected_role = str(payload.expected_role or "").strip().lower()
+
+    if email.endswith(".invalid") or email == "demo-officer@saahayak.local":
+        raise HTTPException(
+            status_code=400,
+            detail="Synthetic demo department accounts (@example.invalid) do not receive email codes — use password 'demo1234' or the 1-click officer list.",
+        )
+
+    generic_resp: dict[str, Any] = {
+        "ok": True,
+        "message": f"If an account exists for {email}, a verification email with a Reset Password link and 6-digit OTP code has been sent.",
+        "expires_in_minutes": 15,
+    }
+
+    user = db.query(User).filter(User.email == email).first()
+    if user is None:
+        return generic_resp
+    if expected_role in {"citizen", "officer"} and user.role != expected_role:
+        return generic_resp
+
+    code = f"{secrets.randbelow(1_000_000):06d}"
+    now_utc = datetime.now(timezone.utc)
+
+    # Invalidate prior active reset codes for this user
+    db.query(PasswordResetCode).filter(
+        PasswordResetCode.user_id == user.id,
+        PasswordResetCode.used.is_(False),
+    ).update({"used": True})
+
+    reset_entry = PasswordResetCode(
+        user_id=user.id,
+        email=email,
+        role=user.role,
+        code_hash=_hash_password(code),
+        attempts=0,
+        used=False,
+        expires_at=now_utc + timedelta(minutes=15),
+        created_at=now_utc,
+    )
+    db.add(reset_entry)
+    db.commit()
+    db.refresh(reset_entry)
+
+    reset_token = create_password_reset_token(
+        reset_id=reset_entry.id,
+        user=user,
+        code=code,
+        db=db,
+        ttl_seconds=900,
+    )
+    frontend_base = _resolve_frontend_base_url(request)
+    portal_path = "/officer" if user.role == "officer" else "/citizen"
+    reset_url = f"{frontend_base}{portal_path}?reset_token={urllib.parse.quote(reset_token)}"
+
+    mail_res = send_password_reset_email(
+        to_email=email,
+        recipient_name=user.name or "User",
+        code=code,
+        role=user.role,
+        expires_minutes=15,
+        reset_url=reset_url,
+    )
+    smtp_configured = bool(
+        (os.getenv("SMTP_HOST") or "").strip()
+        and (os.getenv("SMTP_USER") or "").strip()
+        and (os.getenv("SMTP_PASS") or "").strip()
+    )
+    if mail_res.get("simulated") and not smtp_configured and user.role == "citizen":
+        generic_resp["simulated"] = True
+        generic_resp["preview_code"] = code
+        generic_resp["preview_reset_token"] = reset_token
+    return generic_resp
+
+
+def _validate_reset_row_usable(db: Session, reset_row: PasswordResetCode | None) -> PasswordResetCode:
+    if reset_row is None or bool(reset_row.used):
+        raise HTTPException(
+            status_code=400,
+            detail="Verification link or OTP code is invalid, expired, or has already been used.",
+        )
+    now_utc = datetime.now(timezone.utc)
+    exp_utc = (
+        reset_row.expires_at.replace(tzinfo=timezone.utc)
+        if reset_row.expires_at and reset_row.expires_at.tzinfo is None
+        else reset_row.expires_at
+    )
+    if exp_utc is None or now_utc > exp_utc or int(reset_row.attempts or 0) >= 5:
+        reset_row.used = True
+        db.commit()
+        raise HTTPException(
+            status_code=400,
+            detail="Verification code or reset link expired. Please request a new one.",
+        )
+    return reset_row
+
+
+@app.get("/api/auth/reset-token/verify")
+def verify_reset_token_endpoint(
+    token: str = Query(..., min_length=10),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    """Validate an email password-reset link token before showing the New Password form."""
+    claims = verify_password_reset_token(token, db=db)
+    if not claims:
+        raise HTTPException(
+            status_code=400,
+            detail="Password reset link is invalid or expired. Please request a new reset email.",
+        )
+    rid = claims.get("rid")
+    uid = claims.get("uid")
+    reset_row = (
+        db.query(PasswordResetCode)
+        .filter(
+            PasswordResetCode.id == rid,
+            PasswordResetCode.user_id == uid,
+        )
+        .first()
+    )
+    _validate_reset_row_usable(db, reset_row)
+    user = db.query(User).filter(User.id == uid).first()
+    if user is None:
+        raise HTTPException(status_code=400, detail="Account not found for reset link.")
+    return {
+        "valid": True,
+        "email": user.email,
+        "role": user.role,
+    }
+
+
+@app.post("/api/auth/reset-password")
+def reset_password(
+    payload: ResetPasswordRequest,
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    """Verify either an email reset link token OR 6-digit OTP code and update the password."""
+    clean_token = (payload.reset_token or "").strip()
+    if clean_token:
+        claims = verify_password_reset_token(clean_token, db=db)
+        if not claims:
+            raise HTTPException(
+                status_code=400,
+                detail="Password reset link is invalid or expired. Please request a new one.",
+            )
+        rid = claims.get("rid")
+        uid = claims.get("uid")
+        token_code = str(claims.get("code") or "")
+        user = db.query(User).filter(User.id == uid).first()
+        if user is None:
+            raise HTTPException(status_code=400, detail="Invalid or expired reset link.")
+        reset_row = _validate_reset_row_usable(
+            db,
+            db.query(PasswordResetCode)
+            .filter(
+                PasswordResetCode.id == rid,
+                PasswordResetCode.user_id == user.id,
+            )
+            .first(),
+        )
+        if not _verify_password(token_code, reset_row.code_hash):
+            raise HTTPException(status_code=400, detail="Invalid or expired reset link.")
+    else:
+        email = (payload.email or "").strip().lower()
+        clean_code = (payload.code or "").strip()
+        expected_role = str(payload.expected_role or "").strip().lower()
+
+        if not email or len(clean_code) < 4:
+            raise HTTPException(status_code=400, detail="Provide your email and 6-digit verification code.")
+        if email.endswith(".invalid") or email == "demo-officer@saahayak.local":
+            raise HTTPException(
+                status_code=400,
+                detail="Synthetic demo department accounts cannot be reset via OTP.",
+            )
+
+        user = db.query(User).filter(User.email == email).first()
+        if user is None or (expected_role in {"citizen", "officer"} and user.role != expected_role):
+            raise HTTPException(status_code=400, detail="Invalid or expired verification code.")
+
+        reset_row = _validate_reset_row_usable(
+            db,
+            db.query(PasswordResetCode)
+            .filter(
+                PasswordResetCode.user_id == user.id,
+                PasswordResetCode.used.is_(False),
+            )
+            .order_by(PasswordResetCode.id.desc())
+            .first(),
+        )
+        if not _verify_password(clean_code, reset_row.code_hash):
+            reset_row.attempts = int(reset_row.attempts or 0) + 1
+            if reset_row.attempts >= 5:
+                reset_row.used = True
+            db.commit()
+            raise HTTPException(status_code=400, detail="Invalid or expired verification code.")
+
+    user.password_hash = _hash_password(payload.new_password)
+    reset_row.used = True
+    db.commit()
+    return {
+        "ok": True,
+        "email": user.email,
+        "role": user.role,
+        "message": "Password updated successfully. You can now sign in with your new password.",
+    }
+
+
 @app.get("/api/auth/demo-officers")
 def list_demo_officers(db: Session = Depends(get_db)) -> dict[str, Any]:
     """List pre-provisioned department officer demo logins from department_directory plus ticket counts."""
@@ -1029,6 +1322,16 @@ def _default_assistant_reply(draft: dict[str, Any]) -> str:
     return base + (" Please upload a real photo of the issue for verification." if needs_photo else "")
 
 
+@app.post("/api/location/reverse-geocode")
+def reverse_geocode_endpoint(payload: ReverseGeocodeRequest) -> dict[str, Any]:
+    """Resolve browser/device GPS coordinates into street address, landmark, and taluka."""
+    return reverse_geocode_device_location(
+        payload.lat,
+        payload.lon,
+        accuracy_m=payload.accuracy_m,
+    )
+
+
 @app.post("/api/intake/draft")
 def create_intake_draft(
     payload: IntakeDraftRequest, db: Session = Depends(get_db)
@@ -1049,6 +1352,7 @@ def create_intake_draft(
         image_base64=payload.image_base64,
         image_mime_type=payload.image_mime_type,
         current_draft=payload.current_draft,
+        device_location=payload.device_location.model_dump() if payload.device_location else None,
     )
     draft = intake_result["draft"]
     reply_text = _default_assistant_reply(draft)
@@ -1728,6 +2032,193 @@ def reassign_grievance(
     return {"ticket": _serialize_single_grievance(db, grievance, include_pii=True)}
 
 
+def _format_sla_update_chat_message(
+    *,
+    lang: str,
+    dept_name: str,
+    officer_name: str,
+    prev_sla_days: int,
+    new_sla_days: int,
+    deadline_date: str,
+    reason: str,
+) -> str:
+    """Build localized complaint-chat update message when a department changes SLA days."""
+    clean_reason = reason.strip()
+    if lang == "mr":
+        base = (
+            f"विभाग SLA कालमर्यादा अद्यतन ({dept_name} — {officer_name}): "
+            f"या तक्रारीचा निवारण कालावधी {prev_sla_days} दिवसांवरून {new_sla_days} दिवसांपर्यंत बदलला आहे "
+            f"(नवीन अंतिम मुदत: {deadline_date})."
+        )
+        return f"{base} कारण: {clean_reason}" if clean_reason else base
+    if lang == "hi":
+        base = (
+            f"विभाग SLA समयसीमा अपडेट ({dept_name} — {officer_name}): "
+            f"इस शिकायत की समाधान अवधि {prev_sla_days} दिन से बदलकर {new_sla_days} दिन कर दी गई है "
+            f"(नई अंतिम तिथि: {deadline_date})।"
+        )
+        return f"{base} कारण: {clean_reason}" if clean_reason else base
+    base = (
+        f"Department SLA Update ({dept_name} — {officer_name}): "
+        f"Resolution timeline changed from {prev_sla_days} day(s) to {new_sla_days} day(s) "
+        f"(new target deadline: {deadline_date})."
+    )
+    return f"{base} Reason: {clean_reason}" if clean_reason else base
+
+
+@app.patch("/api/grievances/{ticket_id}/sla-days")
+def update_grievance_sla_days(
+    ticket_id: str,
+    payload: UpdateSlaDaysRequest,
+    claims: dict[str, Any] | None = Depends(_get_auth_claims),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    """Allow an authorized department officer to change SLA days on a grievance and notify citizen via Email + Chat."""
+    _require_officer_claims(claims, db, action_label="update-sla-days", ticket_id=ticket_id)
+    grievance = db.query(Grievance).filter(Grievance.ticket_id == ticket_id).first()
+    if grievance is None:
+        raise HTTPException(status_code=404, detail=f"Ticket {ticket_id} not found")
+    _require_ticket_dept_scope(claims, db, grievance)
+
+    eff = resolve_effective_policy(
+        db,
+        category_id=grievance.category_id,
+        taluka=grievance.taluka,
+        version_id=grievance.policy_version,
+    )
+    prev_sla_days = int(
+        grievance.sla_days_override
+        if grievance.sla_days_override is not None
+        else (eff.get("sla_days") or 5)
+    )
+    new_sla_days = int(payload.sla_days)
+
+    orig_created = grievance.created_at or get_effective_now(db)
+    if orig_created.tzinfo is None:
+        orig_created = orig_created.replace(tzinfo=timezone.utc)
+    else:
+        orig_created = orig_created.astimezone(timezone.utc)
+
+    now_eff = get_effective_now(db)
+    new_deadline_dt = orig_created + timedelta(days=new_sla_days)
+    new_deadline_iso = new_deadline_dt.isoformat()
+    deadline_date = new_deadline_dt.date().isoformat()
+    is_closed = _is_terminal_no_alert_status(grievance.status)
+    is_overdue = (not is_closed) and (now_eff >= new_deadline_dt)
+
+    sla_info = evaluate_sla_risk(
+        db=db,
+        category_id=grievance.category_id,
+        taluka=grievance.taluka,
+        sla_days=new_sla_days,
+        created_at=orig_created,
+        is_resolved=is_closed,
+    )
+
+    grievance.sla_days_override = new_sla_days
+    grievance.sla_deadline = new_deadline_iso
+    if int(grievance.escalation_level or 1) <= 1:
+        grievance.level_deadline_at = new_deadline_iso
+    grievance.predicted_breach_risk = sla_info["predicted_breach_risk"]
+    grievance.escalation_alert_sent = False if is_closed else bool(is_overdue or sla_info["escalation_alert_sent"])
+
+    dept = (
+        db.query(Department)
+        .filter(Department.department_id == grievance.department_id)
+        .first()
+        if grievance.department_id
+        else None
+    )
+    dept_name = dept.department_name if dept else (eff.get("department_name") or grievance.department_id or "Assigned Department")
+    officer_name = (
+        (payload.officer_name or "").strip()
+        or (claims.get("name") if isinstance(claims, dict) else None)
+        or "Department Duty Officer"
+    )
+    reason_note = (payload.reason or "").strip() or (
+        f"Department adjusted SLA timeline from {prev_sla_days} day(s) to {new_sla_days} day(s)."
+    )
+
+    lang = str(grievance.language or "en").strip().lower()[:2]
+    if lang not in {"en", "mr", "hi"}:
+        lang = "en"
+    chat_update_text = _format_sla_update_chat_message(
+        lang=lang,
+        dept_name=dept_name,
+        officer_name=officer_name,
+        prev_sla_days=prev_sla_days,
+        new_sla_days=new_sla_days,
+        deadline_date=deadline_date,
+        reason=reason_note,
+    )
+
+    db.add(
+        AuditLog(
+            ticket_id=grievance.ticket_id,
+            actor="HUMAN_OFFICER",
+            model="human-officer-console",
+            confidence=1.0,
+            timestamp=now_eff,
+            reasoning=(
+                f"{officer_name} ({dept_name}) updated SLA days from {prev_sla_days}d to {new_sla_days}d "
+                f"(deadline from {orig_created.date().isoformat()}: {deadline_date}). Reason: {reason_note}"
+            ),
+            action_type="OFFICER_SLA_DAYS_UPDATED",
+        )
+    )
+    db.add(
+        AuditLog(
+            ticket_id=grievance.ticket_id,
+            actor=f"OFFICER ({dept_name})",
+            model=f"officer-sla-update|{lang}",
+            confidence=1.0,
+            timestamp=now_eff,
+            reasoning=chat_update_text,
+            action_type="OFFICER_CHAT_UPDATE",
+        )
+    )
+
+    notifications = notify_citizen_status_update(
+        db=db,
+        grievance=grievance,
+        officer_name=officer_name,
+        notes=reason_note,
+        custom_subject=f"Saahayak SLA Update: {grievance.ticket_id} Timeline Changed ({prev_sla_days}d -> {new_sla_days}d)",
+        custom_header_title="Complaint SLA Timeline Updated",
+        custom_intro_text=(
+            f"{officer_name} ({dept_name}) updated the target SLA resolution window for your grievance "
+            f"({grievance.ticket_id}) from {prev_sla_days} day(s) to {new_sla_days} day(s). "
+            f"Your updated target deadline (counted from original submission) is {deadline_date}."
+        ),
+        custom_sms_body=(
+            f"Saahayak SLA Update ({grievance.ticket_id}): {dept_name} updated resolution window "
+            f"from {prev_sla_days}d to {new_sla_days}d (Due {deadline_date})."
+        ),
+    )
+    webhook_res = _record_department_webhook_event(
+        db=db,
+        grievance=grievance,
+        event_name="OFFICER_SLA_DAYS_UPDATED",
+        extra_payload={
+            "officer_name": officer_name,
+            "previous_sla_days": prev_sla_days,
+            "new_sla_days": new_sla_days,
+            "new_deadline": new_deadline_iso,
+            "reason": reason_note,
+        },
+    )
+    db.commit()
+    db.refresh(grievance)
+    return {
+        "ticket": _serialize_single_grievance(db, grievance, include_pii=True),
+        "previous_sla_days": prev_sla_days,
+        "new_sla_days": new_sla_days,
+        "chat_message": chat_update_text,
+        "notifications": notifications,
+        "webhook": webhook_res,
+    }
+
+
 @app.post("/api/work-orders")
 def dispatch_work_order(
     payload: WorkOrderRequest,
@@ -1798,12 +2289,25 @@ def dispatch_work_order(
 
 @app.post("/api/predictive/scan")
 def run_predictive_sla_scan(db: Session = Depends(get_db)) -> dict[str, Any]:
+<<<<<<< HEAD
     """Run proactive SLA breach detection, supervisor alerts, deadline escalations, and root-cause analysis."""
     active_tickets = (
         db.query(Grievance)
         .filter(~Grievance.status.in_(list(CLOSED_STATUSES)))
         .all()
     )
+=======
+    """Run proactive SLA breach detection, deadline escalations, silence reminders, and root-cause analysis."""
+    all_tickets = db.query(Grievance).all()
+    active_tickets: list[Grievance] = []
+    for t in all_tickets:
+        if _is_terminal_no_alert_status(t.status):
+            if t.escalation_alert_sent:
+                t.escalation_alert_sent = False
+            continue
+        if t.status not in CLOSED_STATUSES:
+            active_tickets.append(t)
+>>>>>>> 7116d3e18b4ec758139e044766069de336085f47
     active_ver = get_active_policy_version(db)
     alerts: list[dict[str, Any]] = []
     newly_escalated: list[str] = []
@@ -1814,8 +2318,16 @@ def run_predictive_sla_scan(db: Session = Depends(get_db)) -> dict[str, Any]:
         eff = resolve_effective_policy(
             db, category_id=ticket.category_id, taluka=ticket.taluka, version_id=active_ver
         )
+<<<<<<< HEAD
         sla_days = int(eff["sla_days"])
         dept_id = ticket.department_id or eff["department_id"]
+=======
+        sla_days = int(
+            ticket.sla_days_override
+            if ticket.sla_days_override is not None
+            else eff["sla_days"]
+        )
+>>>>>>> 7116d3e18b4ec758139e044766069de336085f47
         sla_info = evaluate_sla_risk(
             db=db,
             category_id=ticket.category_id,
@@ -2009,6 +2521,20 @@ def get_observability_traces(
             .limit(limit)
             .all()
         )
+    cluster_ids = [c.incident_id for c in clusters if c.incident_id]
+    cluster_ticket_ids: dict[str, list[str]] = {cid: [] for cid in cluster_ids}
+    if cluster_ids:
+        inc_rows = (
+            db.query(Grievance.incident_id, Grievance.ticket_id)
+            .filter(Grievance.incident_id.in_(cluster_ids))
+            .order_by(Grievance.created_at.desc())
+            .all()
+        )
+        for inc_id, t_id in inc_rows:
+            if visible_ticket_ids is not None and t_id not in visible_ticket_ids:
+                continue
+            if inc_id in cluster_ticket_ids:
+                cluster_ticket_ids[inc_id].append(t_id)
 
     def _safe_json(raw: str | None) -> Any:
         if not raw:
@@ -2079,6 +2605,7 @@ def get_observability_traces(
                 "ticket_count": c.ticket_count,
                 "holistic_priority_score": c.holistic_priority_score,
                 "status": c.status,
+                "ticket_ids": cluster_ticket_ids.get(c.incident_id, []),
             }
             for c in clusters
         ],
@@ -2470,7 +2997,9 @@ def _load_ticket_chat_messages(db: Session, ticket_id: str) -> list[dict[str, An
         db.query(AuditLog)
         .filter(
             AuditLog.ticket_id == ticket_id,
-            AuditLog.action_type.in_(["CITIZEN_CHAT_FOLLOWUP", "CITIZEN_CHAT_REPLY"]),
+            AuditLog.action_type.in_(
+                ["CITIZEN_CHAT_FOLLOWUP", "CITIZEN_CHAT_REPLY", "OFFICER_CHAT_UPDATE"]
+            ),
         )
         .order_by(AuditLog.timestamp.asc(), AuditLog.id.asc())
         .all()
@@ -2486,6 +3015,8 @@ def _load_ticket_chat_messages(db: Session, ticket_id: str) -> list[dict[str, An
             {
                 "id": r.id,
                 "role": role,
+                "actor": r.actor,
+                "action_type": r.action_type,
                 "text": r.reasoning or "",
                 "language": lang,
                 "timestamp": r.timestamp.isoformat() if r.timestamp else None,

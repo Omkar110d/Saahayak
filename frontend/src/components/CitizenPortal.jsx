@@ -11,8 +11,10 @@ import {
   History,
   Image as ImageIcon,
   Layers,
+  LocateFixed,
   Lock,
   Mail,
+  MapPin,
   Menu,
   Mic,
   PanelLeftClose,
@@ -28,6 +30,7 @@ import {
   ShieldCheck,
   Sparkles,
   SquarePen,
+  Undo2,
   User,
   Volume2,
   VolumeX,
@@ -94,6 +97,34 @@ function compactTicketChatsForStorage(ticketChats) {
 function compactSnapshotForStorage(snapshot) {
   return {
     ...snapshot,
+    messages: Array.isArray(snapshot?.messages)
+      ? snapshot.messages.map((m) =>
+          m?.undoSnapshot
+            ? {
+                ...m,
+                undoSnapshot: {
+                  ...m.undoSnapshot,
+                  restoreFiles: Array.isArray(m.undoSnapshot.restoreFiles)
+                    ? m.undoSnapshot.restoreFiles.map((f) => ({
+                        name: f?.name || "attachment",
+                        type: f?.type || "application/octet-stream",
+                        size: f?.size || 0,
+                        recordedViaMic: Boolean(f?.recordedViaMic),
+                      }))
+                    : [],
+                  draftImage: m.undoSnapshot.draftImage
+                    ? {
+                        name: m.undoSnapshot.draftImage.name,
+                        type: m.undoSnapshot.draftImage.type,
+                        size: m.undoSnapshot.draftImage.size,
+                        verification: m.undoSnapshot.draftImage.verification || null,
+                      }
+                    : null,
+                },
+              }
+            : m
+        )
+      : [],
     attachedFiles: Array.isArray(snapshot?.attachedFiles)
       ? snapshot.attachedFiles.map((f) => ({
           name: f?.name || "attachment",
@@ -568,6 +599,9 @@ export default function CitizenPortal({
       : []
   ); // [{ name, type, size, base64? }]
   const fileInputRef = useRef(null);
+  const composerTextareaRef = useRef(null);
+  const intakeAbortRef = useRef(null);
+  const cancelledTurnIdsRef = useRef(new Set());
   const recognitionRef = useRef(null);
   const mediaRecorderRef = useRef(null);
   const audioChunksRef = useRef([]);
@@ -688,6 +722,137 @@ export default function CitizenPortal({
   const [disputeReason, setDisputeReason] = useState("");
   const [disputing, setDisputing] = useState(false);
   const [confirmingResolution, setConfirmingResolution] = useState(false);
+
+  // Device GPS auto-capture state
+  const [gpsAutoEnabled, setGpsAutoEnabled] = useState(true);
+  const [deviceLocation, setDeviceLocation] = useState({
+    status: "idle", // "idle" | "locating" | "ready" | "denied" | "unavailable"
+    lat: null,
+    lon: null,
+    accuracy_m: null,
+    address: "",
+    landmark: "",
+    taluka: "",
+    display_name: "",
+    source: "",
+  });
+  const deviceLocationRef = useRef(deviceLocation);
+  deviceLocationRef.current = deviceLocation;
+
+  const captureDeviceLocation = useCallback(
+    async ({ timeoutMs = 4500 } = {}) => {
+      if (typeof navigator === "undefined" || !navigator.geolocation) {
+        const nextUnavailable = {
+          ...deviceLocationRef.current,
+          status: "unavailable",
+        };
+        setDeviceLocation(nextUnavailable);
+        deviceLocationRef.current = nextUnavailable;
+        return null;
+      }
+
+      setDeviceLocation((prev) => ({ ...prev, status: "locating" }));
+      return new Promise((resolve) => {
+        navigator.geolocation.getCurrentPosition(
+          async (pos) => {
+            const lat = pos?.coords?.latitude;
+            const lon = pos?.coords?.longitude;
+            const accuracy_m = pos?.coords?.accuracy ?? null;
+            if (typeof lat !== "number" || typeof lon !== "number") {
+              resolve(null);
+              return;
+            }
+            let geo = {
+              has_gps: true,
+              lat,
+              lon,
+              accuracy_m,
+              address: `Current GPS Spot (${lat.toFixed(4)}, ${lon.toFixed(4)})`,
+              landmark: `GPS Pin (${lat.toFixed(4)}, ${lon.toFixed(4)})`,
+              taluka: "",
+              display_name: `${lat.toFixed(4)}, ${lon.toFixed(4)}`,
+              source: "browser-coords",
+            };
+            try {
+              const res = await api.reverseGeocode(lat, lon, accuracy_m);
+              if (res && res.has_gps) {
+                geo = { ...geo, ...res };
+              }
+            } catch {
+              // Keep raw GPS coordinates if backend/network is temporarily unavailable
+            }
+            const nextReady = {
+              status: "ready",
+              lat: geo.lat ?? lat,
+              lon: geo.lon ?? lon,
+              accuracy_m: geo.accuracy_m ?? accuracy_m,
+              address: geo.address || "",
+              landmark: geo.landmark || "",
+              taluka: geo.taluka || "",
+              display_name: geo.display_name || geo.address || "",
+              source: geo.source || "gps",
+            };
+            setDeviceLocation(nextReady);
+            deviceLocationRef.current = nextReady;
+            setGpsAutoEnabled(true);
+            setDraft((prev) => {
+              if (!prev) return prev;
+              const next = { ...prev };
+              let changed = false;
+              if (!String(next.taluka || "").trim() && nextReady.taluka) {
+                next.taluka = nextReady.taluka;
+                changed = true;
+              }
+              if (!String(next.location || "").trim() && nextReady.address) {
+                next.location = nextReady.address;
+                changed = true;
+              }
+              if (!String(next.landmark || "").trim() && nextReady.landmark) {
+                next.landmark = nextReady.landmark;
+                changed = true;
+              }
+              return changed ? { ...next, gps_detected: true } : prev;
+            });
+            resolve(nextReady);
+          },
+          (geoErr) => {
+            const nextStatus = geoErr?.code === 1 ? "denied" : "idle";
+            const nextErr = {
+              ...deviceLocationRef.current,
+              status: nextStatus,
+            };
+            setDeviceLocation(nextErr);
+            deviceLocationRef.current = nextErr;
+            resolve(null);
+          },
+          {
+            enableHighAccuracy: true,
+            timeout: timeoutMs,
+            maximumAge: 60000,
+          }
+        );
+      });
+    },
+    []
+  );
+
+  useEffect(() => {
+    if (!gpsAutoEnabled || typeof navigator === "undefined" || !navigator.permissions?.query) {
+      return undefined;
+    }
+    let active = true;
+    navigator.permissions
+      .query({ name: "geolocation" })
+      .then((perm) => {
+        if (active && perm?.state === "granted") {
+          captureDeviceLocation({ timeoutMs: 4000 });
+        }
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+    };
+  }, [gpsAutoEnabled, captureDeviceLocation]);
 
   const loadSavedDrafts = useCallback(async () => {
     try {
@@ -1047,8 +1212,27 @@ export default function CitizenPortal({
   useEffect(() => {
     if (!selectedTicket?.ticket_id) return;
     const fresh = grievances.find((g) => g.ticket_id === selectedTicket.ticket_id);
-    if (fresh) setSelectedTicket(fresh);
-  }, [grievances, selectedTicket?.ticket_id]);
+    if (fresh) {
+      setSelectedTicket(fresh);
+      loadTicketChat(fresh.ticket_id);
+    }
+  }, [grievances, selectedTicket?.ticket_id, loadTicketChat]);
+
+  useEffect(() => {
+    const tid = selectedTicket?.ticket_id;
+    if (!tid) return undefined;
+    const syncSelected = () => {
+      loadTicketChat(tid);
+      onDataChanged?.();
+    };
+    const onFocus = () => syncSelected();
+    window.addEventListener("focus", onFocus);
+    const poll = setInterval(() => loadTicketChat(tid), 15000);
+    return () => {
+      window.removeEventListener("focus", onFocus);
+      clearInterval(poll);
+    };
+  }, [selectedTicket?.ticket_id, loadTicketChat, onDataChanged]);
 
   useEffect(() => {
     persistPendingQueue(pendingQueue);
@@ -1479,10 +1663,22 @@ export default function CitizenPortal({
   const executePendingIntakeTurn = useCallback(
     async (turnRecord) => {
       if (!turnRecord?.payload) return;
+      if (cancelledTurnIdsRef.current.has(turnRecord.id)) return;
+      intakeAbortRef.current?.abort();
+      const controller = new AbortController();
+      intakeAbortRef.current = controller;
       setLoadingDraft(true);
       setError("");
       try {
-        const res = await api.intakeDraft(turnRecord.payload);
+        const res = await api.intakeDraft(turnRecord.payload, {
+          signal: controller.signal,
+        });
+        if (
+          controller.signal.aborted ||
+          cancelledTurnIdsRef.current.has(turnRecord.id)
+        ) {
+          return;
+        }
         const extracted = res.draft;
         const isComplaint =
           res.requires_citizen_confirmation !== false &&
@@ -1610,6 +1806,13 @@ export default function CitizenPortal({
           );
         }
       } catch (err) {
+        if (
+          err?.name === "AbortError" ||
+          controller.signal.aborted ||
+          cancelledTurnIdsRef.current.has(turnRecord.id)
+        ) {
+          return;
+        }
         const isTransient = !err?.status || err.status >= 500 || offlineSimulated;
         if (isTransient) {
           const parked = { ...turnRecord, queuedOffline: true };
@@ -1624,7 +1827,10 @@ export default function CitizenPortal({
           setError(err.message);
         }
       } finally {
-        setLoadingDraft(false);
+        if (intakeAbortRef.current === controller) {
+          intakeAbortRef.current = null;
+          setLoadingDraft(false);
+        }
       }
     },
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -1674,6 +1880,26 @@ export default function CitizenPortal({
       text: m.text,
     }));
 
+    const undoSnapshot = {
+      draft: draft ? { ...draft } : null,
+      draftAnswers:
+        draftAnswers && typeof draftAnswers === "object" ? { ...draftAnswers } : {},
+      rawInputForConfirm,
+      draftAttachments: Array.isArray(draftAttachments) ? [...draftAttachments] : [],
+      draftImage:
+        draftImage && (!draftImage.size || draftImage.size <= 1.2 * 1024 * 1024)
+          ? { ...draftImage }
+          : draftImage
+            ? {
+                name: draftImage.name,
+                type: draftImage.type,
+                size: draftImage.size,
+                verification: draftImage.verification || null,
+              }
+            : null,
+      restoreFiles: compactAttachmentsForStorage(filesForTurn),
+    };
+
     const turnId = makeClientDraftId();
     const userMsgIdx = messages.length;
     const nextMessages = [
@@ -1682,7 +1908,9 @@ export default function CitizenPortal({
         clientTurnId: turnId,
         role: "user",
         text: effectiveText,
+        undoText: cleanText,
         attachments: attachmentMeta,
+        undoSnapshot,
       },
     ];
     setMessages(nextMessages);
@@ -1690,6 +1918,33 @@ export default function CitizenPortal({
     const wantVoice = Boolean(
       forceVoiceReply || voiceReplyEnabled || audioAttachment
     );
+
+    const isOfflineNow =
+      offlineSimulated ||
+      (typeof navigator !== "undefined" && navigator.onLine === false);
+
+    let activeGps = gpsAutoEnabled ? deviceLocationRef.current : null;
+    if (
+      gpsAutoEnabled &&
+      !isOfflineNow &&
+      activeGps?.status !== "ready" &&
+      activeGps?.status !== "denied" &&
+      activeGps?.status !== "unavailable"
+    ) {
+      activeGps = await captureDeviceLocation({ timeoutMs: 3200 });
+    }
+
+    const deviceLocationPayload =
+      gpsAutoEnabled && activeGps?.status === "ready" && activeGps.lat != null && activeGps.lon != null
+        ? {
+            lat: activeGps.lat,
+            lon: activeGps.lon,
+            accuracy_m: activeGps.accuracy_m,
+            address: activeGps.address || null,
+            landmark: activeGps.landmark || null,
+            taluka: activeGps.taluka || null,
+          }
+        : null;
 
     const currentDraftPayload = draft
       ? {
@@ -1704,10 +1959,6 @@ export default function CitizenPortal({
         confidence: draft.confidence,
       }
       : null;
-
-    const isOfflineNow =
-      offlineSimulated ||
-      (typeof navigator !== "undefined" && navigator.onLine === false);
 
     const turnRecord = {
       id: turnId,
@@ -1742,6 +1993,7 @@ export default function CitizenPortal({
         attachments: attachmentMeta,
         conversation_history: historyForTurn,
         current_draft: currentDraftPayload,
+        device_location: deviceLocationPayload,
       },
     };
 
@@ -2648,6 +2900,7 @@ export default function CitizenPortal({
         </button>
 
         <textarea
+          ref={composerTextareaRef}
           rows={1}
           value={inputText}
           onChange={(e) => setInputText(e.target.value)}
@@ -2661,6 +2914,40 @@ export default function CitizenPortal({
         />
 
         <div className="flex items-center gap-1.5 shrink-0 pb-0.5">
+          {!selectedTicket?.ticket_id && (
+            <button
+              type="button"
+              onClick={() => {
+                setGpsAutoEnabled(true);
+                captureDeviceLocation({ timeoutMs: 5000 });
+              }}
+              title={
+                deviceLocation.status === "ready"
+                  ? `Device GPS ready (${deviceLocation.address || deviceLocation.taluka}). Click to refresh.`
+                  : deviceLocation.status === "denied"
+                  ? "Location permission denied — allow location in browser or click to retry"
+                  : "Auto-capture your device GPS address & landmark"
+              }
+              aria-label="Capture device GPS location"
+              className={`inline-flex items-center gap-1 rounded-full border px-2.5 py-1.5 font-mono text-[11px] transition max-w-[140px] ${
+                deviceLocation.status === "ready"
+                  ? "bg-[#edf6d4] border-[#b9d95e] text-[#15803d] font-bold"
+                  : deviceLocation.status === "locating"
+                  ? "bg-[#f7f6f1] border-[#28645b]/50 text-[#28645b] animate-pulse"
+                  : "bg-[#f7f6f1] border-[#dfe3dc] text-[#647478] hover:border-[#28645b] hover:text-[#0d2429]"
+              }`}
+            >
+              <LocateFixed className="w-3.5 h-3.5 shrink-0" />
+              <span className="truncate">
+                {deviceLocation.status === "locating"
+                  ? "GPS..."
+                  : deviceLocation.status === "ready"
+                  ? deviceLocation.taluka || "GPS ON"
+                  : "GPS"}
+              </span>
+            </button>
+          )}
+
           <select
             aria-label="Speech language"
             value={speechLang}
@@ -2821,7 +3108,100 @@ export default function CitizenPortal({
       </div>
     );
 
-  const renderChatBubble = (msg, keyId, speakKey) => (
+  const handleUndoUserMessage = useCallback(
+    (msgIdx) => {
+      const targetMsg = messages[msgIdx];
+      if (!targetMsg || targetMsg.role !== "user") return;
+
+      for (let i = msgIdx; i < messages.length; i += 1) {
+        if (messages[i]?.clientTurnId) {
+          cancelledTurnIdsRef.current.add(messages[i].clientTurnId);
+        }
+      }
+      if (intakeAbortRef.current) {
+        intakeAbortRef.current.abort();
+        intakeAbortRef.current = null;
+      }
+      stopAudioPlayback();
+      setLoadingDraft(false);
+      setError("");
+      setOfflineNotice("");
+
+      if (
+        pendingIntakeTurn &&
+        (pendingIntakeTurn.id === targetMsg.clientTurnId ||
+          pendingIntakeTurn.userMsgIdx >= msgIdx)
+      ) {
+        resumingTurnIdRef.current = null;
+        setPendingIntakeTurn(null);
+      }
+
+      const snap = targetMsg.undoSnapshot;
+      setMessages(messages.slice(0, msgIdx));
+      if (snap) {
+        setDraft(snap.draft || null);
+        setDraftAnswers(snap.draftAnswers || {});
+        setRawInputForConfirm(snap.rawInputForConfirm || "");
+        setDraftAttachments(snap.draftAttachments || []);
+        setDraftImage(snap.draftImage || null);
+        setAttachedFiles(
+          Array.isArray(snap.restoreFiles) ? snap.restoreFiles : []
+        );
+      } else if (msgIdx === 0) {
+        setDraft(null);
+        setDraftAnswers({});
+        setRawInputForConfirm("");
+        setDraftAttachments([]);
+        setDraftImage(null);
+        setAttachedFiles([]);
+      }
+
+      let editable =
+        typeof targetMsg.undoText === "string"
+          ? targetMsg.undoText
+          : String(targetMsg.text || "");
+      if (!editable && typeof targetMsg.text === "string") {
+        if (targetMsg.text.startsWith("🎤")) {
+          editable = targetMsg.text.replace(/^🎤\s*"?/, "").replace(/"$/, "");
+        } else if (!targetMsg.text.startsWith("Attached grievance evidence")) {
+          editable = targetMsg.text;
+        }
+      }
+      setInputText(editable);
+      requestAnimationFrame(() => composerTextareaRef.current?.focus());
+    },
+    [messages, pendingIntakeTurn, stopAudioPlayback]
+  );
+
+  const handleUndoPendingTicketMessage = useCallback(
+    (ticketId, msgIdx) => {
+      const list = ticketChatsRef.current[ticketId] || [];
+      const targetMsg = list[msgIdx];
+      if (!targetMsg || targetMsg.role !== "user" || !targetMsg.pendingOffline) {
+        return;
+      }
+      stopAudioPlayback();
+      if (pendingTicketChatTurn?.id === targetMsg.clientTurnId) {
+        resumingTicketTurnIdRef.current = null;
+        setPendingTicketChatTurn(null);
+      }
+      setTicketChats((prev) => ({
+        ...prev,
+        [ticketId]: (prev[ticketId] || []).slice(0, msgIdx),
+      }));
+      setOfflineNotice("");
+      const editable = String(targetMsg.text || "")
+        .replace(/^🎤\s*"?/, "")
+        .replace(/"$/, "");
+      if (!editable.startsWith("Attached follow-up file")) {
+        setInputText(editable);
+      }
+      requestAnimationFrame(() => composerTextareaRef.current?.focus());
+    },
+    [pendingTicketChatTurn, stopAudioPlayback]
+  );
+
+  const renderChatBubble = (msg, keyId, speakKey, onUndo = null) => (
     <div
       key={keyId}
       className={`flex items-start gap-3 ${msg.role === "user" ? "justify-end" : "justify-start"}`}
@@ -2832,57 +3212,85 @@ export default function CitizenPortal({
         </div>
       )}
       <div
-        className={`max-w-[82%] px-4 py-3 text-sm leading-relaxed space-y-2 border rounded-2xl ${
-          msg.role === "user"
-            ? "bg-[#0d2429] border-[#0d2429] text-white"
-            : "bg-white border-[#dfe3dc] text-[#0d2429]"
+        className={`flex flex-col max-w-[82%] ${
+          msg.role === "user" ? "items-end" : "items-start"
         }`}
       >
-        <p>{msg.text}</p>
-        {msg.role === "assistant" && (
-          <div className="flex items-center justify-end pt-0.5">
+        <div
+          className={`px-4 py-3 text-sm leading-relaxed space-y-2 border rounded-2xl ${
+            msg.role === "user"
+              ? "bg-[#0d2429] border-[#0d2429] text-white"
+              : msg.action_type === "OFFICER_CHAT_UPDATE"
+                ? "bg-[#f7f6f1] border-[#28645b]/40 text-[#0d2429]"
+                : "bg-white border-[#dfe3dc] text-[#0d2429]"
+          }`}
+        >
+          {msg.action_type === "OFFICER_CHAT_UPDATE" && (
+            <div className="inline-flex items-center gap-1.5 font-mono text-[10.5px] font-bold text-[#28645b] bg-white border border-[#28645b]/30 px-2 py-0.5 rounded-full">
+              <Clock className="w-3 h-3" />
+              <span>{msg.actor || "DEPARTMENT OFFICER UPDATE"}</span>
+            </div>
+          )}
+          <p>{msg.text}</p>
+          {msg.role === "assistant" && (
+            <div className="flex items-center justify-end pt-0.5">
+              <button
+                type="button"
+                onClick={() =>
+                  speakingIdx === speakKey
+                    ? stopAudioPlayback()
+                    : speakAssistantText(
+                        msg.text,
+                        msg.language || "en",
+                        msg.audioBase64 || null,
+                        msg.audioMimeType || "audio/mpeg",
+                        speakKey
+                      )
+                }
+                className="btn-pill btn-ghost px-2 py-1 font-mono text-[11px] text-[#28645b]"
+              >
+                {speakingIdx === speakKey ? (
+                  <>
+                    <VolumeX className="w-3.5 h-3.5" />
+                    <span>STOP</span>
+                  </>
+                ) : (
+                  <>
+                    <Volume2 className="w-3.5 h-3.5" />
+                    <span>LISTEN</span>
+                  </>
+                )}
+              </button>
+            </div>
+          )}
+          {msg.attachments && msg.attachments.length > 0 && (
+            <div className="flex flex-wrap gap-1.5 pt-1">
+              {msg.attachments.map((f, idx) => (
+                <span key={idx} className="v-chip text-[11px]">
+                  <Paperclip className="w-3 h-3 text-[#28645b]" />
+                  <span>{f.name}</span>
+                </span>
+              ))}
+            </div>
+          )}
+        </div>
+        {msg.role === "user" && typeof onUndo === "function" && (
+          <div className="mt-1 flex items-center justify-end pr-1">
             <button
               type="button"
-              onClick={() =>
-                speakingIdx === speakKey
-                  ? stopAudioPlayback()
-                  : speakAssistantText(
-                      msg.text,
-                      msg.language || "en",
-                      msg.audioBase64 || null,
-                      msg.audioMimeType || "audio/mpeg",
-                      speakKey
-                    )
-              }
-              className="btn-pill btn-ghost px-2 py-1 font-mono text-[11px] text-[#28645b]"
+              onClick={onUndo}
+              title="Undo & edit message"
+              aria-label="Undo and edit message"
+              className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full font-mono text-[11px] text-[#647478] hover:text-[#0d2429] hover:bg-[#edf0e9] transition"
             >
-              {speakingIdx === speakKey ? (
-                <>
-                  <VolumeX className="w-3.5 h-3.5" />
-                  <span>STOP</span>
-                </>
-              ) : (
-                <>
-                  <Volume2 className="w-3.5 h-3.5" />
-                  <span>LISTEN</span>
-                </>
-              )}
+              <Undo2 className="w-3 h-3" />
+              <span>Undo</span>
             </button>
-          </div>
-        )}
-        {msg.attachments && msg.attachments.length > 0 && (
-          <div className="flex flex-wrap gap-1.5 pt-1">
-            {msg.attachments.map((f, idx) => (
-              <span key={idx} className="v-chip text-[11px]">
-                <Paperclip className="w-3 h-3 text-[#28645b]" />
-                <span>{f.name}</span>
-              </span>
-            ))}
           </div>
         )}
       </div>
       {msg.role === "user" && (
-        <div className="w-8 h-8 bg-[#edf0e9] border border-[#dfe3dc] text-[#0d2429] flex items-center justify-center shrink-0 mt-0.5">
+        <div className="w-8 h-8 rounded-xl bg-[#edf0e9] border border-[#dfe3dc] text-[#0d2429] flex items-center justify-center shrink-0 mt-0.5">
           <User className="w-4 h-4" />
         </div>
       )}
@@ -3120,7 +3528,12 @@ export default function CitizenPortal({
                       </span>
                       <span className="font-mono text-[10.5px] text-[#647478] truncate">
                         {t.ticket_id} • {t.status}
-                        {t.escalation_alert_sent ? " • SLA ALERT" : ""}
+                        {t.escalation_alert_sent &&
+                        !["resolved", "closed", "not approved", "rejected", "declined", "auto_resolved"].includes(
+                          String(t.status || "").trim().toLowerCase()
+                        )
+                          ? " • SLA ALERT"
+                          : ""}
                       </span>
                     </button>
                   );
@@ -3281,7 +3694,14 @@ export default function CitizenPortal({
                       renderChatBubble(
                         msg,
                         msg.id || msg.clientTurnId || `${selectedTicket.ticket_id}-${i}`,
-                        `${selectedTicket.ticket_id}-${i}`
+                        `${selectedTicket.ticket_id}-${i}`,
+                        msg.role === "user" && msg.pendingOffline
+                          ? () =>
+                              handleUndoPendingTicketMessage(
+                                selectedTicket.ticket_id,
+                                i
+                              )
+                          : null
                       )
                     )}
 
@@ -3300,8 +3720,17 @@ export default function CitizenPortal({
                   </>
                 ) : (
                   <>
-                    {/* Chat Message Bubbles */}
-                {messages.map((msg, i) => renderChatBubble(msg, i, i))}
+                {/* Chat Message Bubbles */}
+                {messages.map((msg, i) =>
+                  renderChatBubble(
+                    msg,
+                    msg.clientTurnId || i,
+                    i,
+                    msg.role === "user" && !lastSubmittedResult && !submitting
+                      ? () => handleUndoUserMessage(i)
+                      : null
+                  )
+                )}
 
                 {loadingDraft && (
                   <div className="flex items-start gap-3">
@@ -3496,6 +3925,35 @@ export default function CitizenPortal({
                               </option>
                             ))}
                           </select>
+                        </div>
+                        <div className="sm:col-span-2 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[#dfe3dc] bg-[#f7f6f1] px-3.5 py-2 text-xs">
+                          <div className="flex items-center gap-2 min-w-0">
+                            <MapPin className="w-3.5 h-3.5 text-[#28645b] shrink-0" />
+                            <span className="font-mono text-[11px] text-[#0d2429] truncate">
+                              {deviceLocation.status === "ready"
+                                ? `Device GPS active: ${deviceLocation.address || deviceLocation.display_name}`
+                                : draft.gps_detected
+                                ? "Location auto-detected via device GPS"
+                                : deviceLocation.status === "denied"
+                                ? "Device GPS blocked in browser — enter address or allow location"
+                                : "Use device GPS to auto-fill address, taluka & landmark"}
+                            </span>
+                          </div>
+                          <button
+                            type="button"
+                            disabled={deviceLocation.status === "locating"}
+                            onClick={() => captureDeviceLocation({ timeoutMs: 5000 })}
+                            className="btn-pill btn-ghost px-2.5 py-1 text-[11px] font-mono shrink-0"
+                          >
+                            <LocateFixed className="w-3 h-3 text-[#28645b]" />
+                            <span>
+                              {deviceLocation.status === "locating"
+                                ? "Locating..."
+                                : deviceLocation.status === "ready"
+                                ? "Refresh GPS"
+                                : "Use My GPS"}
+                            </span>
+                          </button>
                         </div>
                         <div className="space-y-1.5">
                           <label className="block font-mono text-[11px] leading-snug text-[#647478]">
@@ -4028,7 +4486,10 @@ function TicketSummaryCard({
             <span className="text-[#0d2429]">{ticket.citizen_name}</span>
           </span>
         )}
-        {ticket.escalation_alert_sent && (
+        {ticket.escalation_alert_sent &&
+          !["resolved", "closed", "not approved", "rejected", "declined", "auto_resolved"].includes(
+            String(ticket.status || "").trim().toLowerCase()
+          ) && (
           <span className="v-chip">
             <Clock className="w-3 h-3 text-[#28645b]" />
             <span>SLA ALERT ({Math.round((ticket.predicted_breach_risk || 0) * 100)}%)</span>
@@ -4076,6 +4537,11 @@ function TicketSummaryCard({
         </p>
         {(ticket.level_deadline_at || ticket.sla_deadline) && (
           <p className="text-[11px]">
+            {ticket.sla_days ? (
+              <>
+                <strong className="text-[#0d2429]">SLA Window:</strong> {ticket.sla_days} day(s) •{" "}
+              </>
+            ) : null}
             <strong className="text-[#0d2429]">Created:</strong> {String(ticket.created_at || "").slice(0, 16) || "Now"} •{" "}
             <strong className="text-[#0d2429]">Deadline:</strong>{" "}
             {String(ticket.level_deadline_at || ticket.sla_deadline).slice(0, 16)}

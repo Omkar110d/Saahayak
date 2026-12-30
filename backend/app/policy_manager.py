@@ -13,6 +13,7 @@ from typing import Any
 
 from sqlalchemy.orm import Session
 
+from app.agents.predictive import evaluate_sla_risk
 from app.clock import get_effective_now
 from app.database import (
     DATA_DIR,
@@ -743,11 +744,22 @@ def re_evaluate_open_grievances(db: Session, *, version_id: str) -> dict[str, An
         if ticket.escalation_level in (None, 1):
             ticket.assignee = eff["assignee"]
             ticket.escalation_owner = eff["assignee"]
+            ticket.level_deadline_at = new_deadline_iso
+        ticket.sla_days_override = None
         ticket.sla_deadline = new_deadline_iso
         ticket.evidence_mode = eff["evidence_mode"]
         ticket.escalation_hours = eff["escalation_hours"]
         ticket.review_required = bool(ticket.review_required or eff["review_required"])
         ticket.missing_fields_json = json.dumps(val_res["missing_fields"], ensure_ascii=False)
+        sla_info = evaluate_sla_risk(
+            db=db,
+            category_id=ticket.category_id,
+            taluka=ticket.taluka,
+            sla_days=int(eff["sla_days"]),
+            created_at=orig_created,
+            is_resolved=False,
+        )
+        ticket.predicted_breach_risk = sla_info["predicted_breach_risk"]
         if is_overdue:
             ticket.escalation_alert_sent = True
 

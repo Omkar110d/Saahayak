@@ -6,6 +6,8 @@ import { BrandLogo, StatusChip } from "./LandingPage";
 export default function AuthPage({
   initialMode = "login",
   initialRole = "citizen",
+  initialResetToken = "",
+  onResetTokenConsumed,
   talukas = [],
   onAuthenticated,
   onSwitchPortal,
@@ -13,13 +15,23 @@ export default function AuthPage({
 }) {
   const [role, setRole] = useState(initialRole); // "citizen" | "officer"
   const [mode, setMode] = useState(() =>
-    initialRole === "officer" ? "login" : initialMode
-  ); // "login" | "signup" (citizen only)
+    initialResetToken ? "forgot" : initialRole === "officer" ? "login" : initialMode
+  ); // "login" | "signup" | "forgot"
   const [name, setName] = useState("");
   const [email, setEmail] = useState("");
   const [contact, setContact] = useState("");
   const [taluka, setTaluka] = useState("Ardhapur");
   const [password, setPassword] = useState("");
+  const [resetStep, setResetStep] = useState(() =>
+    initialResetToken ? "verify" : "request"
+  ); // "request" | "verify"
+  const [verifiedLinkToken, setVerifiedLinkToken] = useState(initialResetToken || "");
+  const [verifyingToken, setVerifyingToken] = useState(Boolean(initialResetToken));
+  const [resetCode, setResetCode] = useState("");
+  const [newPassword, setNewPassword] = useState("");
+  const [confirmPassword, setConfirmPassword] = useState("");
+  const [statusMessage, setStatusMessage] = useState("");
+  const [previewCode, setPreviewCode] = useState("");
   const [loading, setLoading] = useState(false);
   const [demoLoadingDept, setDemoLoadingDept] = useState(null);
   const [demoOfficers, setDemoOfficers] = useState([]);
@@ -27,19 +39,63 @@ export default function AuthPage({
   const [error, setError] = useState("");
 
   useEffect(() => {
-    setMode(role === "officer" ? "login" : initialMode);
-  }, [initialMode, role]);
+    if (initialResetToken) {
+      setMode("forgot");
+      return;
+    }
+    setMode(role === "officer" && initialMode === "signup" ? "login" : initialMode);
+  }, [initialMode, role, initialResetToken]);
 
   useEffect(() => {
+    if (initialResetToken) return;
     setRole(initialRole);
     if (initialRole === "officer") {
       setMode("login");
     }
     setError("");
-  }, [initialRole]);
+    setStatusMessage("");
+    setPreviewCode("");
+  }, [initialRole, initialResetToken]);
+
+  useEffect(() => {
+    if (!initialResetToken) {
+      setVerifiedLinkToken("");
+      setVerifyingToken(false);
+      return undefined;
+    }
+    let cancelled = false;
+    setVerifyingToken(true);
+    setMode("forgot");
+    setResetStep("verify");
+    setError("");
+    setStatusMessage("");
+    api
+      .verifyResetToken(initialResetToken)
+      .then((res) => {
+        if (cancelled) return;
+        setVerifiedLinkToken(initialResetToken);
+        if (res.email) setEmail(res.email);
+        if (res.role === "officer" || res.role === "citizen") setRole(res.role);
+        setStatusMessage(
+          `Email link verified for ${res.email}. Enter and confirm your new password below.`
+        );
+      })
+      .catch((err) => {
+        if (cancelled) return;
+        setVerifiedLinkToken("");
+        setResetStep("request");
+        setError(err.message || "Reset link is invalid or expired.");
+      })
+      .finally(() => {
+        if (!cancelled) setVerifyingToken(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [initialResetToken]);
 
   const isOfficer = role === "officer";
-  const activeMode = isOfficer ? "login" : mode;
+  const activeMode = isOfficer && mode === "signup" ? "login" : mode;
 
   useEffect(() => {
     if (!isOfficer) return undefined;
@@ -62,6 +118,7 @@ export default function AuthPage({
   const handleSubmit = async (e) => {
     e.preventDefault();
     setError("");
+    setStatusMessage("");
     setLoading(true);
     try {
       const cleanEmail = email.trim();
@@ -79,6 +136,91 @@ export default function AuthPage({
       onAuthenticated(res.user, res.token);
     } catch (err) {
       setError(err.message);
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const openForgotPassword = () => {
+    setMode("forgot");
+    setResetStep("request");
+    setVerifiedLinkToken("");
+    setResetCode("");
+    setNewPassword("");
+    setConfirmPassword("");
+    setError("");
+    setStatusMessage("");
+    setPreviewCode("");
+  };
+
+  const handleRequestResetCode = async (e) => {
+    if (e) e.preventDefault();
+    setError("");
+    setStatusMessage("");
+    setPreviewCode("");
+    setVerifiedLinkToken("");
+    const cleanEmail = email.trim();
+    if (!cleanEmail) {
+      setError("Please enter your registered email address.");
+      return;
+    }
+    setLoading(true);
+    try {
+      const res = await api.forgotPassword({
+        email: cleanEmail,
+        expected_role: role,
+      });
+      setStatusMessage(
+        res.message ||
+          `If an account exists for ${cleanEmail}, a verification email with a Reset Password link and 6-digit OTP has been sent.`
+      );
+      setPreviewCode(res.preview_code || "");
+      setResetStep("verify");
+    } catch (err) {
+      setError(err.message || "Could not send password reset code.");
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const handleResetPasswordSubmit = async (e) => {
+    e.preventDefault();
+    setError("");
+    setStatusMessage("");
+    if (newPassword !== confirmPassword) {
+      setError("New password and confirmation do not match.");
+      return;
+    }
+    setLoading(true);
+    try {
+      const payload = verifiedLinkToken
+        ? {
+            reset_token: verifiedLinkToken,
+            new_password: newPassword,
+          }
+        : {
+            email: email.trim(),
+            code: resetCode.trim(),
+            new_password: newPassword,
+            expected_role: role,
+          };
+      const res = await api.resetPassword(payload);
+      if (res.email) setEmail(res.email);
+      setMode("login");
+      setResetStep("request");
+      setVerifiedLinkToken("");
+      setResetCode("");
+      setNewPassword("");
+      setConfirmPassword("");
+      setPassword("");
+      setPreviewCode("");
+      if (onResetTokenConsumed) onResetTokenConsumed();
+      setStatusMessage(
+        res.message ||
+          "Password updated successfully. Sign in with your new password."
+      );
+    } catch (err) {
+      setError(err.message || "Could not reset password.");
     } finally {
       setLoading(false);
     }
@@ -102,7 +244,10 @@ export default function AuthPage({
     const nextRole = isOfficer ? "citizen" : "officer";
     setRole(nextRole);
     setMode("login");
+    setResetStep("request");
     setError("");
+    setStatusMessage("");
+    setPreviewCode("");
     if (onSwitchPortal) onSwitchPortal(nextRole);
   };
 
@@ -161,14 +306,15 @@ export default function AuthPage({
             </div>
           </div>
 
-          {/* Login / Sign Up Switcher (Citizen Portal Only) */}
-          {!isOfficer && (
+          {/* Login / Sign Up Switcher (Citizen Portal Only, hidden during Forgot Password) */}
+          {!isOfficer && activeMode !== "forgot" && (
             <div className="grid grid-cols-2 gap-1 p-1 rounded-full bg-[#edf0e9] border border-[#dfe3dc]">
               <button
                 type="button"
                 onClick={() => {
                   setMode("login");
                   setError("");
+                  setStatusMessage("");
                 }}
                 className={`py-2 rounded-full text-xs font-extrabold transition ${
                   activeMode === "login"
@@ -183,6 +329,7 @@ export default function AuthPage({
                 onClick={() => {
                   setMode("signup");
                   setError("");
+                  setStatusMessage("");
                 }}
                 className={`py-2 rounded-full text-xs font-extrabold transition ${
                   activeMode === "signup"
@@ -195,12 +342,192 @@ export default function AuthPage({
             </div>
           )}
 
+          {activeMode === "forgot" && (
+            <div className="flex items-center justify-between gap-2 px-3.5 py-2.5 rounded-2xl bg-[#f7f6f1] border border-[#dfe3dc]">
+              <div>
+                <div className="text-xs font-extrabold text-[#0d2429]">
+                  Forgot Password Recovery
+                </div>
+                <div className="text-[11px] text-[#647478]">
+                  {verifyingToken
+                    ? "Verifying your email reset link..."
+                    : verifiedLinkToken
+                    ? `Email link verified for ${email.trim() || "your account"}`
+                    : resetStep === "request"
+                    ? "Enter your account email to receive a Reset Link + 6-digit OTP"
+                    : `Click the Reset Link in your email or enter the 6-digit OTP sent to ${email.trim()}`}
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => {
+                  setMode("login");
+                  setResetStep("request");
+                  setVerifiedLinkToken("");
+                  setError("");
+                  setStatusMessage("");
+                  setPreviewCode("");
+                  if (onResetTokenConsumed) onResetTokenConsumed();
+                }}
+                className="text-[11px] font-bold text-[#28645b] hover:text-[#0d2429] inline-flex items-center gap-1 shrink-0"
+              >
+                <ArrowLeft className="w-3 h-3" />
+                <span>Sign In</span>
+              </button>
+            </div>
+          )}
+
+          {statusMessage && (
+            <div className="p-3 rounded-xl bg-[#edf6d4] border border-[#b9d95e] text-xs font-semibold text-[#15803d] space-y-1">
+              <div>{statusMessage}</div>
+              {previewCode && (
+                <div className="font-mono text-[11px] text-[#0d2429]">
+                  Offline SMTP simulation code: <strong>{previewCode}</strong>
+                </div>
+              )}
+            </div>
+          )}
+
           {error && (
             <div className="p-3 rounded-xl bg-[#fdeaea] border border-[#f2b8b5] text-xs font-semibold text-[#7f1d1d]">
               {error}
             </div>
           )}
 
+          {activeMode === "forgot" ? (
+            resetStep === "request" ? (
+              <form onSubmit={handleRequestResetCode} className="space-y-3.5">
+                <div>
+                  <label className="block text-[10px] font-extrabold tracking-wider uppercase text-[#0d2429] mb-1.5">
+                    {isOfficer ? "Official Officer Email" : "Registered Email Address"}
+                  </label>
+                  <div className="relative">
+                    <Mail className="w-4 h-4 text-[#647478] absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+                    <input
+                      type="email"
+                      required
+                      value={email}
+                      onChange={(e) => setEmail(e.target.value)}
+                      placeholder={
+                        isOfficer ? "Enter issued officer email" : "citizen@example.com"
+                      }
+                      className="w-full rounded-xl border border-[#d6dcd3] bg-white pl-10 pr-3.5 py-2.5 text-sm text-[#0d2429] placeholder:text-[#647478]/60 focus:outline-none focus:border-[#28645b]"
+                    />
+                  </div>
+                  {isOfficer && (
+                    <p className="text-[11px] text-[#647478] mt-1.5">
+                      Synthetic demo accounts (<code>@example.invalid</code>) use{" "}
+                      <strong>demo1234</strong> below; issued officer emails receive a 6-digit reset code.
+                    </p>
+                  )}
+                </div>
+
+                <button
+                  type="submit"
+                  disabled={loading}
+                  className="btn-pill btn-dark w-full py-3 text-sm disabled:opacity-50"
+                >
+                  <span>
+                    {loading ? "Sending Reset Email..." : "Send Reset Link & 6-Digit OTP"}
+                  </span>
+                  <ArrowUpRight className="w-4 h-4 text-[#d8f27b]" />
+                </button>
+              </form>
+            ) : (
+              <form onSubmit={handleResetPasswordSubmit} className="space-y-3.5">
+                {!verifiedLinkToken && (
+                <div>
+                  <div className="flex items-center justify-between mb-1.5">
+                    <label className="block text-[10px] font-extrabold tracking-wider uppercase text-[#0d2429]">
+                      6-Digit OTP Verification Code
+                    </label>
+                    <button
+                      type="button"
+                      disabled={loading}
+                      onClick={() => handleRequestResetCode()}
+                      className="text-[11px] font-bold text-[#28645b] hover:text-[#0d2429] hover:underline disabled:opacity-40"
+                    >
+                      Resend email
+                    </button>
+                  </div>
+                  <input
+                    type="text"
+                    required
+                    minLength={4}
+                    maxLength={12}
+                    value={resetCode}
+                    onChange={(e) => setResetCode(e.target.value)}
+                    placeholder="Enter 6-digit OTP code"
+                    className="w-full rounded-xl border border-[#d6dcd3] bg-white px-3.5 py-2.5 text-sm font-mono tracking-[0.2em] text-center text-[#0d2429] placeholder:text-[#647478]/60 placeholder:tracking-normal focus:outline-none focus:border-[#28645b]"
+                  />
+                </div>
+                )}
+
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  <div>
+                    <label className="block text-[10px] font-extrabold tracking-wider uppercase text-[#0d2429] mb-1.5">
+                      New Password
+                    </label>
+                    <div className="relative">
+                      <Lock className="w-4 h-4 text-[#647478] absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+                      <input
+                        type="password"
+                        required
+                        minLength={4}
+                        value={newPassword}
+                        onChange={(e) => setNewPassword(e.target.value)}
+                        placeholder="Min 4 characters"
+                        className="w-full rounded-xl border border-[#d6dcd3] bg-white pl-10 pr-3.5 py-2.5 text-sm text-[#0d2429] placeholder:text-[#647478]/60 focus:outline-none focus:border-[#28645b]"
+                      />
+                    </div>
+                  </div>
+                  <div>
+                    <label className="block text-[10px] font-extrabold tracking-wider uppercase text-[#0d2429] mb-1.5">
+                      Confirm Password
+                    </label>
+                    <div className="relative">
+                      <Lock className="w-4 h-4 text-[#647478] absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+                      <input
+                        type="password"
+                        required
+                        minLength={4}
+                        value={confirmPassword}
+                        onChange={(e) => setConfirmPassword(e.target.value)}
+                        placeholder="Re-enter password"
+                        className="w-full rounded-xl border border-[#d6dcd3] bg-white pl-10 pr-3.5 py-2.5 text-sm text-[#0d2429] placeholder:text-[#647478]/60 focus:outline-none focus:border-[#28645b]"
+                      />
+                    </div>
+                  </div>
+                </div>
+
+                <div className="flex flex-wrap items-center justify-between gap-2 pt-0.5">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setResetStep("request");
+                      setError("");
+                      setStatusMessage("");
+                      setPreviewCode("");
+                    }}
+                    className="text-[11px] font-bold text-[#647478] hover:text-[#0d2429] hover:underline"
+                  >
+                    Use a different email
+                  </button>
+                </div>
+
+                <button
+                  type="submit"
+                  disabled={loading}
+                  className="btn-pill btn-dark w-full py-3 text-sm disabled:opacity-50"
+                >
+                  <span>
+                    {loading ? "Updating Password..." : "Reset Password & Return to Sign In"}
+                  </span>
+                  <ArrowUpRight className="w-4 h-4 text-[#d8f27b]" />
+                </button>
+              </form>
+            )
+          ) : (
           <form onSubmit={handleSubmit} className="space-y-3.5">
             {activeMode === "signup" && (
               <>
@@ -283,9 +610,20 @@ export default function AuthPage({
               </div>
 
               <div>
-                <label className="block text-[10px] font-extrabold tracking-wider uppercase text-[#0d2429] mb-1.5">
-                  Password
-                </label>
+                <div className="flex items-center justify-between mb-1.5">
+                  <label className="block text-[10px] font-extrabold tracking-wider uppercase text-[#0d2429]">
+                    Password
+                  </label>
+                  {activeMode === "login" && (
+                    <button
+                      type="button"
+                      onClick={openForgotPassword}
+                      className="text-[11px] font-bold text-[#28645b] hover:text-[#0d2429] hover:underline transition"
+                    >
+                      Forgot password?
+                    </button>
+                  )}
+                </div>
                 <div className="relative">
                   <Lock className="w-4 h-4 text-[#647478] absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
                   <input
@@ -318,9 +656,10 @@ export default function AuthPage({
               <ArrowUpRight className="w-4 h-4 text-[#d8f27b]" />
             </button>
           </form>
+          )}
 
           {/* Pre-Provisioned Demo Department Officers (No Self Sign-Up) */}
-          {isOfficer && demoOfficers.length > 0 && (
+          {isOfficer && activeMode === "login" && demoOfficers.length > 0 && (
             <div className="pt-4 border-t border-[#dfe3dc] space-y-3">
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <span className="inline-flex items-center gap-1.5 text-[10.5px] font-extrabold tracking-[0.14em] uppercase text-[#28645b]">

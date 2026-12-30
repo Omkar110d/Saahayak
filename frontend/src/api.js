@@ -30,6 +30,9 @@ async function request(path, options = {}) {
       headers: baseHeaders,
     });
   } catch (networkErr) {
+    if (networkErr?.name === "AbortError" || options?.signal?.aborted) {
+      throw networkErr;
+    }
     await new Promise((r) => setTimeout(r, 600));
     try {
       res = await fetch(url, {
@@ -72,16 +75,34 @@ export const api = {
       method: "POST",
       body: JSON.stringify(payload),
     }),
+  forgotPassword: (payload) =>
+    request("/api/auth/forgot-password", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  verifyResetToken: (token) =>
+    request(`/api/auth/reset-token/verify?token=${encodeURIComponent(token)}`),
+  resetPassword: (payload) =>
+    request("/api/auth/reset-password", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
   demoOfficers: () => request("/api/auth/demo-officers"),
   demoLogin: (role, departmentId = null) =>
     request("/api/auth/demo", {
       method: "POST",
       body: JSON.stringify({ role, department_id: departmentId }),
     }),
-  intakeDraft: (payload) =>
+  intakeDraft: (payload, options = {}) =>
     request("/api/intake/draft", {
       method: "POST",
       body: JSON.stringify(payload),
+      ...options,
+    }),
+  reverseGeocode: (lat, lon, accuracy_m = null) =>
+    request("/api/location/reverse-geocode", {
+      method: "POST",
+      body: JSON.stringify({ lat, lon, accuracy_m }),
     }),
   verifyImage: (payload) =>
     request("/api/intake/verify-image", {
@@ -105,10 +126,11 @@ export const api = {
     }),
   ticketChatHistory: (ticketId) =>
     request(`/api/grievances/${encodeURIComponent(ticketId)}/chat`),
-  sendTicketChat: (ticketId, payload) =>
+  sendTicketChat: (ticketId, payload, options = {}) =>
     request(`/api/grievances/${encodeURIComponent(ticketId)}/chat`, {
       method: "POST",
       body: JSON.stringify(payload),
+      ...options,
     }),
   listGrievances: (params = {}) => {
     const search = new URLSearchParams();
@@ -135,6 +157,11 @@ export const api = {
     }),
   reassignGrievance: (ticketId, payload) =>
     request(`/api/grievances/${encodeURIComponent(ticketId)}/assign`, {
+      method: "PATCH",
+      body: JSON.stringify(payload),
+    }),
+  updateGrievanceSlaDays: (ticketId, payload) =>
+    request(`/api/grievances/${encodeURIComponent(ticketId)}/sla-days`, {
       method: "PATCH",
       body: JSON.stringify(payload),
     }),

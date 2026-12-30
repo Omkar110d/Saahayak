@@ -10,7 +10,11 @@ import numpy as np
 from sqlalchemy.orm import Session
 
 from app.agents.base import AgentSpec, BaseAgent
+<<<<<<< HEAD
 from app.clock import get_effective_now
+=======
+from app.agents.location_utils import are_locations_compatible
+>>>>>>> 7116d3e18b4ec758139e044766069de336085f47
 from app.database import Grievance, IncidentCluster
 
 DUPLICATE_SIMILARITY_THRESHOLD = 0.82
@@ -60,9 +64,10 @@ def cluster_duplicate(
     category_id: str | None,
     urgency: str,
     summary: str | None = None,
+    location: str | None = None,
 ) -> dict[str, Any]:
     """
-    Multi-factor clustering (semantic >= 0.82 + same taluka + same category + 72h window).
+    Multi-factor clustering (semantic >= 0.82 + same taluka + compatible locality + same category + 72h window).
 
     Links related reports into one IncidentCluster while ALWAYS preserving a unique
     ticket_id for every citizen (zero silent merges or drops).
@@ -72,15 +77,22 @@ def cluster_duplicate(
     if norm > 0:
         query_vec = query_vec / norm
 
+<<<<<<< HEAD
     eff_now = get_effective_now(db)
     cutoff = _as_naive_utc(eff_now) - timedelta(hours=DUPLICATE_WINDOW_HOURS)
     normalized_taluka = (taluka or "").strip().lower()
 
+=======
+    cutoff = datetime.now(timezone.utc).replace(tzinfo=None) - timedelta(
+        hours=DUPLICATE_WINDOW_HOURS
+    )
+>>>>>>> 7116d3e18b4ec758139e044766069de336085f47
     candidates_query = db.query(Grievance).filter(Grievance.status.in_(OPEN_STATUSES))
     if category_id:
         candidates_query = candidates_query.filter(Grievance.category_id == category_id)
 
     candidates: list[Grievance] = []
+<<<<<<< HEAD
     if normalized_taluka:
         for ticket in candidates_query.all():
             created = _as_naive_utc(ticket.created_at)
@@ -90,6 +102,24 @@ def cluster_duplicate(
             if ticket_taluka != normalized_taluka:
                 continue
             candidates.append(ticket)
+=======
+    for ticket in candidates_query.all():
+        created = _as_naive_utc(ticket.created_at)
+        if created < cutoff:
+            continue
+        geo_ok, _ = are_locations_compatible(
+            taluka_a=taluka,
+            location_a=location,
+            text_a=summary,
+            taluka_b=ticket.taluka,
+            location_b=ticket.location,
+            text_b=(ticket.description or ticket.raw_input),
+            strict_duplicate=True,
+        )
+        if not geo_ok:
+            continue
+        candidates.append(ticket)
+>>>>>>> 7116d3e18b4ec758139e044766069de336085f47
 
     best_ticket: Grievance | None = None
     best_similarity = 0.0
@@ -109,10 +139,37 @@ def cluster_duplicate(
         )
         cand_vecs = np.asarray(cand_vecs, dtype=np.float32)
         similarities = cand_vecs @ query_vec
-        best_idx = int(np.argmax(similarities))
-        best_similarity = float(np.clip(similarities[best_idx], 0.0, 1.0))
-        if best_similarity >= DUPLICATE_SIMILARITY_THRESHOLD:
-            best_ticket = candidates[best_idx]
+        ranked_indices = np.argsort(-similarities)
+        for idx in ranked_indices:
+            sim_val = float(np.clip(similarities[int(idx)], 0.0, 1.0))
+            if sim_val < DUPLICATE_SIMILARITY_THRESHOLD:
+                break
+            cand_ticket = candidates[int(idx)]
+            # Also confirm the candidate's existing cluster doesn't belong to a conflicting locality
+            if cand_ticket.incident_id:
+                siblings = (
+                    db.query(Grievance)
+                    .filter(Grievance.incident_id == cand_ticket.incident_id)
+                    .all()
+                )
+                if any(
+                    not are_locations_compatible(
+                        taluka_a=taluka,
+                        location_a=location,
+                        text_a=summary,
+                        taluka_b=sib.taluka,
+                        location_b=sib.location,
+                        text_b=(sib.description or sib.raw_input),
+                        strict_duplicate=True,
+                    )[0]
+                    for sib in siblings
+                ):
+                    continue
+            best_ticket = cand_ticket
+            best_similarity = sim_val
+            break
+        if best_ticket is None and len(ranked_indices) > 0:
+            best_similarity = float(np.clip(similarities[int(ranked_indices[0])], 0.0, 1.0))
 
     if best_ticket is not None:
         cluster = None
@@ -202,6 +259,7 @@ class DuplicateDetectorAgent(BaseAgent):
         category_id: str | None,
         urgency: str,
         summary: str | None = None,
+        location: str | None = None,
     ) -> dict[str, Any]:
         return cluster_duplicate(
             db=db,
@@ -210,6 +268,7 @@ class DuplicateDetectorAgent(BaseAgent):
             category_id=category_id,
             urgency=urgency,
             summary=summary,
+            location=location,
         )
 
 
