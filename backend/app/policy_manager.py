@@ -29,7 +29,15 @@ from app.database import (
 )
 
 POLICY_PACKS_DIR = DATA_DIR / "policy_packs"
-CLOSED_STATUSES = {"Resolved", "Closed", "AUTO_RESOLVED", "CLOSED"}
+CLOSED_STATUSES = {
+    "Resolved",
+    "Closed",
+    "Not Approved",
+    "Rejected",
+    "Declined",
+    "AUTO_RESOLVED",
+    "CLOSED",
+}
 VALID_FIELD_TYPES = {"text", "integer", "boolean", "enum"}
 VALID_EVIDENCE_MODES = {"", "before_after", "officer_note"}
 DEFAULT_ESCALATION_HOURS = "24|12"
@@ -610,7 +618,16 @@ def resolve_effective_policy(
     cid = (category_id or "").strip()
     tal = (taluka or "").strip()
 
-    cat = db.query(CategoryMaster).filter(CategoryMaster.category_id == cid).first() if cid else None
+    cat = (
+        db.query(CategoryMaster)
+        .filter(
+            CategoryMaster.category_id == cid,
+            CategoryMaster.active_in_version.isnot(False),
+        )
+        .first()
+        if cid
+        else None
+    )
     if cat is None:
         return {
             "version_id": ver,
@@ -766,7 +783,7 @@ def re_evaluate_open_grievances(db: Session, *, version_id: str) -> dict[str, An
             db.add(
                 AuditLog(
                     ticket_id=ticket.ticket_id,
-                    actor="POLICY_ENGINE",
+                    actor="AI_SYSTEM",
                     model=f"policy-{version_id}",
                     confidence=1.0,
                     timestamp=now_eff,

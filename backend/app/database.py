@@ -252,6 +252,11 @@ class User(Base):
     created_at = Column(DateTime, default=_utcnow)
 
 
+<<<<<<< HEAD
+AI_SYSTEM_ACTOR = "AI_SYSTEM"
+HUMAN_OFFICER_ACTOR = "HUMAN_OFFICER"
+CITIZEN_ACTOR = "CITIZEN"
+=======
 class PasswordResetCode(Base):
     """Short-lived password reset OTP codes for Sign In account recovery."""
 
@@ -266,6 +271,7 @@ class PasswordResetCode(Base):
     used = Column(Boolean, default=False)
     expires_at = Column(DateTime, nullable=False)
     created_at = Column(DateTime, default=_utcnow)
+>>>>>>> 7116d3e18b4ec758139e044766069de336085f47
 
 
 class AuditLog(Base):
@@ -277,12 +283,39 @@ class AuditLog(Base):
     ticket_id = Column(
         String, ForeignKey("grievances.ticket_id"), nullable=True, index=True
     )
-    actor = Column(String, nullable=False, default="AI_SYSTEM")
+    actor = Column(String, nullable=False, default=AI_SYSTEM_ACTOR)
     model = Column(String, nullable=True)
     confidence = Column(Float, nullable=True)
     timestamp = Column(DateTime, default=_utcnow)
     reasoning = Column(Text, nullable=True)
     action_type = Column(String, nullable=False)
+
+
+def build_audit_log(
+    *,
+    action_type: str,
+    reasoning: str,
+    actor: str = AI_SYSTEM_ACTOR,
+    ticket_id: str | None = None,
+    model: str | None = None,
+    confidence: float | None = 1.0,
+    timestamp: datetime | None = None,
+) -> AuditLog:
+    """Create a standardized AuditLog record with clamped confidence and reserved actor defaults."""
+    norm_conf = (
+        None
+        if confidence is None
+        else round(max(0.0, min(1.0, float(confidence))), 4)
+    )
+    return AuditLog(
+        ticket_id=ticket_id,
+        actor=actor or AI_SYSTEM_ACTOR,
+        model=model,
+        confidence=norm_conf,
+        timestamp=timestamp or _utcnow(),
+        reasoning=reasoning,
+        action_type=action_type,
+    )
 
 
 class WebhookReceipt(Base):

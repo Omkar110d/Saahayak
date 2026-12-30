@@ -33,7 +33,7 @@ from app.policy_manager import (
     resolve_effective_policy,
     validate_answers_against_fields,
 )
-from app.security import inspect_untrusted_text, sanitize_precedents_for_prompt
+from app.security import detect_sensitive_cue, inspect_untrusted_text, sanitize_precedents_for_prompt
 from app.verification import register_photo_fingerprint
 from app.workflows import create_linked_tasks
 
@@ -304,7 +304,12 @@ def _step_policy_gate(
     image_advisory_note: str | None = None,
     taluka: str | None = None,
     security_flags: list[dict[str, Any]] | None = None,
+<<<<<<< HEAD
     intake_handoff: dict[str, Any] | None = None,
+=======
+    sensitive_cue_note: str | None = None,
+    draft_advisory_note: str | None = None,
+>>>>>>> 6cea9086de49ca381605912c1d9d4c37e23507cf
 ):
     decision = policy_gate_agent.run(
         db=db,
@@ -314,6 +319,8 @@ def _step_policy_gate(
         image_advisory_note=image_advisory_note,
         taluka=taluka,
         security_flags=security_flags,
+        sensitive_cue_note=sensitive_cue_note,
+        draft_advisory_note=draft_advisory_note,
     )
     top_case = similar_cases[0] if similar_cases else None
     _update_langfuse_span(
@@ -411,6 +418,7 @@ def _step_predictive_sla(
     sla_days: int,
     created_at: datetime,
     is_resolved: bool,
+    department_id: str | None = None,
 ) -> dict[str, Any]:
     pred = predictive_agent.run(
         db=db,
@@ -419,6 +427,7 @@ def _step_predictive_sla(
         sla_days=sla_days,
         created_at=created_at,
         is_resolved=is_resolved,
+        department_id=department_id,
     )
     _update_langfuse_span(
         input_data={
@@ -591,6 +600,7 @@ def maybe_link_multi_department_tasks(
     ticket: Grievance,
     *,
     actor: str = "AI Workflow Coordinator",
+    audit_actor: str | None = None,
 ) -> list[Any]:
     """Build and link policy-aware multi-department tasks when a complaint impacts multiple infrastructure teams."""
     existing = db.query(CategoryMaster).first()  # keep import usage clean
@@ -721,7 +731,7 @@ def maybe_link_multi_department_tasks(
             )
     if len(tasks_spec) < 2:
         return []
-    return create_linked_tasks(db, ticket=ticket, tasks_spec=tasks_spec, actor=actor)
+    return create_linked_tasks(db, ticket=ticket, tasks_spec=tasks_spec, actor=actor, audit_actor=audit_actor)
 
 
 @_safe_observe(name="grievance_agentic_pipeline", as_type="agent", capture_input=False, capture_output=False)
@@ -746,6 +756,7 @@ def run_grievance_pipeline(
     answers_json: dict[str, Any] | str | None = None,
     idempotency_key: str | None = None,
     image_base64: str | None = None,
+    draft_advisory_note: str | None = None,
 ) -> dict[str, Any]:
     """
     Orchestrate the full pipeline with structured Chain-of-Thought Langfuse spans:
@@ -761,6 +772,7 @@ def run_grievance_pipeline(
 
     safe_desc = inj_desc["sanitized_text"] if inj_desc["detected"] else description
     safe_raw = inj_raw["sanitized_text"] if inj_raw["detected"] else raw_input
+    sensitive_check = detect_sensitive_cue(f"{safe_raw}\n{safe_desc}")
     query_text = (safe_desc or safe_raw).strip()
     buffered_spans: list[tuple[str, str, Any, Any, float]] = []
 
@@ -874,6 +886,12 @@ def run_grievance_pipeline(
         field_map,
     )
 
+    sensitive_cue_note = (
+        sensitive_check["note"]
+        if (sensitive_check["detected"] and not eff_policy["sensitive"])
+        else None
+    )
+
     with _timed_step() as t3:
         policy_decision = _step_policy_gate(
             db=db,
@@ -883,7 +901,12 @@ def run_grievance_pipeline(
             image_advisory_note=image_advisory_note,
             taluka=taluka,
             security_flags=security_flags or None,
+<<<<<<< HEAD
             intake_handoff=intake_handoff.get("extracted_structured_draft"),
+=======
+            sensitive_cue_note=sensitive_cue_note,
+            draft_advisory_note=draft_advisory_note,
+>>>>>>> 6cea9086de49ca381605912c1d9d4c37e23507cf
         )
     buffered_spans.append((
         "policy_gate",
@@ -895,6 +918,8 @@ def run_grievance_pipeline(
             "confidence": confidence,
             "top_precedent_similarity": similar_cases[0]["similarity_score"] if similar_cases else 0.0,
             "image_advisory_note": image_advisory_note,
+            "sensitive_cue_note": sensitive_cue_note,
+            "draft_advisory_note": draft_advisory_note,
             "security_flags": security_flags,
         },
         policy_decision.to_dict(),
@@ -930,11 +955,17 @@ def run_grievance_pipeline(
             sla_days=sla_days,
             created_at=now,
             is_resolved=is_auto_resolved,
+            department_id=eff_policy["department_id"],
         )
     buffered_spans.append((
         "predictive_sla",
         predictive_agent.display_name,
-        {"category_id": category_id, "taluka": taluka, "sla_days": sla_days},
+        {
+            "category_id": category_id,
+            "taluka": taluka,
+            "department_id": eff_policy["department_id"],
+            "sla_days": sla_days,
+        },
         sla_prediction,
         t4["ms"],
     ))
@@ -1010,7 +1041,12 @@ def run_grievance_pipeline(
         output_data=action_result,
         duration_ms=t5["ms"],
     )
-    maybe_link_multi_department_tasks(db, grievance, actor="AI Workflow Coordinator")
+    maybe_link_multi_department_tasks(
+        db,
+        grievance,
+        actor="AI Workflow Coordinator",
+        audit_actor="AI_SYSTEM",
+    )
     db.commit()
 
     _update_langfuse_span(

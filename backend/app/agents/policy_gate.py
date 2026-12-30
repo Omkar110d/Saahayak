@@ -52,15 +52,18 @@ def evaluate_policy_gate(
     image_advisory_note: str | None = None,
     taluka: str | None = None,
     security_flags: list[dict[str, Any]] | None = None,
+    sensitive_cue_note: str | None = None,
+    draft_advisory_note: str | None = None,
 ) -> PolicyDecision:
     """
     Enforce non-negotiable governance rules against active CategoryMaster & LocalRules.
 
     Hard rules:
     - Never auto-reject any grievance.
+    - Only categories active in the current PolicyVersion are trusted for auto-routing.
     - Respect local_rules.csv department/SLA overrides; local require_review=False
       cannot weaken master protections.
-    - Adversarial / prompt-injection attempts never grant auto-closure or privileges.
+    - Adversarial / prompt-injection attempts and sensitive text cues never allow auto-closure.
     """
     cases = similar_cases or []
     top_case = cases[0] if cases else None
@@ -71,7 +74,10 @@ def evaluate_policy_gate(
     if category_id:
         cat = (
             db.query(CategoryMaster)
-            .filter(CategoryMaster.category_id == category_id.strip())
+            .filter(
+                CategoryMaster.category_id == category_id.strip(),
+                CategoryMaster.active_in_version.isnot(False),
+            )
             .first()
         )
 
@@ -92,16 +98,17 @@ def evaluate_policy_gate(
             default_assignee=eff["assignee"],
             sla_days=eff["sla_days"],
             default_priority="MEDIUM",
-            sensitive=False,
+            sensitive=bool(sensitive_cue_note),
             identity_hiding=False,
             auto_resolution_allowed=False,
             confidence=round(float(confidence), 4),
             top_precedent_similarity=round(top_similarity, 4),
             reason=(
-                "Category not found in CategoryMaster; routed to District Coordination "
+                "Category not found or inactive in active CategoryMaster; routed to District Coordination "
                 "for mandatory HUMAN_REVIEW (auto-closure and auto-rejection blocked)."
+                + (f" Additional trigger: {sensitive_cue_note}" if sensitive_cue_note else "")
             ),
-            policy_note="Unmapped category requires human classification.",
+            policy_note="Unmapped or inactive category requires human classification.",
         )
 
     reasons: list[str] = []
@@ -111,6 +118,10 @@ def evaluate_policy_gate(
         reasons.append("sensitive=True")
     if cat.identity_hiding:
         reasons.append("identity_hiding=True")
+    if sensitive_cue_note:
+        reasons.append(sensitive_cue_note)
+    if draft_advisory_note:
+        reasons.append(draft_advisory_note)
     if eff.get("local_require_review"):
         reasons.append("local_rule require_review=True")
     if confidence < CONFIDENCE_THRESHOLD:
@@ -136,9 +147,9 @@ def evaluate_policy_gate(
             default_assignee=eff["assignee"],
             sla_days=eff["sla_days"],
             default_priority=cat.default_priority or "MEDIUM",
-            sensitive=bool(cat.sensitive),
+            sensitive=bool(cat.sensitive or sensitive_cue_note),
             identity_hiding=bool(cat.identity_hiding),
-            auto_resolution_allowed=bool(cat.auto_resolution_allowed),
+            auto_resolution_allowed=bool(cat.auto_resolution_allowed) and not bool(sensitive_cue_note),
             confidence=round(float(confidence), 4),
             top_precedent_similarity=round(top_similarity, 4),
             reason=(
@@ -248,6 +259,8 @@ class PolicyGateAgent(BaseAgent):
         image_advisory_note: str | None = None,
         taluka: str | None = None,
         security_flags: list[dict[str, Any]] | None = None,
+        sensitive_cue_note: str | None = None,
+        draft_advisory_note: str | None = None,
     ) -> PolicyDecision:
         return evaluate_policy_gate(
             db=db,
@@ -257,6 +270,8 @@ class PolicyGateAgent(BaseAgent):
             image_advisory_note=image_advisory_note,
             taluka=taluka,
             security_flags=security_flags,
+            sensitive_cue_note=sensitive_cue_note,
+            draft_advisory_note=draft_advisory_note,
         )
 
 

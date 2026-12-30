@@ -102,6 +102,31 @@ export default function App() {
   }, [refreshAll]);
 
   useEffect(() => {
+    if (!isOfficer || screen !== "app") return undefined;
+    let cancelled = false;
+    const runBackgroundScan = async () => {
+      try {
+        const res = await api.predictiveScan();
+        if (cancelled) return;
+        const newAlerts = res?.newly_escalated_tickets?.length || 0;
+        const newEsc = res?.escalation_tick?.escalations_fired?.length || 0;
+        if (newAlerts > 0 || newEsc > 0) {
+          setScanResult(res);
+          await refreshAll();
+        }
+      } catch {
+        // Ignore transient background scan failure; manual refresh handles retry
+      }
+    };
+    runBackgroundScan();
+    const timer = setInterval(runBackgroundScan, 60000);
+    return () => {
+      cancelled = true;
+      clearInterval(timer);
+    };
+  }, [isOfficer, screen, refreshAll]);
+
+  useEffect(() => {
     if (!backendError) return undefined;
     const timer = setInterval(() => {
       refreshAll();

@@ -2594,6 +2594,7 @@ export default function CitizenPortal({
       answers_json: draftAnswers,
       idempotency_key: makeIdempotencyKey(),
       draft_id: activeDraftId || undefined,
+      draft_token: draft.draft_token || undefined,
     };
 
     if (offlineSimulated || (typeof navigator !== "undefined" && navigator.onLine === false)) {
@@ -4725,13 +4726,19 @@ function TicketSummaryCard({
               {(timelineData?.audit_timeline || []).map((ev) => (
                 <div
                   key={ev.id}
-                  className="p-2 bg-white border border-[#dfe3dc] space-y-0.5 font-mono"
+                  className="p-2 bg-white border border-[#dfe3dc] space-y-1 font-mono"
                 >
-                  <div className="flex items-center justify-between text-[10px]">
+                  <div className="flex flex-wrap items-center justify-between gap-1 text-[10px]">
                     <span className="font-bold text-[#28645b]">{ev.action_type}</span>
                     <span className="text-[#647478]">
-                      {ev.actor} • {String(ev.timestamp || "").slice(0, 19).replace("T", " ")}
+                      <strong className="text-[#0d2429]">{ev.actor}</strong>
+                      {" • "}
+                      {String(ev.timestamp || "").slice(0, 19).replace("T", " ")}
                     </span>
+                  </div>
+                  <div className="text-[10px] text-[#647478]">
+                    Model: {ev.model || "n/a"} • Conf:{" "}
+                    {ev.confidence != null ? `${Math.round(ev.confidence * 100)}%` : "n/a"}
                   </div>
                   <p className="text-[11px] text-[#0d2429]">{ev.reasoning}</p>
                 </div>

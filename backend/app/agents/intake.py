@@ -31,7 +31,7 @@ except Exception:  # pragma: no cover - optional runtime guard
 from app.agents.base import AgentSpec, BaseAgent
 from app.database import BASE_DIR, CategoryMaster, Department, Grievance, IncidentCluster
 from app.policy_manager import get_active_field_defs, resolve_effective_policy
-from app.security import inspect_untrusted_text
+from app.security import create_draft_token, detect_sensitive_cue, inspect_untrusted_text
 
 TTS_VOICE_MAP: dict[str, str] = {
     "mr": "mr-IN-AarohiNeural",
@@ -2673,7 +2673,7 @@ def extract_intake_draft(
     """
     categories = (
         db.query(CategoryMaster)
-        .filter(CategoryMaster.active_in_version == True)  # noqa: E712
+        .filter(CategoryMaster.active_in_version.isnot(False))
         .order_by(CategoryMaster.category_id)
         .all()
     )
@@ -2916,6 +2916,22 @@ def extract_intake_draft(
 
     req_img = category_requires_image(draft.category_id)
     expected_img = expected_visual_evidence_for(draft.category_id)
+    sensitive_cue = detect_sensitive_cue(
+        " ".join(filter(None, [cleaned_raw_input, draft.spoken_transcript, draft.description]))
+    )
+    sensitive_cue_note = (
+        sensitive_cue["note"]
+        if (sensitive_cue["detected"] and not eff_policy["sensitive"])
+        else None
+    )
+    effective_sensitive = bool(eff_policy["sensitive"] or sensitive_cue["detected"])
+    draft_token = create_draft_token(
+        category_id=draft.category_id,
+        confidence=draft.confidence,
+        model_used=model_used,
+        db=db,
+    )
+
     img_verification = None
     if image_base64:
         img_verification = verify_grievance_image(
@@ -2933,8 +2949,9 @@ def extract_intake_draft(
         "responsible_department_id": eff_policy["department_id"],
         "responsible_department": eff_policy["department_name"],
         "sla_days": eff_policy["sla_days"],
-        "sensitive": eff_policy["sensitive"],
+        "sensitive": effective_sensitive,
         "identity_hiding": eff_policy["identity_hiding"],
+        "sensitive_cue_note": sensitive_cue_note,
         "policy_version": eff_policy["version_id"],
         "evidence_mode": eff_policy["evidence_mode"],
         "escalation_hours": eff_policy["escalation_hours"],
@@ -2945,8 +2962,12 @@ def extract_intake_draft(
         "requires_image_verification": req_img,
         "expected_visual_evidence": expected_img,
         "image_verification": img_verification,
+<<<<<<< HEAD
+        "draft_token": draft_token,
+=======
         "gps_detected": bool(resolved_gps and resolved_gps.get("has_gps")),
         "device_location": resolved_gps,
+>>>>>>> 7116d3e18b4ec758139e044766069de336085f47
         "model_used": model_used,
     }
 

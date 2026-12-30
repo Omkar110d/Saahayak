@@ -522,15 +522,18 @@ def execute_grievance_actions(
     dept = db.query(Department).filter(Department.department_id == dept_id).first()
     cat = (
         db.query(CategoryMaster)
-        .filter(CategoryMaster.category_id == policy_decision.category_id)
+        .filter(
+            CategoryMaster.category_id == policy_decision.category_id,
+            CategoryMaster.active_in_version.isnot(False),
+        )
         .first()
         if policy_decision.category_id
         else None
     )
 
     assignee = (
-        (cat.default_assignee if cat and cat.default_assignee else None)
-        or policy_decision.default_assignee
+        policy_decision.default_assignee
+        or (cat.default_assignee if cat and cat.default_assignee else None)
         or (f"{dept.department_name} - Duty Officer (Demo)" if dept else "District Duty Officer (Demo)")
     )
 
@@ -588,7 +591,7 @@ def execute_grievance_actions(
         db.add(
             AuditLog(
                 ticket_id=grievance.ticket_id,
-                actor="SECURITY_GATE",
+                actor="AI_SYSTEM",
                 model="prompt-injection-guard",
                 confidence=1.0,
                 timestamp=now,
@@ -907,6 +910,76 @@ def notify_citizen_status_update(
     )
     db.commit()
     return notifications
+
+
+def notify_department_supervisor_prebreach(
+    db: Session,
+    newly_alerted: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Dispatch pre-emptive SLA breach alerts grouped by department to supervisors."""
+    if not newly_alerted:
+        return []
+    now = get_effective_now(db)
+    dept_map = {d.department_id: d for d in db.query(Department).all()}
+    grouped: dict[str, list[dict[str, Any]]] = {}
+    for item in newly_alerted:
+        did = str(item.get("department_id") or "D020")
+        grouped.setdefault(did, []).append(item)
+
+    dispatches: list[dict[str, Any]] = []
+    for did, items in grouped.items():
+        dept = dept_map.get(did)
+        dept_name = dept.department_name if dept else did
+        target_email = (
+            dept.contact_email_demo
+            if dept and dept.contact_email_demo
+            else "demo-grievance@example.invalid"
+        )
+        subject = (
+            f"[Saahayak Proactive SLA Alert] {len(items)} ticket(s) at breach risk in {dept_name}"
+        )
+        lines = [
+            f"Supervisor Alert for {dept_name} ({did}):",
+            f"{len(items)} active grievance(s) reached >= 75% predicted SLA breach risk before deadline expiry:\n",
+        ]
+        for it in items:
+            lines.append(
+                f"- {it['ticket_id']} ({it.get('taluka') or 'Nanded'} | {it.get('category_id')}): "
+                f"Risk {round(float(it.get('predicted_breach_risk', 0)) * 100)}% — {it.get('alert_message') or 'Pre-emptive threshold crossed.'}"
+            )
+        body = "\n".join(lines)
+        mail_res = _dispatch_nodemailer(to=target_email, subject=subject, text=body)
+        anchor_tid = items[0]["ticket_id"]
+        db.add(
+            WebhookReceipt(
+                ticket_id=anchor_tid,
+                webhook_id=target_email,
+                channel="SUPERVISOR_PREEMPTIVE_ALERT",
+                payload=json.dumps(
+                    {
+                        "department_id": did,
+                        "department_name": dept_name,
+                        "ticket_ids": [it["ticket_id"] for it in items],
+                        "simulated": bool(mail_res.get("simulated", True)),
+                        "subject": subject,
+                        "nodemailer_result": mail_res,
+                    },
+                    ensure_ascii=False,
+                ),
+                timestamp=now,
+            )
+        )
+        dispatches.append(
+            {
+                "department_id": did,
+                "department_name": dept_name,
+                "to": target_email,
+                "ticket_count": len(items),
+                "simulated": bool(mail_res.get("simulated", True)),
+            }
+        )
+    db.commit()
+    return dispatches
 
 
 def record_status_transition(
