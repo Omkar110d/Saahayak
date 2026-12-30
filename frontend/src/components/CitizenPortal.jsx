@@ -386,7 +386,7 @@ function getConfirmationLocale(langCode) {
       missingLandmark:
         "Please enter the nearest landmark (chowk, school, temple). / कृपया जवळची खूण / Landmark (उदा. चौक, शाळा, मंदिर) भरा.",
       missingCategory:
-        "Clarify or select the specific civic category. / कृपया नेमका तक्रार प्रकार निवडा.",
+        "नेमक्या तक्रारीबद्दल चॅट किंवा सारांशामध्ये थोडक्यात स्पष्ट करा.",
       citizenName: "Citizen Name / नागरिकाचे नाव",
       phone: "Phone / मोबाईल",
       email: "Email / ईमेल",
@@ -450,7 +450,7 @@ function getConfirmationLocale(langCode) {
       missingLandmark:
         "Please enter the nearest landmark (chowk, school, temple). / कृपया पास का प्रमुख लैंडमार्क (चौक, स्कूल, मंदिर) दर्ज करें।",
       missingCategory:
-        "Clarify or select the specific civic category. / कृपया सही शिकायत श्रेणी चुनें।",
+        "शिकायत किस बारे में है, इसे चैट या सारांश में थोड़ा और स्पष्ट करें।",
       citizenName: "Citizen Name / नागरिक का नाम",
       phone: "Phone / मोबाइल",
       email: "Email / ईमेल",
@@ -510,7 +510,8 @@ function getConfirmationLocale(langCode) {
       "Please enter the full address (house/street/lane, colony, or ward) below or speak it in chat.",
     missingLandmark:
       "Please enter the nearest landmark (e.g., near chowk, school, temple, hospital) below or speak it in chat.",
-    missingCategory: "Clarify the specific civic issue or select the right category below.",
+    missingCategory:
+      "Clarify the specific civic issue in chat or Summary so the system can classify it.",
     citizenName: "Citizen Name",
     phone: "Phone Number (for SMS updates)",
     email: "Email Address (for Email confirmation)",
@@ -3940,56 +3941,75 @@ export default function CitizenPortal({
                           />
                         </div>
 
-                        <div className="space-y-1">
-                          <div className="min-h-[24px] flex items-center">
-                            <label className="block font-mono text-[10.5px] leading-none text-[#647478] truncate">
-                              {t.category}
-                            </label>
-                          </div>
-                          <select
-                            aria-label={t.category}
-                            value={draft.category_id}
-                            onChange={(e) => {
-                              const nextCat = e.target.value;
-                              setDraft({ ...draft, category_id: nextCat });
-                              if (draftImage?.base64) {
-                                runImageVerification(
-                                  draftImage,
-                                  nextCat,
-                                  draft.description
-                                );
-                              }
-                            }}
-                            className={fieldInputClass}
-                          >
-                            {categories.map((c) => (
-                              <option key={c.category_id} value={c.category_id} className="bg-[#f7f6f1] text-[#0d2429]">
-                                {c.category_id} — {c.category} ({c.subcategory})
-                              </option>
-                            ))}
-                          </select>
-                        </div>
-                        <div className="space-y-1">
-                          <div className="min-h-[24px] flex items-center">
-                            <label className="block font-mono text-[10.5px] leading-none text-[#647478] truncate">
-                              {t.urgency}
-                            </label>
-                          </div>
-                          <select
-                            aria-label={t.urgency}
-                            value={draft.urgency}
-                            onChange={(e) =>
-                              setDraft({ ...draft, urgency: e.target.value })
-                            }
-                            className={`${fieldInputClass} font-mono`}
-                          >
-                            {["CRITICAL", "HIGH", "MEDIUM", "LOW"].map((u) => (
-                              <option key={u} value={u} className="bg-[#f7f6f1] text-[#0d2429]">
-                                {t.urgencyLabels[u] || u}
-                              </option>
-                            ))}
-                          </select>
-                        </div>
+                        {(() => {
+                          const catMeta = categories.find((c) => c.category_id === draft.category_id);
+                          const catDisplay = catMeta
+                            ? `${catMeta.category_id} — ${catMeta.category} (${catMeta.subcategory})`
+                            : draft.category_id;
+                          return (
+                            <div className="space-y-1">
+                              <div className="min-h-[24px] flex items-center justify-between gap-2">
+                                <label className="block font-mono text-[10.5px] leading-none text-[#647478] truncate">
+                                  {t.category}
+                                </label>
+                                <span
+                                  className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-full bg-[#edf0e9] border border-[#dfe3dc] font-mono text-[9.5px] text-[#28645b] shrink-0"
+                                  title="Assigned automatically from dataset; read-only"
+                                >
+                                  <Lock className="w-2.5 h-2.5" />
+                                  <span>Dataset Auto</span>
+                                </span>
+                              </div>
+                              <div
+                                title={catDisplay}
+                                aria-readonly="true"
+                                className="w-full bg-[#edf0e9]/65 rounded-xl border border-[#dfe3dc] px-3 py-1.5 text-xs text-[#0d2429] font-medium truncate cursor-not-allowed select-none"
+                              >
+                                {catDisplay}
+                              </div>
+                            </div>
+                          );
+                        })()}
+                        {(() => {
+                          const urgUpper = String(draft.urgency || "MEDIUM").toUpperCase();
+                          const dotColor =
+                            urgUpper === "CRITICAL"
+                              ? "#b91c1c"
+                              : urgUpper === "HIGH"
+                              ? "#c25e31"
+                              : urgUpper === "MEDIUM"
+                              ? "#28645b"
+                              : "#647478";
+                          return (
+                            <div className="space-y-1">
+                              <div className="min-h-[24px] flex items-center justify-between gap-2">
+                                <label className="block font-mono text-[10.5px] leading-none text-[#647478] truncate">
+                                  {t.urgency}
+                                </label>
+                                <span
+                                  className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-full bg-[#edf0e9] border border-[#dfe3dc] font-mono text-[9.5px] text-[#28645b] shrink-0"
+                                  title="Calculated purely from CategoryMaster & history datasets; read-only"
+                                >
+                                  <Lock className="w-2.5 h-2.5" />
+                                  <span>From Dataset</span>
+                                </span>
+                              </div>
+                              <div
+                                aria-readonly="true"
+                                title="Urgency is computed purely from the dataset and cannot be edited by citizens"
+                                className="w-full bg-[#edf0e9]/65 rounded-xl border border-[#dfe3dc] px-3 py-1.5 font-mono text-xs text-[#0d2429] flex items-center gap-2 cursor-not-allowed select-none"
+                              >
+                                <span
+                                  className="w-2 h-2 rounded-full shrink-0"
+                                  style={{ backgroundColor: dotColor }}
+                                />
+                                <span className="font-semibold truncate">
+                                  {t.urgencyLabels[urgUpper] || urgUpper}
+                                </span>
+                              </div>
+                            </div>
+                          );
+                        })()}
                         <div className="space-y-1">
                           <div className="min-h-[24px] flex items-center">
                             <label className="block font-mono text-[10.5px] leading-none text-[#647478] truncate">

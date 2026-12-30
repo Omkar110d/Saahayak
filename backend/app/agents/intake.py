@@ -13,6 +13,7 @@ import struct
 import urllib.parse
 import urllib.request
 import zlib
+from collections import Counter
 from typing import Any
 
 import numpy as np
@@ -29,7 +30,7 @@ except Exception:  # pragma: no cover - optional runtime guard
     edge_tts = None  # type: ignore[assignment]
 
 from app.agents.base import AgentSpec, BaseAgent
-from app.database import BASE_DIR, CategoryMaster, Department, Grievance, IncidentCluster
+from app.database import BASE_DIR, CategoryMaster, Department, Grievance, HistoricalGrievance, IncidentCluster
 from app.policy_manager import get_active_field_defs, resolve_effective_policy
 from app.security import create_draft_token, detect_sensitive_cue, inspect_untrusted_text
 
@@ -2416,6 +2417,47 @@ def _detect_sentiment(text: str, urgency: str) -> str:
     return "CONCERNED"
 
 
+_VALID_PRIORITIES = {"CRITICAL", "HIGH", "MEDIUM", "LOW"}
+
+
+def resolve_dataset_priority(
+    db: Session,
+    category_id: str | None,
+    cat_by_id: dict[str, CategoryMaster] | None = None,
+) -> str:
+    """Resolve urgency purely from dataset CategoryMaster and HistoricalGrievance."""
+    cat_id = (category_id or "C028").strip().upper() or "C028"
+    cat_row = cat_by_id.get(cat_id) if cat_by_id is not None else None
+    if cat_row is None and db is not None:
+        cat_row = (
+            db.query(CategoryMaster)
+            .filter(CategoryMaster.category_id == cat_id)
+            .first()
+        )
+    master_priority = (cat_row.default_priority or "").strip().upper() if cat_row else ""
+
+    hist_priority = ""
+    if db is not None:
+        hist_rows = (
+            db.query(HistoricalGrievance.priority)
+            .filter(HistoricalGrievance.category_id == cat_id)
+            .all()
+        )
+        counts = Counter(
+            (row[0] or "").strip().upper()
+            for row in hist_rows
+            if row and (row[0] or "").strip().upper() in _VALID_PRIORITIES
+        )
+        if counts:
+            hist_priority = counts.most_common(1)[0][0]
+
+    if master_priority in _VALID_PRIORITIES:
+        return master_priority
+    if hist_priority in _VALID_PRIORITIES:
+        return hist_priority
+    return "MEDIUM"
+
+
 def _deterministic_fallback(
     db: Session, raw_input: str, categories: list[CategoryMaster]
 ) -> tuple[IntakeDraft, str]:
@@ -2426,24 +2468,16 @@ def _deterministic_fallback(
 
     cat_map = {c.category_id: c for c in categories}
     matched_cat_id = "C028"
-    matched_urgency = "MEDIUM"
     confidence = 0.58
 
-    for cat_id, default_urg, keywords in CATEGORY_KEYWORD_RULES:
+    for cat_id, _default_urg, keywords in CATEGORY_KEYWORD_RULES:
         hits = sum(1 for kw in keywords if _keyword_matches(kw, text, lowered))
         if hits > 0 and cat_id in cat_map:
             matched_cat_id = cat_id
-            cat_row = cat_map[cat_id]
-            matched_urgency = cat_row.default_priority or default_urg
             confidence = 0.89 if (hits >= 2 or location or taluka) else 0.86
             break
 
-    if any(
-        w in lowered
-        for w in ("urgent", "immediately", "emergency", "accident", "danger", "तात्काळ", "तुरंत", "खतरा")
-    ):
-        if matched_urgency in {"LOW", "MEDIUM"}:
-            matched_urgency = "HIGH"
+    matched_urgency = resolve_dataset_priority(db, matched_cat_id, cat_map)
 
     # Confidential / sensitive phrases boost urgency and ensure accuracy
     if any(w in lowered for w in ("confidential", "गोपनीय", "private")):
@@ -2899,6 +2933,12 @@ def extract_intake_draft(
             device_location=resolved_gps,
         )
 
+    draft.urgency = resolve_dataset_priority(db, draft.category_id, cat_by_id)
+    draft.sentiment = _detect_sentiment(
+        spoken_or_raw or draft.description or "",
+        draft.urgency,
+    )
+
     if draft.spoken_transcript:
         voice_inj = inspect_untrusted_text(draft.spoken_transcript, source="voice_transcript")
         if voice_inj["detected"]:
@@ -2927,6 +2967,7 @@ def extract_intake_draft(
     effective_sensitive = bool(eff_policy["sensitive"] or sensitive_cue["detected"])
     draft_token = create_draft_token(
         category_id=draft.category_id,
+        urgency=draft.urgency,
         confidence=draft.confidence,
         model_used=model_used,
         db=db,
@@ -2963,6 +3004,8 @@ def extract_intake_draft(
         "expected_visual_evidence": expected_img,
         "image_verification": img_verification,
         "draft_token": draft_token,
+        "urgency_source": "dataset_category_master",
+        "locked_fields": ["category_id", "urgency"],
         "gps_detected": bool(resolved_gps and resolved_gps.get("has_gps")),
         "device_location": resolved_gps,
         "model_used": model_used,

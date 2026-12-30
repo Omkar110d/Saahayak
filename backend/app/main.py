@@ -41,6 +41,7 @@ from app.agents.intake import (  # noqa: E402
     TALUKA_LIST,
     category_requires_image,
     reply_to_ticket_followup,
+    resolve_dataset_priority,
     reverse_geocode_device_location,
     synthesize_speech_base64,
     verify_grievance_image,
@@ -1521,6 +1522,16 @@ def confirm_grievance(
             }
 
     effective_confidence, draft_advisory_note = _resolve_verified_confidence(db, payload)
+    effective_urgency = payload.urgency
+    raw_draft_token = (payload.draft_token or "").strip()
+    if raw_draft_token:
+        verified_tok = verify_draft_token(raw_draft_token, db)
+        if verified_tok is not None and verified_tok.get("category_id") == (payload.category_id or "").strip():
+            effective_urgency = verified_tok.get("urgency") or resolve_dataset_priority(db, payload.category_id)
+        else:
+            effective_urgency = resolve_dataset_priority(db, payload.category_id)
+    elif payload.draft_id:
+        effective_urgency = resolve_dataset_priority(db, payload.category_id)
 
     img_verification: dict[str, Any] | None = None
     image_advisory_note: str | None = None
@@ -1578,7 +1589,7 @@ def confirm_grievance(
         location=combined_location,
         taluka=payload.taluka,
         category_id=payload.category_id,
-        urgency=payload.urgency,
+        urgency=effective_urgency,
         sentiment=payload.sentiment,
         confidence=effective_confidence,
         model_used=payload.model_used,

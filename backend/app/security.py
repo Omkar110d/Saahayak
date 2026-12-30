@@ -135,14 +135,16 @@ def create_draft_token(
     category_id: str,
     confidence: float,
     model_used: str,
+    urgency: str | None = None,
     db: Session | None = None,
     ttl_seconds: int = 86400,
 ) -> str:
-    """Create an HMAC-SHA256 signed token binding server-issued intake classification confidence."""
+    """Create an HMAC-SHA256 signed token binding server-issued intake classification confidence and urgency."""
     payload = {
         "cat": (category_id or "").strip(),
         "conf": round(max(0.0, min(1.0, float(confidence))), 4),
         "model": (model_used or "deterministic-offline-fallback").strip(),
+        "urg": (urgency or "").strip().upper(),
         "exp": int(time.time()) + int(ttl_seconds),
     }
     return _sign_token("shd1", payload, db=db)
@@ -157,10 +159,12 @@ def verify_draft_token(token: str | None, db: Session | None = None) -> dict[str
     if not payload:
         return None
     try:
+        urg_val = str(payload.get("urg") or "").strip().upper()
         return {
             "category_id": str(payload.get("cat") or "").strip(),
             "confidence": round(max(0.0, min(1.0, float(payload.get("conf", 0.0)))), 4),
             "model_used": str(payload.get("model") or "deterministic-offline-fallback"),
+            "urgency": urg_val if urg_val in {"CRITICAL", "HIGH", "MEDIUM", "LOW"} else None,
         }
     except (TypeError, ValueError):
         return None
