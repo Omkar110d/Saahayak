@@ -245,6 +245,7 @@ class User(Base):
     contact = Column(String, nullable=True)
     password_hash = Column(String, nullable=False)
     role = Column(String, nullable=False, default="citizen")
+    department_id = Column(String, nullable=True, index=True)
     taluka = Column(String, nullable=True)
     created_at = Column(DateTime, default=_utcnow)
 
@@ -470,6 +471,7 @@ def init_db() -> None:
     bool_default_false = "BOOLEAN DEFAULT FALSE" if engine.dialect.name != "sqlite" else "BOOLEAN DEFAULT 0"
 
     _ensure_columns("departments", [("active_in_version", bool_default_true)])
+    _ensure_columns("users", [("department_id", "VARCHAR")])
     _ensure_columns(
         "category_master",
         [

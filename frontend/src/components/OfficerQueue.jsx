@@ -28,12 +28,46 @@ import { StatusPill } from "./CitizenPortal";
 function getSentimentStyle(sentiment) {
   const s = (sentiment || "NEUTRAL").toUpperCase();
   if (["DISTRESS", "PANIC", "URGENT", "ANGRY"].some((k) => s.includes(k))) {
-    return "bg-rose-50 text-rose-700 border-rose-200";
+    return { dot: "bg-[#b91c1c]", text: "text-[#991b1b]" };
   }
   if (["NEGATIVE", "FRUSTRATED", "CONCERNED"].some((k) => s.includes(k))) {
-    return "bg-amber-50 text-amber-800 border-amber-200";
+    return { dot: "bg-[#b45309]", text: "text-[#b45309]" };
   }
-  return "bg-slate-100 text-slate-700 border-slate-200";
+  return { dot: "bg-[#b9c6db]", text: "text-[#0d2429]" };
+}
+
+function deriveApprovalInfo(g) {
+  const explicit = String(g?.approval_status || "").toUpperCase();
+  if (explicit === "NOT_APPROVED") {
+    return { code: "NOT_APPROVED", label: g?.approval_label || "Not Approved", dot: "#b91c1c", textClass: "text-[#991b1b]", bgClass: "bg-[#fdeaea] border-[#f2b8b5]" };
+  }
+  if (explicit === "PENDING_APPROVAL") {
+    return { code: "PENDING_APPROVAL", label: g?.approval_label || "Pending Approval", dot: "#b45309", textClass: "text-[#9a3412]", bgClass: "bg-[#fceee6] border-[#f2b59b]" };
+  }
+  if (explicit === "APPROVED") {
+    return { code: "APPROVED", label: g?.approval_label || "Approved", dot: "#15803d", textClass: "text-[#15803d]", bgClass: "bg-[#edf6d4] border-[#b9d95e]" };
+  }
+  const s = String(g?.status || "").toLowerCase();
+  if (["not approved", "rejected", "declined"].includes(s)) {
+    return { code: "NOT_APPROVED", label: "Not Approved", dot: "#b91c1c", textClass: "text-[#991b1b]", bgClass: "bg-[#fdeaea] border-[#f2b8b5]" };
+  }
+  if (["human review required", "disputed_reopened"].includes(s) || Boolean(g?.human_intervention_required)) {
+    return { code: "PENDING_APPROVAL", label: "Pending Approval", dot: "#b45309", textClass: "text-[#9a3412]", bgClass: "bg-[#fceee6] border-[#f2b59b]" };
+  }
+  return { code: "APPROVED", label: s === "in progress" ? "Approved (In Progress)" : "Approved", dot: "#15803d", textClass: "text-[#15803d]", bgClass: "bg-[#edf6d4] border-[#b9d95e]" };
+}
+
+function ApprovalBadge({ grievance }) {
+  const info = deriveApprovalInfo(grievance);
+  return (
+    <span className={`inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full border font-mono text-[10.5px] font-bold ${info.bgClass} ${info.textClass}`}>
+      <span
+        className="inline-block w-1.5 h-1.5 rounded-full shrink-0"
+        style={{ backgroundColor: info.dot }}
+      />
+      <span>{info.label}</span>
+    </span>
+  );
 }
 
 function readImageAsBase64(file) {
@@ -57,8 +91,12 @@ export default function OfficerQueue({
   observability,
   onDataChanged,
 }) {
+  const officerDeptId = user?.department_id || null;
+  const officerDeptName = user?.department_name || officerDeptId;
+
   const [statusFilter, setStatusFilter] = useState("ALL");
   const [departmentFilter, setDepartmentFilter] = useState("ALL");
+  const [scopeMode, setScopeMode] = useState("ALL"); // "ALL" | "DIRECT" | "MULTI"
   const [talukaFilter, setTalukaFilter] = useState("ALL");
   const [clusterFilter, setClusterFilter] = useState("");
   const [searchQuery, setSearchQuery] = useState("");
@@ -181,13 +219,19 @@ export default function OfficerQueue({
   const kpis = useMemo(() => {
     const total = grievances.length;
     const autoResolved = grievances.filter(
-      (g) => g.status === "Resolved"
+      (g) => g.status === "Resolved" || g.status === "Closed"
     ).length;
-    const humanReview = grievances.filter((g) =>
-      ["Human Review Required", "DISPUTED_REOPENED"].includes(g.status)
+    const approvedCount = grievances.filter(
+      (g) => deriveApprovalInfo(g).code === "APPROVED"
+    ).length;
+    const notApprovedCount = grievances.filter(
+      (g) => deriveApprovalInfo(g).code === "NOT_APPROVED"
+    ).length;
+    const humanReview = grievances.filter(
+      (g) => deriveApprovalInfo(g).code === "PENDING_APPROVAL"
     ).length;
     const slaAlerts = grievances.filter((g) => g.escalation_alert_sent).length;
-    return { total, autoResolved, humanReview, slaAlerts };
+    return { total, autoResolved, approvedCount, notApprovedCount, humanReview, slaAlerts };
   }, [grievances]);
 
   const departmentOptions = useMemo(() => {
@@ -212,12 +256,45 @@ export default function OfficerQueue({
     return Array.from(merged).sort();
   }, [talukas, grievances]);
 
+  useEffect(() => {
+    setDepartmentFilter("ALL");
+    setScopeMode("ALL");
+  }, [officerDeptId]);
+
+  const scopeSummary = useMemo(() => {
+    const multiCount = grievances.filter((g) => Boolean(g.is_multi_department)).length;
+    const directCount = officerDeptId
+      ? grievances.filter((g) => g.department_id === officerDeptId).length
+      : grievances.length;
+    return { total: grievances.length, directCount, multiCount };
+  }, [grievances, officerDeptId]);
+
   const filteredGrievances = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
     return grievances.filter((g) => {
-      if (statusFilter !== "ALL" && g.status !== statusFilter) return false;
-      if (departmentFilter !== "ALL" && g.department_id !== departmentFilter)
-        return false;
+      if (statusFilter !== "ALL") {
+        if (statusFilter === "APPROVAL:APPROVED" || statusFilter === "APPROVAL:NOT_APPROVED" || statusFilter === "APPROVAL:PENDING_APPROVAL") {
+          const targetCode = statusFilter.split(":")[1];
+          if (deriveApprovalInfo(g).code !== targetCode) return false;
+        } else if (g.status !== statusFilter) {
+          return false;
+        }
+      }
+      if (scopeMode === "MULTI" && !g.is_multi_department) return false;
+      if (scopeMode === "DIRECT") {
+        if (officerDeptId) {
+          if (g.department_id !== officerDeptId || g.is_multi_department) return false;
+        } else if (g.is_multi_department) {
+          return false;
+        }
+      }
+      if (departmentFilter !== "ALL") {
+        const matchesPrimary = g.department_id === departmentFilter;
+        const matchesInvolved = (g.involved_departments || []).some(
+          (d) => d.department_id === departmentFilter
+        );
+        if (!matchesPrimary && !matchesInvolved) return false;
+      }
       if (talukaFilter !== "ALL" && g.taluka !== talukaFilter) return false;
       if (clusterFilter && g.incident_id !== clusterFilter) return false;
       if (sensitiveOnly && !g.sensitive) return false;
@@ -248,6 +325,8 @@ export default function OfficerQueue({
     departmentFilter,
     talukaFilter,
     clusterFilter,
+    scopeMode,
+    officerDeptId,
     searchQuery,
     sensitiveOnly,
     slaAlertsOnly,
@@ -575,11 +654,15 @@ export default function OfficerQueue({
           newStatus === "Resolved"
             ? resolutionNote.trim() ||
               "Verified and resolved by authorized Human Duty Officer."
+            : newStatus === "Not Approved"
+            ? resolutionNote.trim()
             : undefined,
         officer_name: user?.name || "District Duty Officer",
         notes:
           resolutionNote.trim() ||
-          `Officer transitioned ticket to ${newStatus}.`,
+          (newStatus === "Approved"
+            ? "Complaint approved by officer for department execution."
+            : `Officer transitioned ticket to ${newStatus}.`),
         human_verified_override: humanSignedOff,
       });
       setSelectedTicket(res.ticket);
@@ -667,48 +750,107 @@ export default function OfficerQueue({
 
   return (
     <div className="space-y-6">
+      {/* Department Portal Scope Banner */}
+      <div className="card-paper p-4 sm:p-5 flex flex-wrap items-center justify-between gap-3 bg-white">
+        <div className="space-y-1">
+          <div className="flex flex-wrap items-center gap-2">
+            <span className="px-2.5 py-0.5 rounded-full bg-[#0d2429] text-[#d8f27b] font-mono text-[11px] font-bold">
+              {officerDeptId ? `DEPT PORTAL • ${officerDeptId}` : "DISTRICT COORDINATOR • ALL DEPTS"}
+            </span>
+            <h2 className="text-sm sm:text-base font-extrabold text-[#0d2429]">
+              {officerDeptId
+                ? `${officerDeptName} Queue`
+                : "Cross-Department Oversight Workbench"}
+            </h2>
+          </div>
+          <p className="text-xs text-[#647478]">
+            {officerDeptId
+              ? `Showing grievances routed to ${officerDeptId} (${scopeSummary.directCount} direct) plus coordinated multi-department complaints involving ${officerDeptId} subtasks (${scopeSummary.multiCount} multi-dept).`
+              : "Full district visibility across all departments, multi-department task DAGs, and policy packs."}
+          </p>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-1.5">
+          {[
+            { id: "ALL", label: `All Visible (${scopeSummary.total})` },
+            {
+              id: "DIRECT",
+              label: officerDeptId ? `Direct ${officerDeptId} Only` : "Single-Dept",
+            },
+            { id: "MULTI", label: `Multi-Dept (${scopeSummary.multiCount})` },
+          ].map((item) => (
+            <button
+              key={item.id}
+              type="button"
+              onClick={() => setScopeMode(item.id)}
+              className={`rounded-full px-3 py-1.5 text-[11px] font-extrabold border transition ${
+                scopeMode === item.id
+                  ? "bg-[#0d2429] text-white border-[#0d2429]"
+                  : "bg-[#f7f6f1] text-[#647478] border-[#dfe3dc] hover:border-[#0d2429] hover:text-[#0d2429]"
+              }`}
+            >
+              {item.label}
+            </button>
+          ))}
+        </div>
+      </div>
+
       {/* KPI Summary Cards */}
       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
         <KpiCard
           title="Total Grievances"
           value={kpis.total}
-          icon={<Layers className="w-5 h-5 text-indigo-600" />}
-          accent="border-l-indigo-500"
+          unit="cases"
+          icon={<Layers className="w-4 h-4 text-[#28645b]" />}
+          sub="Active telemetry window"
         />
         <KpiCard
-          title="Resolved Grievances"
-          value={kpis.autoResolved}
-          icon={<CheckCircle2 className="w-5 h-5 text-emerald-600" />}
-          accent="border-l-emerald-500"
+          title="Approved / Resolved"
+          value={kpis.approvedCount}
+          unit="approved"
+          icon={<CheckCircle2 className="w-4 h-4 text-[#15803d]" />}
+          sub={`${kpis.autoResolved} closed • ${kpis.notApprovedCount} not approved`}
         />
         <KpiCard
-          title="Held in Human Review"
+          title="Pending Officer Approval"
           value={kpis.humanReview}
-          icon={<ShieldAlert className="w-5 h-5 text-rose-600" />}
-          accent="border-l-rose-500"
+          unit="held"
+          icon={<ShieldAlert className="w-4 h-4 text-[#b91c1c]" />}
+          sub="Needs human approval decision"
         />
         <KpiCard
-          title="Proactive SLA Breach Alerts"
+          title="Proactive SLA Alerts"
           value={kpis.slaAlerts}
-          icon={<AlertOctagon className="w-5 h-5 text-amber-600" />}
-          accent="border-l-amber-500"
+          unit="alerts"
+          icon={<AlertOctagon className="w-4 h-4 text-[#b45309]" />}
+          sub="p75 early escalation window"
         />
       </div>
 
       {/* Extensions 01 & 07: Live Policy Packs, Atomic Rollback & Simulated Clock Bar */}
-      <div className="bg-white rounded-2xl border border-slate-200 shadow-sm overflow-hidden">
-        <div className="px-4 py-3 flex flex-wrap items-center justify-between gap-3 bg-slate-50/80 border-b border-slate-100">
-          <div className="flex flex-wrap items-center gap-2 text-xs">
-            <span className="inline-flex items-center gap-1.5 font-bold text-slate-800">
-              <Settings className="w-4 h-4 text-indigo-600" />
+      <div className="card-paper overflow-hidden">
+        <div className="px-4 py-3 flex flex-wrap items-center justify-between gap-3 bg-[#f7f6f1] border-b border-[#dfe3dc]">
+          <div className="flex flex-wrap items-center gap-2.5 text-xs">
+            <span className="inline-flex items-center gap-1.5 font-medium text-[#0d2429]">
+              <Settings className="w-4 h-4 text-[#28645b]" />
               Policy &amp; Simulation Workbench
             </span>
-            <span className="px-2 py-0.5 rounded-full bg-indigo-100 text-indigo-800 font-bold">
-              Active Policy: {policyState?.active_version || observability?.active_policy_version || "V1"}
+            <span className="v-chip">
+              <span className="w-1.5 h-1.5 rounded-full bg-[#15803d]" />
+              <span className="text-[#0d2429]">
+                POLICY {policyState?.active_version || observability?.active_policy_version || "V1"}
+              </span>
             </span>
-            <span className="px-2 py-0.5 rounded-full bg-white border border-slate-200 text-slate-700 font-mono text-[11px]">
-              Clock: {String(clockState?.effective_now || "").slice(0, 16).replace("T", " ") || "Live"}
-              {clockState?.is_simulated ? " (SIMULATED)" : " (REAL)"}
+            <span className="v-chip">
+              <span
+                className={`w-1.5 h-1.5 rounded-full ${
+                  clockState?.is_simulated ? "bg-[#28645b]" : "bg-[#15803d]"
+                }`}
+              />
+              <span>
+                CLOCK {String(clockState?.effective_now || "").slice(0, 16).replace("T", " ") || "LIVE"}
+                {clockState?.is_simulated ? " (SIM)" : " (REAL)"}
+              </span>
             </span>
           </div>
           <div className="flex flex-wrap items-center gap-2">
@@ -716,7 +858,7 @@ export default function OfficerQueue({
               type="button"
               disabled={clockBusy}
               onClick={() => handleClockControl("advance", 24)}
-              className="px-2.5 py-1 rounded-lg bg-white border border-slate-300 hover:bg-indigo-50 text-[11px] font-semibold text-slate-700 disabled:opacity-50"
+              className="btn-pill btn-ghost px-2.5 py-1.5 font-mono text-[11px] disabled:opacity-40"
             >
               +24h Clock
             </button>
@@ -724,7 +866,7 @@ export default function OfficerQueue({
               type="button"
               disabled={clockBusy}
               onClick={handleManualSchedulerTick}
-              className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-amber-50 border border-amber-300 hover:bg-amber-100 text-[11px] font-semibold text-amber-900 disabled:opacity-50"
+              className="btn-pill btn-ghost px-2.5 py-1.5 font-mono text-[11px] text-[#28645b] border-[#28645b]/40 disabled:opacity-40"
             >
               <Play className="w-3 h-3" />
               Run Escalation &amp; Silence Tick
@@ -732,7 +874,7 @@ export default function OfficerQueue({
             <button
               type="button"
               onClick={() => setShowWorkbench((v) => !v)}
-              className="px-3 py-1 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white text-[11px] font-semibold"
+              className="btn-pill btn-dark px-3 py-1.5 font-mono text-[11px]"
             >
               {showWorkbench ? "Hide Policy & Clock Lab" : "Open Policy & Clock Lab"}
             </button>
@@ -740,36 +882,38 @@ export default function OfficerQueue({
         </div>
 
         {clockTickSummary && (
-          <div className="px-4 py-2 bg-amber-50/70 border-b border-amber-100 text-[11px] text-amber-900 flex flex-wrap items-center justify-between gap-2">
+          <div className="px-4 py-2.5 bg-[#edf0e9] border-b border-[#dfe3dc] font-mono text-[11px] text-[#0d2429] flex flex-wrap items-center justify-between gap-2">
             <span>
-              <strong>Escalation / Silence Tick @ {String(clockTickSummary.effective_now || "").slice(0, 19)}:</strong>{" "}
+              <strong className="text-[#28645b]">
+                TICK @ {String(clockTickSummary.effective_now || "").slice(0, 19)}:
+              </strong>{" "}
               Escalations Fired={clockTickSummary.escalations_fired?.length || 0} (
               {(clockTickSummary.escalations_fired || []).map((e) => `${e.ticket_id}:${e.trigger}`).join(", ") || "none"}) •{" "}
-              Reminders Sent={clockTickSummary.reminders_sent?.length || 0} •{" "}
-              Urgent Silent Flagged={clockTickSummary.urgent_silent_flagged?.length || 0} •{" "}
+              Reminders={clockTickSummary.reminders_sent?.length || 0} •{" "}
+              Urgent Silent={clockTickSummary.urgent_silent_flagged?.length || 0} •{" "}
               Silence Never Auto-Closes={String(clockTickSummary.silence_never_counts_as_agreement ?? true)}
             </span>
             <button
               type="button"
               onClick={() => setClockTickSummary(null)}
-              className="text-amber-700 hover:underline font-semibold"
+              className="text-[#647478] hover:text-[#0d2429] underline font-mono"
             >
-              Dismiss
+              DISMISS
             </button>
           </div>
         )}
 
         {showWorkbench && (
           <div className="p-4 space-y-4 text-xs">
-            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-100 pb-2.5">
+            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#dfe3dc] pb-3">
               <div className="flex items-center gap-2">
                 <button
                   type="button"
                   onClick={() => setWorkbenchTab("policy")}
-                  className={`px-3 py-1.5 rounded-lg font-semibold ${
+                  className={`rounded-full px-3.5 py-1.5 font-bold text-[11px] border transition ${
                     workbenchTab === "policy"
-                      ? "bg-indigo-600 text-white"
-                      : "bg-slate-100 text-slate-700 hover:bg-slate-200"
+                      ? "bg-[#0d2429] text-white border-[#0d2429]"
+                      : "bg-[#f7f6f1] text-[#647478] border-[#dfe3dc] hover:text-[#0d2429]"
                   }`}
                 >
                   Live Policy Packs (V1–V4 &amp; Invalid Tests)
@@ -777,16 +921,16 @@ export default function OfficerQueue({
                 <button
                   type="button"
                   onClick={() => setWorkbenchTab("clock")}
-                  className={`px-3 py-1.5 rounded-lg font-semibold ${
+                  className={`rounded-full px-3.5 py-1.5 font-bold text-[11px] border transition ${
                     workbenchTab === "clock"
-                      ? "bg-indigo-600 text-white"
-                      : "bg-slate-100 text-slate-700 hover:bg-slate-200"
+                      ? "bg-[#0d2429] text-white border-[#0d2429]"
+                      : "bg-[#f7f6f1] text-[#647478] border-[#dfe3dc] hover:text-[#0d2429]"
                   }`}
                 >
                   Simulated Clock Controls
                 </button>
               </div>
-              <span className="text-[11px] text-slate-500">
+              <span className="font-mono text-[11px] text-[#647478]">
                 Hot-swap policy packs with zero restart • Invalid CSVs roll back atomically
               </span>
             </div>
@@ -794,8 +938,8 @@ export default function OfficerQueue({
             {workbenchTab === "policy" && (
               <div className="space-y-3">
                 <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
-                  <div className="p-3 rounded-xl bg-slate-50 border border-slate-200 space-y-2">
-                    <div className="font-bold text-slate-800">
+                  <div className="p-3.5 bg-[#f7f6f1] border border-[#dfe3dc] space-y-2.5">
+                    <div className="font-mono text-[11px] uppercase tracking-wider text-[#0d2429]">
                       1. Activate Valid Policy Version (Live Hot-Swap)
                     </div>
                     <div className="flex flex-wrap gap-2">
@@ -807,13 +951,13 @@ export default function OfficerQueue({
                             type="button"
                             disabled={policyBusy}
                             onClick={() => handleActivatePolicyPack(ver)}
-                            className={`px-3 py-1.5 rounded-lg font-bold border transition disabled:opacity-50 ${
+                            className={`rounded-full px-3.5 py-1.5 font-bold text-[11px] border transition disabled:opacity-40 ${
                               isCur
-                                ? "bg-indigo-600 text-white border-indigo-600"
-                                : "bg-white text-slate-800 border-slate-300 hover:bg-indigo-50"
+                                ? "bg-[#0d2429] text-[#d8f27b] border-[#0d2429]"
+                                : "bg-white text-[#0d2429] border-[#dfe3dc] hover:border-[#28645b]"
                             }`}
                           >
-                            {isCur ? `Active: ${ver}` : `Activate ${ver}`}
+                            {isCur ? `ACTIVE: ${ver}` : `ACTIVATE ${ver}`}
                           </button>
                         );
                       })}
@@ -821,15 +965,15 @@ export default function OfficerQueue({
                         type="button"
                         disabled={policyBusy}
                         onClick={handleEvaluatePolicyCases}
-                        className="px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white font-semibold disabled:opacity-50"
+                        className="btn-pill btn-ghost px-3 py-1.5 font-mono text-[11px] text-[#15803d] border-[#15803d]/40 disabled:opacity-40"
                       >
                         Run policy_cases.csv Check
                       </button>
                     </div>
                   </div>
 
-                  <div className="p-3 rounded-xl bg-rose-50/50 border border-rose-200 space-y-2">
-                    <div className="font-bold text-rose-900">
+                  <div className="p-3.5 bg-[#f7f6f1] border border-[#dfe3dc] space-y-2.5">
+                    <div className="font-mono text-[11px] uppercase tracking-wider text-[#0d2429]">
                       2. Test Invalid CSV Atomic Rejection (Rollback Guard)
                     </div>
                     <div className="flex flex-wrap gap-1.5">
@@ -844,7 +988,7 @@ export default function OfficerQueue({
                           type="button"
                           disabled={policyBusy}
                           onClick={() => handleActivatePolicyPack(item.pack)}
-                          className="px-2.5 py-1 rounded-lg bg-white border border-rose-300 hover:bg-rose-100 text-rose-900 text-[11px] font-semibold disabled:opacity-50"
+                          className="btn-pill btn-ghost px-2.5 py-1.5 font-mono text-[11px] text-[#7f1d1d] border-[#f2b8b5] hover:border-[#b91c1c] disabled:opacity-40"
                         >
                           {item.label}
                         </button>
@@ -857,7 +1001,7 @@ export default function OfficerQueue({
                   <button
                     type="button"
                     onClick={() => setShowCustomCsvUpload((v) => !v)}
-                    className="text-indigo-700 font-semibold hover:underline"
+                    className="btn-pill btn-ghost px-2.5 py-1 font-mono text-[11px] text-[#28645b]"
                   >
                     {showCustomCsvUpload ? "Hide Custom 4-CSV Upload" : "+ Upload Custom 4-File Policy Bundle"}
                   </button>
@@ -866,7 +1010,7 @@ export default function OfficerQueue({
                 {showCustomCsvUpload && (
                   <form
                     onSubmit={handleCustomCsvActivate}
-                    className="p-3 rounded-xl bg-slate-50 border border-slate-200 space-y-2.5"
+                    className="p-3.5 bg-[#f7f6f1] border border-[#dfe3dc] space-y-3"
                   >
                     <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
                       <input
@@ -874,7 +1018,7 @@ export default function OfficerQueue({
                         value={customVersionId}
                         onChange={(e) => setCustomVersionId(e.target.value)}
                         placeholder="Version ID e.g. V5"
-                        className="border border-slate-300 rounded-lg px-2.5 py-1.5 bg-white font-mono"
+                        className="border border-[#dfe3dc] px-2.5 py-1.5 bg-white text-[#0d2429] placeholder-[#647478]/60 font-mono focus:outline-none focus:border-[#28645b]"
                       />
                     </div>
                     <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2">
@@ -886,9 +1030,9 @@ export default function OfficerQueue({
                       ].map((item) => (
                         <label
                           key={item.key}
-                          className="block p-2 rounded-lg bg-white border border-slate-200 cursor-pointer"
+                          className="block p-2.5 bg-white border border-[#dfe3dc] cursor-pointer hover:border-[#28645b]/50"
                         >
-                          <div className="font-mono text-[10px] font-bold text-slate-700 mb-1">
+                          <div className="font-mono text-[10px] text-[#0d2429] mb-1">
                             {item.label}
                           </div>
                           <input
@@ -900,11 +1044,11 @@ export default function OfficerQueue({
                               const text = await file.text();
                               setCustomCsvs((prev) => ({ ...prev, [item.key]: text }));
                             }}
-                            className="w-full text-[10px]"
+                            className="w-full text-[10px] font-mono text-[#647478]"
                           />
                           {customCsvs[item.key] && (
-                            <span className="text-[10px] text-emerald-700 font-semibold">
-                              Loaded ({customCsvs[item.key].split("\n").length} lines)
+                            <span className="font-mono text-[10px] text-[#15803d]">
+                              LOADED ({customCsvs[item.key].split("\n").length} LINES)
                             </span>
                           )}
                         </label>
@@ -919,7 +1063,7 @@ export default function OfficerQueue({
                         !customCsvs.fields_csv ||
                         !customCsvs.local_rules_csv
                       }
-                      className="px-3.5 py-1.5 rounded-lg bg-indigo-600 text-white font-semibold disabled:opacity-50"
+                      className="btn-pill btn-dark px-3.5 py-1.5 font-mono text-[11px] disabled:opacity-40"
                     >
                       Validate &amp; Hot-Swap Bundle
                     </button>
@@ -927,31 +1071,31 @@ export default function OfficerQueue({
                 )}
 
                 {policyError && (
-                  <div className="p-3 rounded-xl bg-rose-50 border border-rose-300 text-rose-900 space-y-1">
-                    <div className="font-bold flex items-center gap-1.5">
-                      <AlertCircle className="w-4 h-4 text-rose-600" />
-                      Validation Failed — Atomic Rollback Preserved Active Version: {policyError.active_version || policyState?.active_version}
+                  <div className="p-3.5 rounded-2xl bg-[#fdeaea] border border-[#f2b8b5] text-[#7f1d1d] space-y-1.5">
+                    <div className="font-mono text-xs flex items-center gap-1.5 font-bold">
+                      <AlertCircle className="w-4 h-4 text-[#b91c1c]" />
+                      VALIDATION FAILED — ATOMIC ROLLBACK PRESERVED ACTIVE VERSION: {policyError.active_version || policyState?.active_version}
                     </div>
                     {policyError.error ? (
-                      <div className="text-[11px] font-mono bg-white p-2 rounded border border-rose-200">
-                        File: {policyError.error.file_name} • Row: {policyError.error.row_num} • Key: {policyError.error.key} • Cause: {policyError.error.cause}
-                        <div className="mt-0.5 text-rose-800">{policyError.error.message}</div>
+                      <div className="text-[11px] font-mono bg-white p-2.5 border border-[#dfe3dc] text-[#647478]">
+                        FILE: {policyError.error.file_name} • ROW: {policyError.error.row_num} • KEY: {policyError.error.key} • CAUSE: {policyError.error.cause}
+                        <div className="mt-1 text-[#0d2429]">{policyError.error.message}</div>
                       </div>
                     ) : (
-                      <div>{policyError.detail}</div>
+                      <div className="font-mono text-[11px]">{policyError.detail}</div>
                     )}
                   </div>
                 )}
 
                 {policyFeedback && (
-                  <div className="p-3 rounded-xl bg-emerald-50 border border-emerald-200 text-emerald-900 space-y-1">
-                    <div className="font-bold">
+                  <div className="p-3 bg-[#f7f6f1] border border-[#15803d]/40 text-[#15803d] space-y-1">
+                    <div className="font-mono text-xs uppercase">
                       Policy {policyFeedback.active_version}{" "}
                       {policyFeedback.idempotent
                         ? "Already Active (Idempotent Replay — 0 Duplicate Records)"
                         : "Activated Live"}
                     </div>
-                    <div className="text-[11px]">
+                    <div className="font-mono text-[11px] text-[#0d2429]">
                       {policyFeedback.idempotent && policyFeedback.message ? (
                         policyFeedback.message
                       ) : (
@@ -968,20 +1112,20 @@ export default function OfficerQueue({
                 )}
 
                 {caseEvalResult?.ok && (
-                  <div className="p-3 rounded-xl bg-indigo-50/70 border border-indigo-200 space-y-1.5">
-                    <div className="font-bold text-indigo-900">
+                  <div className="p-3 bg-[#f7f6f1] border border-[#28645b]/40 space-y-2">
+                    <div className="font-mono text-[11px] uppercase text-[#28645b]">
                       Evaluated {caseEvalResult.count} policy_cases.csv rows under {caseEvalResult.active_version}
                     </div>
                     <div className="max-h-40 overflow-y-auto space-y-1">
                       {(caseEvalResult.results || []).map((r) => (
                         <div
                           key={r.test_id}
-                          className="p-1.5 rounded bg-white border border-indigo-100 text-[11px] flex flex-wrap items-center justify-between gap-2"
+                          className="p-2 bg-white border border-[#dfe3dc] font-mono text-[11px] flex flex-wrap items-center justify-between gap-2 text-[#0d2429]"
                         >
-                          <span className="font-mono font-bold text-indigo-700">
+                          <span className="text-[#28645b]">
                             {r.test_id} ({r.category_id} • {r.taluka})
                           </span>
-                          <span>
+                          <span className="text-[#647478]">
                             Dept={r.effective_department_id} • SLA={r.effective_sla_days}d (due {r.due_date}) • {r.evidence_mode} • Missing=[{r.missing_or_invalid_fields?.join(", ") || "none"}]
                           </span>
                         </div>
@@ -991,21 +1135,23 @@ export default function OfficerQueue({
                 )}
 
                 {policyState?.version_logs?.length > 0 && (
-                  <div className="space-y-1">
-                    <div className="font-bold text-slate-700">Recent Policy Version Audit Log</div>
+                  <div className="space-y-1.5">
+                    <div className="font-mono text-[11px] uppercase tracking-wider text-[#647478]">
+                      Recent Policy Version Audit Log
+                    </div>
                     <div className="max-h-32 overflow-y-auto space-y-1">
                       {policyState.version_logs.slice(0, 8).map((lg) => (
                         <div
                           key={lg.id}
-                          className="px-2.5 py-1.5 rounded-lg bg-slate-50 border border-slate-200 text-[11px] flex flex-wrap items-center justify-between gap-2"
+                          className="px-2.5 py-1.5 bg-[#f7f6f1] border border-[#dfe3dc] font-mono text-[11px] flex flex-wrap items-center justify-between gap-2"
                         >
-                          <span>
-                            <strong className={lg.status === "REJECTED" ? "text-rose-700" : "text-emerald-700"}>
+                          <span className="text-[#0d2429]">
+                            <span className={lg.status === "REJECTED" ? "text-[#0d2429]" : "text-[#15803d]"}>
                               [{lg.status}]
-                            </strong>{" "}
+                            </span>{" "}
                             {lg.source_label || lg.version_id} ({lg.action})
                           </span>
-                          <span className="text-slate-500">
+                          <span className="text-[#647478]">
                             {lg.error_row ? `Row ${lg.error_row}: ${lg.error_cause}` : String(lg.timestamp || "").slice(0, 19).replace("T", " ")}
                           </span>
                         </div>
@@ -1017,13 +1163,13 @@ export default function OfficerQueue({
             )}
 
             {workbenchTab === "clock" && (
-              <div className="p-3 rounded-xl bg-slate-50 border border-slate-200 space-y-3">
+              <div className="p-3.5 bg-[#f7f6f1] border border-[#dfe3dc] space-y-3">
                 <div className="flex flex-wrap items-center gap-2">
                   <button
                     type="button"
                     disabled={clockBusy}
                     onClick={() => handleClockControl("advance", 6)}
-                    className="px-3 py-1.5 rounded-lg bg-white border border-slate-300 hover:bg-indigo-50 font-semibold"
+                    className="btn-pill btn-ghost px-3 py-1.5 font-mono text-[11px]"
                   >
                     +6 Hours
                   </button>
@@ -1031,7 +1177,7 @@ export default function OfficerQueue({
                     type="button"
                     disabled={clockBusy}
                     onClick={() => handleClockControl("advance", 24)}
-                    className="px-3 py-1.5 rounded-lg bg-white border border-slate-300 hover:bg-indigo-50 font-semibold"
+                    className="btn-pill btn-ghost px-3 py-1.5 font-mono text-[11px]"
                   >
                     +24 Hours
                   </button>
@@ -1039,7 +1185,7 @@ export default function OfficerQueue({
                     type="button"
                     disabled={clockBusy}
                     onClick={() => handleClockControl("advance", 48)}
-                    className="px-3 py-1.5 rounded-lg bg-white border border-slate-300 hover:bg-indigo-50 font-semibold"
+                    className="btn-pill btn-ghost px-3 py-1.5 font-mono text-[11px]"
                   >
                     +48 Hours
                   </button>
@@ -1048,13 +1194,13 @@ export default function OfficerQueue({
                     value={customClockDate}
                     onChange={(e) => setCustomClockDate(e.target.value)}
                     placeholder="YYYY-MM-DD or ISO"
-                    className="border border-slate-300 rounded-lg px-2.5 py-1.5 bg-white font-mono"
+                    className="border border-[#dfe3dc] px-2.5 py-1.5 bg-white text-[#0d2429] placeholder-[#647478]/60 font-mono focus:outline-none focus:border-[#28645b]"
                   />
                   <button
                     type="button"
                     disabled={clockBusy || !customClockDate.trim()}
                     onClick={() => handleClockControl("set", 0, customClockDate.trim())}
-                    className="px-3 py-1.5 rounded-lg bg-indigo-600 text-white font-semibold"
+                    className="btn-pill btn-dark px-3 py-1.5 font-mono text-[11px]"
                   >
                     Set Clock Date
                   </button>
@@ -1062,12 +1208,12 @@ export default function OfficerQueue({
                     type="button"
                     disabled={clockBusy}
                     onClick={() => handleClockControl("reset")}
-                    className="px-3 py-1.5 rounded-lg bg-slate-800 text-white font-semibold"
+                    className="btn-pill btn-ghost px-3 py-1.5 font-mono text-[11px]"
                   >
                     Reset to Real Time
                   </button>
                 </div>
-                <p className="text-[11px] text-slate-600">
+                <p className="font-mono text-[11px] text-[#647478]">
                   Advancing the simulated clock automatically runs the escalation &amp; silence scheduler across all disputed tickets, silent drafts, and overdue deadlines without losing original <code>created_at</code>.
                 </p>
               </div>
@@ -1078,16 +1224,16 @@ export default function OfficerQueue({
 
       {/* Generated SLA Breach & Escalation Alerts Strip */}
       {slaAlertItems.length > 0 && (
-        <div className="bg-rose-50/70 border border-rose-200 rounded-2xl p-4 space-y-2">
+        <div className="card-paper p-5 space-y-3">
           <div className="flex flex-wrap items-center justify-between gap-2">
-            <div className="flex items-center gap-2 text-xs font-bold uppercase tracking-wider text-rose-900">
-              <AlertOctagon className="w-4 h-4 text-rose-600" />
+            <div className="flex items-center gap-2 font-mono text-xs uppercase tracking-wider text-[#0d2429]">
+              <AlertOctagon className="w-4 h-4 text-[#0d2429]" />
               Generated SLA Breach &amp; Escalation Alerts ({slaAlertItems.length})
             </div>
             <button
               type="button"
               onClick={() => setSlaAlertsOnly((v) => !v)}
-              className="text-[11px] font-semibold px-2.5 py-1 rounded-lg bg-white border border-rose-300 text-rose-800 hover:bg-rose-100"
+              className="btn-pill btn-ghost text-[11px] font-mono px-2.5 py-1"
             >
               {slaAlertsOnly ? "Show All Tickets" : "Filter Queue to SLA Alerts"}
             </button>
@@ -1098,17 +1244,20 @@ export default function OfficerQueue({
                 key={ticket.ticket_id}
                 type="button"
                 onClick={() => openTicketDrawer(ticket)}
-                className="text-left bg-white rounded-xl border border-rose-200 hover:border-rose-400 p-3 text-xs space-y-1 transition"
+                className="text-left bg-[#f7f6f1] border border-[#dfe3dc] hover:border-[#28645b] p-3 text-xs space-y-1.5 transition"
               >
                 <div className="flex items-center justify-between gap-2">
-                  <span className="font-mono font-bold text-indigo-700">
+                  <span className="font-mono text-[#28645b]">
                     {ticket.ticket_id} • {ticket.department_name || ticket.department_id}
                   </span>
-                  <span className="px-2 py-0.5 rounded-full bg-rose-100 text-rose-800 font-bold text-[10px]">
-                    {Math.round((ticket.predicted_breach_risk || 0) * 100)}% Risk
+                  <span className="v-chip">
+                    <span className="w-1.5 h-1.5 rounded-full bg-[#b45309]" />
+                    <span className="text-[#b45309]">
+                      {Math.round((ticket.predicted_breach_risk || 0) * 100)}% RISK
+                    </span>
                   </span>
                 </div>
-                <p className="text-slate-700">{alertText}</p>
+                <p className="font-mono text-[11px] text-[#0d2429]">{alertText}</p>
               </button>
             ))}
           </div>
@@ -1117,13 +1266,13 @@ export default function OfficerQueue({
 
       {/* Duplicate Incident Groups & Alerts Strip */}
       {duplicateGroups.length > 0 && (
-        <div className="bg-amber-50/70 border border-amber-200 rounded-2xl p-4 space-y-2">
+        <div className="card-paper p-5 space-y-3">
           <div className="flex items-center justify-between gap-2">
-            <div className="flex items-center gap-2 text-xs font-bold uppercase tracking-wider text-amber-900">
-              <Layers className="w-4 h-4 text-amber-600" />
+            <div className="flex items-center gap-2 font-mono text-xs uppercase tracking-wider text-[#0d2429]">
+              <Layers className="w-4 h-4 text-[#28645b]" />
               AI-Suggested Duplicate Incident Groups ({duplicateGroups.length})
             </div>
-            <span className="text-[11px] text-amber-800">
+            <span className="font-mono text-[11px] text-[#647478]">
               Individual ticket IDs preserved • Confirm groups below
             </span>
           </div>
@@ -1131,40 +1280,42 @@ export default function OfficerQueue({
             {duplicateGroups.map((grp) => (
               <div
                 key={grp.incident_id}
-                className="bg-white rounded-xl border border-amber-200 p-3 text-xs flex items-start justify-between gap-3"
+                className="bg-[#f7f6f1] border border-[#dfe3dc] p-3 text-xs flex items-start justify-between gap-3"
               >
                 <div>
-                  <span className="font-mono font-semibold text-indigo-700">
+                  <span className="font-mono text-[#28645b]">
                     {grp.incident_id}
                   </span>
-                  <p className="text-slate-800 font-medium mt-0.5">
+                  <p className="text-[#0d2429] font-medium mt-0.5">
                     {grp.root_summary}
                   </p>
-                  <p className="text-slate-500 mt-0.5">
+                  <p className="font-mono text-[11px] text-[#647478] mt-0.5">
                     {grp.taluka} • {grp.category_id}
                   </p>
                 </div>
                 <div className="text-right shrink-0 space-y-1.5">
-                  <span className="inline-block px-2 py-0.5 rounded-full bg-amber-100 text-amber-900 font-bold">
-                    {grp.ticket_count} Tickets
+                  <span className="v-chip">
+                    <span className="w-1.5 h-1.5 rounded-full bg-[#28645b]" />
+                    <span className="text-[#0d2429]">{grp.ticket_count} TICKETS</span>
                   </span>
-                  <div className="text-[11px] text-slate-600">
-                    Priority: <strong>{grp.holistic_priority_score}</strong>
+                  <div className="font-mono text-[11px] text-[#647478]">
+                    PRIORITY: <strong className="text-[#0d2429]">{grp.holistic_priority_score}</strong>
                   </div>
                   {grp.status === "CONFIRMED" ? (
-                    <span className="inline-block px-2 py-0.5 rounded bg-emerald-100 text-emerald-800 font-semibold text-[10px]">
-                      Confirmed
+                    <span className="v-chip">
+                      <span className="w-1.5 h-1.5 rounded-full bg-[#15803d]" />
+                      <span className="text-[#15803d]">CONFIRMED</span>
                     </span>
                   ) : (
                     <button
                       type="button"
                       disabled={confirmingClusterId === grp.incident_id}
                       onClick={() => handleConfirmCluster(grp.incident_id)}
-                      className="block ml-auto px-2.5 py-1 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white font-semibold text-[11px] disabled:opacity-50"
+                      className="block ml-auto btn-pill btn-dark px-2.5 py-1 font-mono text-[11px] disabled:opacity-40"
                     >
                       {confirmingClusterId === grp.incident_id
-                        ? "Confirming..."
-                        : "Confirm Group"}
+                        ? "CONFIRMING..."
+                        : "CONFIRM GROUP"}
                     </button>
                   )}
                   <button
@@ -1174,15 +1325,15 @@ export default function OfficerQueue({
                         prev === grp.incident_id ? "" : grp.incident_id
                       )
                     }
-                    className={`block ml-auto px-2.5 py-1 rounded-lg border text-[11px] font-medium ${
+                    className={`block ml-auto rounded-full px-3 py-1 border font-bold text-[11px] ${
                       clusterFilter === grp.incident_id
-                        ? "bg-amber-600 text-white border-amber-600"
-                        : "bg-white text-amber-900 border-amber-300 hover:bg-amber-50"
+                        ? "bg-[#28645b] text-white border-[#28645b]"
+                        : "bg-white text-[#0d2429] border-[#dfe3dc] hover:border-[#28645b]"
                     }`}
                   >
                     {clusterFilter === grp.incident_id
-                      ? "Showing Group"
-                      : "Filter Queue"}
+                      ? "SHOWING GROUP"
+                      : "FILTER QUEUE"}
                   </button>
                 </div>
               </div>
@@ -1195,13 +1346,13 @@ export default function OfficerQueue({
       {(recurringHotspots.length > 0 || bottlenecks.length > 0) && (
         <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
           {recurringHotspots.length > 0 && (
-            <div className="bg-white rounded-2xl border border-slate-200 p-4 shadow-sm space-y-2.5">
+            <div className="card-paper p-5 space-y-3">
               <div className="flex items-center justify-between">
-                <h3 className="text-xs font-bold uppercase tracking-wider text-slate-700 flex items-center gap-1.5">
-                  <Flame className="w-4 h-4 text-orange-500" />
+                <h3 className="font-mono text-xs uppercase tracking-wider text-[#0d2429] flex items-center gap-1.5">
+                  <Flame className="w-4 h-4 text-[#0d2429]" />
                   Recurring Systemic Hotspots ({recurringHotspots.length})
                 </h3>
-                <span className="text-[11px] text-slate-500">
+                <span className="font-mono text-[11px] text-[#647478]">
                   Agent 05 Predictive Scan
                 </span>
               </div>
@@ -1209,16 +1360,16 @@ export default function OfficerQueue({
                 {recurringHotspots.map((hs) => (
                   <div
                     key={hs.incident_id}
-                    className="p-2.5 rounded-xl border border-orange-200 bg-orange-50/50 text-xs flex items-start justify-between gap-2"
+                    className="p-2.5 border border-[#dfe3dc] bg-[#f7f6f1] text-xs flex items-start justify-between gap-2"
                   >
                     <div className="min-w-0">
-                      <div className="font-mono font-semibold text-indigo-700">
+                      <div className="font-mono text-[#28645b]">
                         {hs.incident_id} • {hs.taluka}
                       </div>
-                      <p className="text-slate-800 font-medium truncate">
+                      <p className="text-[#0d2429] font-medium truncate">
                         {hs.root_summary}
                       </p>
-                      <p className="text-[11px] text-orange-800 mt-0.5">
+                      <p className="font-mono text-[11px] text-[#647478] mt-0.5">
                         {hs.alert}
                       </p>
                     </div>
@@ -1229,9 +1380,9 @@ export default function OfficerQueue({
                           prev === hs.incident_id ? "" : hs.incident_id
                         )
                       }
-                      className="shrink-0 px-2 py-1 rounded-lg bg-white border border-orange-300 text-orange-900 font-semibold text-[11px] hover:bg-orange-100"
+                      className="shrink-0 btn-pill btn-ghost px-2.5 py-1 font-mono text-[11px]"
                     >
-                      {clusterFilter === hs.incident_id ? "Clear" : "Inspect"}
+                      {clusterFilter === hs.incident_id ? "CLEAR" : "INSPECT"}
                     </button>
                   </div>
                 ))}
@@ -1240,13 +1391,13 @@ export default function OfficerQueue({
           )}
 
           {bottlenecks.length > 0 && (
-            <div className="bg-white rounded-2xl border border-slate-200 p-4 shadow-sm space-y-2.5">
+            <div className="card-paper p-5 space-y-3">
               <div className="flex items-center justify-between">
-                <h3 className="text-xs font-bold uppercase tracking-wider text-slate-700 flex items-center gap-1.5">
-                  <Briefcase className="w-4 h-4 text-indigo-600" />
+                <h3 className="font-mono text-xs uppercase tracking-wider text-[#0d2429] flex items-center gap-1.5">
+                  <Briefcase className="w-4 h-4 text-[#28645b]" />
                   Department Workload &amp; Bottlenecks
                 </h3>
-                <span className="text-[11px] text-slate-500">
+                <span className="font-mono text-[11px] text-[#647478]">
                   Click dept to filter queue
                 </span>
               </div>
@@ -1260,29 +1411,29 @@ export default function OfficerQueue({
                         prev === b.department_id ? "ALL" : b.department_id
                       )
                     }
-                    className={`w-full text-left p-2.5 rounded-xl border text-xs flex items-center justify-between gap-3 transition ${
+                    className={`w-full text-left p-2.5 border text-xs flex items-center justify-between gap-3 transition ${
                       departmentFilter === b.department_id
-                        ? "border-indigo-400 bg-indigo-50"
-                        : "border-slate-200 bg-slate-50/70 hover:bg-slate-100"
+                        ? "border-[#28645b] bg-[#edf0e9]"
+                        : "border-[#dfe3dc] bg-[#f7f6f1] hover:bg-[#edf0e9]"
                     }`}
                   >
                     <div className="min-w-0">
-                      <div className="font-semibold text-slate-900 truncate">
-                        {b.department_id} • {b.department_name}
+                      <div className="font-medium text-[#0d2429] truncate">
+                        <span className="font-mono text-[#28645b]">{b.department_id}</span> • {b.department_name}
                       </div>
-                      <div className="text-[11px] text-slate-500">
-                        Active: {b.active_tickets} • Human Review Backlog:{" "}
-                        {b.human_review_backlog}
+                      <div className="font-mono text-[11px] text-[#647478]">
+                        ACTIVE: {b.active_tickets} • REVIEW BACKLOG: {b.human_review_backlog}
                       </div>
                     </div>
-                    <span
-                      className={`shrink-0 px-2 py-0.5 rounded-full font-bold text-[11px] ${
-                        b.at_risk_tickets > 0
-                          ? "bg-amber-100 text-amber-800"
-                          : "bg-emerald-100 text-emerald-700"
-                      }`}
-                    >
-                      {b.at_risk_tickets} at risk
+                    <span className="v-chip shrink-0">
+                      <span
+                        className={`w-1.5 h-1.5 rounded-full ${
+                          b.at_risk_tickets > 0 ? "bg-[#b45309]" : "bg-[#15803d]"
+                        }`}
+                      />
+                      <span className={b.at_risk_tickets > 0 ? "text-[#0d2429]" : "text-[#15803d]"}>
+                        {b.at_risk_tickets} AT RISK
+                      </span>
                     </span>
                   </button>
                 ))}
@@ -1296,26 +1447,27 @@ export default function OfficerQueue({
       {(hotspotAnalysis.single_event_bursts?.length > 0 || hotspotAnalysis.recurring_root_causes?.length > 0) && (
         <div className="space-y-3">
           {inspectionFeedback && (
-            <div className="p-3 rounded-xl bg-emerald-50 border border-emerald-200 text-xs text-emerald-900 flex items-center justify-between gap-2">
+            <div className="p-3 bg-white border border-[#15803d]/40 font-mono text-xs text-[#15803d] flex items-center justify-between gap-2">
               <span>{inspectionFeedback}</span>
               <button
                 type="button"
                 onClick={() => setInspectionFeedback(null)}
-                className="font-semibold text-emerald-700 hover:underline"
+                className="text-[#647478] hover:text-[#0d2429] underline"
               >
-                Dismiss
+                DISMISS
               </button>
             </div>
           )}
           <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
-            <div className="bg-white rounded-2xl border border-slate-200 p-4 shadow-sm space-y-2.5">
-              <div className="flex items-center justify-between">
-                <h3 className="text-xs font-bold uppercase tracking-wider text-slate-700 flex items-center gap-1.5">
-                  <Activity className="w-4 h-4 text-amber-600" />
+            <div className="card-paper p-5 space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <h3 className="font-mono text-xs uppercase tracking-wider text-[#0d2429] flex items-center gap-1.5">
+                  <Activity className="w-4 h-4 text-[#28645b]" />
                   Single-Event Report Bursts ({hotspotAnalysis.single_event_bursts?.length || 0})
                 </h3>
-                <span className="text-[10px] font-semibold px-2 py-0.5 rounded bg-amber-50 text-amber-800 border border-amber-200">
-                  Clustered Active Event (Not Systemic Root Cause)
+                <span className="v-chip">
+                  <span className="w-1.5 h-1.5 rounded-full bg-[#b9c6db]" />
+                  <span>CLUSTERED ACTIVE EVENT</span>
                 </span>
               </div>
               {hotspotAnalysis.single_event_bursts?.length > 0 ? (
@@ -1323,36 +1475,38 @@ export default function OfficerQueue({
                   {hotspotAnalysis.single_event_bursts.map((b) => (
                     <div
                       key={b.incident_id}
-                      className="p-2.5 rounded-xl border border-amber-200 bg-amber-50/40 text-xs space-y-1"
+                      className="p-2.5 border border-[#dfe3dc] bg-[#f7f6f1] text-xs space-y-1.5"
                     >
                       <div className="flex items-center justify-between gap-2">
-                        <span className="font-mono font-bold text-indigo-700">
+                        <span className="font-mono text-[#28645b]">
                           {b.incident_id} • {b.taluka} ({b.report_count} reports in {b.span_hours}h)
                         </span>
-                        <span className="px-2 py-0.5 rounded-full bg-amber-100 text-amber-900 font-bold text-[10px]">
-                          Priority {b.holistic_priority_score}
+                        <span className="v-chip">
+                          <span className="w-1.5 h-1.5 rounded-full bg-[#28645b]" />
+                          <span className="text-[#0d2429]">PRIORITY {b.holistic_priority_score}</span>
                         </span>
                       </div>
-                      <p className="text-slate-700">{b.interpretation}</p>
-                      <div className="text-[10px] font-mono text-slate-500">
-                        Cited IDs: {(b.cited_case_ids || []).join(", ")}
+                      <p className="text-[#0d2429]">{b.interpretation}</p>
+                      <div className="text-[10px] font-mono text-[#647478]">
+                        CITED IDS: {(b.cited_case_ids || []).join(", ")}
                       </div>
                     </div>
                   ))}
                 </div>
               ) : (
-                <p className="text-xs text-slate-500">No active 72h report bursts right now.</p>
+                <p className="font-mono text-xs text-[#647478]">No active 72h report bursts right now.</p>
               )}
             </div>
 
-            <div className="bg-white rounded-2xl border border-slate-200 p-4 shadow-sm space-y-2.5">
-              <div className="flex items-center justify-between">
-                <h3 className="text-xs font-bold uppercase tracking-wider text-slate-700 flex items-center gap-1.5">
-                  <Flame className="w-4 h-4 text-rose-600" />
+            <div className="card-paper p-5 space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <h3 className="font-mono text-xs uppercase tracking-wider text-[#0d2429] flex items-center gap-1.5">
+                  <Flame className="w-4 h-4 text-[#b45309]" />
                   Recurring Area Root-Cause Proposals ({hotspotAnalysis.recurring_root_causes?.length || 0})
                 </h3>
-                <span className="text-[10px] font-semibold px-2 py-0.5 rounded bg-rose-50 text-rose-800 border border-rose-200">
-                  Separated Over Months After Prior Fixes
+                <span className="v-chip">
+                  <span className="w-1.5 h-1.5 rounded-full bg-[#b45309]" />
+                  <span>MULTI-MONTH AFTER REPAIR</span>
                 </span>
               </div>
               {hotspotAnalysis.recurring_root_causes?.length > 0 ? (
@@ -1362,39 +1516,39 @@ export default function OfficerQueue({
                     return (
                       <div
                         key={inspKey}
-                        className="p-3 rounded-xl border border-rose-200 bg-rose-50/40 text-xs space-y-1.5"
+                        className="p-3 border border-[#dfe3dc] bg-[#f7f6f1] text-xs space-y-2"
                       >
                         <div className="flex items-start justify-between gap-2">
                           <div>
-                            <div className="font-bold text-slate-900">
+                            <div className="font-medium text-[#0d2429]">
                               {rc.locality}, {rc.taluka} — {rc.domain_label}
                             </div>
-                            <div className="text-[11px] text-slate-600">
-                              {rc.total_incidents} incidents across {rc.distinct_months} months ({rc.earliest_date} to {rc.latest_date}) • {rc.prior_repaired_count} prior repair(s)
+                            <div className="font-mono text-[11px] text-[#647478]">
+                              {rc.total_incidents} INCIDENTS ACROSS {rc.distinct_months} MONTHS ({rc.earliest_date} TO {rc.latest_date}) • {rc.prior_repaired_count} PRIOR REPAIR(S)
                             </div>
                           </div>
                           <button
                             type="button"
                             disabled={approvingInspectionKey === inspKey}
                             onClick={() => handleApproveInspection(rc)}
-                            className="shrink-0 px-2.5 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white text-[11px] font-semibold disabled:opacity-50"
+                            className="shrink-0 btn-pill btn-dark px-2.5 py-1.5 font-mono text-[11px] disabled:opacity-40"
                           >
-                            {approvingInspectionKey === inspKey ? "Approving..." : "Approve Inspection"}
+                            {approvingInspectionKey === inspKey ? "APPROVING..." : "APPROVE INSPECTION"}
                           </button>
                         </div>
-                        <p className="text-slate-800">
-                          <strong>Possible Root Cause:</strong> {rc.possible_root_cause}
+                        <p className="text-[#0d2429]">
+                          <strong className="text-[#0d2429]">Possible Root Cause:</strong> {rc.possible_root_cause}
                         </p>
-                        <p className="text-[11px] text-amber-900 bg-amber-50 border border-amber-200 rounded px-2 py-1">
+                        <p className="font-mono text-[11px] text-[#647478] bg-white border border-[#dfe3dc] px-2.5 py-1.5">
                           {rc.uncertainty_note}
                         </p>
-                        <div className="flex flex-wrap gap-1">
+                        <div className="flex flex-wrap gap-1.5">
                           {(rc.cited_cases || []).slice(0, 5).map((c) => {
                             const cid = c.case_id || c.ticket_id;
                             return (
                               <span
                                 key={cid}
-                                className="px-1.5 py-0.5 rounded bg-white border border-slate-200 font-mono text-[10px] text-slate-700"
+                                className="px-2 py-0.5 bg-white border border-[#dfe3dc] font-mono text-[10px] text-[#0d2429]"
                               >
                                 {cid} ({c.submitted_date}, {c.status})
                               </span>
@@ -1406,7 +1560,7 @@ export default function OfficerQueue({
                   })}
                 </div>
               ) : (
-                <p className="text-xs text-slate-500">No multi-month recurring area patterns detected yet.</p>
+                <p className="font-mono text-xs text-[#647478]">No multi-month recurring area patterns detected yet.</p>
               )}
             </div>
           </div>
@@ -1414,66 +1568,67 @@ export default function OfficerQueue({
       )}
 
       {/* Triage Table */}
-      <div className="bg-white rounded-2xl border border-slate-200 shadow-sm overflow-hidden">
-        <div className="px-5 py-4 border-b border-slate-200 flex flex-col gap-3">
+      <div className="card-paper overflow-hidden">
+        <div className="px-5 py-4 border-b border-[#dfe3dc] flex flex-col gap-3">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div>
-              <h2 className="text-base font-semibold text-slate-900">
-                Officer Triage Queue ({filteredGrievances.length})
+              <h2 className="text-base font-medium text-[#0d2429] tracking-tight">
+                Officer Triage Queue <span className="font-mono text-[#28645b]">({filteredGrievances.length})</span>
               </h2>
-              <p className="text-xs text-slate-500">
+              <p className="font-mono text-xs text-[#647478]">
                 Click any grievance row to inspect Policy Gate reasoning, past precedents, and take action
               </p>
             </div>
             {clusterFilter && (
-              <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-indigo-50 border border-indigo-200 text-indigo-800 text-xs font-semibold">
-                Cluster: {clusterFilter}
+              <span className="v-chip">
+                <span className="w-1.5 h-1.5 rounded-full bg-[#28645b]" />
+                <span className="text-[#0d2429]">CLUSTER: {clusterFilter}</span>
                 <button
                   type="button"
                   onClick={() => setClusterFilter("")}
-                  className="hover:text-rose-600"
+                  className="text-[#647478] hover:text-[#0d2429] ml-1"
                   aria-label="Clear cluster filter"
                 >
-                  <X className="w-3.5 h-3.5" />
+                  <X className="w-3 h-3" />
                 </button>
               </span>
             )}
           </div>
           <div className="flex flex-wrap items-center gap-2.5">
             <div className="relative flex-1 min-w-[200px]">
-              <Search className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2" />
+              <Search className="w-3.5 h-3.5 text-[#647478] absolute left-2.5 top-1/2 -translate-y-1/2" />
               <input
                 type="text"
                 value={searchQuery}
                 onChange={(e) => setSearchQuery(e.target.value)}
                 placeholder="Search ticket ID, summary, category, citizen, policy reason..."
                 aria-label="Search grievances"
-                className="w-full pl-8 pr-3 py-1.5 text-xs border border-slate-300 rounded-lg bg-white"
+                className="w-full pl-8 pr-3 py-1.5 text-xs font-mono border border-[#dfe3dc] bg-[#f7f6f1] text-[#0d2429] placeholder-[#647478]/60 focus:outline-none focus:border-[#28645b]"
               />
             </div>
-            <label className="inline-flex items-center gap-1.5 text-xs font-medium text-slate-700 cursor-pointer">
+            <label className="inline-flex items-center gap-1.5 font-mono text-xs text-[#0d2429] cursor-pointer">
               <input
                 type="checkbox"
                 checked={sensitiveOnly}
                 onChange={(e) => setSensitiveOnly(e.target.checked)}
-                className="rounded border-slate-300 text-rose-600"
+                className="accent-[#28645b]"
               />
-              Sensitive Only
+              SENSITIVE ONLY
             </label>
-            <label className="inline-flex items-center gap-1.5 text-xs font-medium text-slate-700 cursor-pointer">
+            <label className="inline-flex items-center gap-1.5 font-mono text-xs text-[#0d2429] cursor-pointer">
               <input
                 type="checkbox"
                 checked={slaAlertsOnly}
                 onChange={(e) => setSlaAlertsOnly(e.target.checked)}
-                className="rounded border-slate-300 text-amber-600"
+                className="accent-[#28645b]"
               />
-              SLA Alerts Only
+              SLA ALERTS ONLY
             </label>
             <select
               aria-label="Filter by Taluka"
               value={talukaFilter}
               onChange={(e) => setTalukaFilter(e.target.value)}
-              className="text-xs border border-slate-300 rounded-lg px-2.5 py-1.5 bg-white"
+              className="text-xs font-mono border border-[#dfe3dc] px-2.5 py-1.5 bg-[#f7f6f1] text-[#0d2429] focus:outline-none focus:border-[#28645b]"
             >
               <option value="ALL">All Talukas</option>
               {talukaOptions.map((t) => (
@@ -1486,7 +1641,7 @@ export default function OfficerQueue({
               aria-label="Filter by Department"
               value={departmentFilter}
               onChange={(e) => setDepartmentFilter(e.target.value)}
-              className="text-xs border border-slate-300 rounded-lg px-2.5 py-1.5 bg-white max-w-[210px]"
+              className="text-xs font-mono border border-[#dfe3dc] px-2.5 py-1.5 bg-[#f7f6f1] text-[#0d2429] max-w-[210px] focus:outline-none focus:border-[#28645b]"
             >
               <option value="ALL">All Departments ({grievances.length})</option>
               {departmentOptions.map((d) => {
@@ -1504,9 +1659,14 @@ export default function OfficerQueue({
               aria-label="Filter by Status"
               value={statusFilter}
               onChange={(e) => setStatusFilter(e.target.value)}
-              className="text-xs border border-slate-300 rounded-lg px-2.5 py-1.5 bg-white"
+              className="text-xs font-mono border border-[#dfe3dc] px-2.5 py-1.5 bg-[#f7f6f1] text-[#0d2429] focus:outline-none focus:border-[#28645b]"
             >
               <option value="ALL">All Statuses</option>
+              <option value="APPROVAL:PENDING_APPROVAL">Pending Approval (Held)</option>
+              <option value="APPROVAL:APPROVED">Approved Complaints</option>
+              <option value="APPROVAL:NOT_APPROVED">Not Approved / Declined</option>
+              <option value="Approved">Approved (Open for Action)</option>
+              <option value="Not Approved">Not Approved</option>
               <option value="Human Review Required">Human Review Required</option>
               <option value="DISPUTED_REOPENED">DISPUTED_REOPENED</option>
               <option value="In Progress">In Progress</option>
@@ -1517,212 +1677,228 @@ export default function OfficerQueue({
         </div>
 
         <div className="overflow-x-auto">
-          <table className="min-w-full divide-y divide-slate-200 text-sm">
-            <thead className="bg-slate-50 text-xs font-semibold uppercase tracking-wider text-slate-500">
+          <table className="min-w-full divide-y divide-[#dfe3dc] text-sm">
+            <thead className="bg-[#f7f6f1] font-mono text-[11px] uppercase tracking-wider text-[#647478]">
               <tr>
-                <th className="px-4 py-3 text-left">Ticket &amp; Citizen</th>
-                <th className="px-4 py-3 text-left">Category &amp; Dept</th>
-                <th className="px-4 py-3 text-left">Sentiment &amp; Policy Gate</th>
-                <th className="px-4 py-3 text-left">Incident Cluster</th>
-                <th className="px-4 py-3 text-left">Holistic Priority</th>
-                <th className="px-4 py-3 text-left">Demo SLA Risk</th>
-                <th className="px-4 py-3 text-left">Status</th>
+                <th className="px-4 py-3 text-left font-normal">Ticket &amp; Citizen</th>
+                <th className="px-4 py-3 text-left font-normal">Category &amp; Dept</th>
+                <th className="px-4 py-3 text-left font-normal">Sentiment &amp; Policy Gate</th>
+                <th className="px-4 py-3 text-left font-normal">Incident Cluster</th>
+                <th className="px-4 py-3 text-left font-normal">Priority</th>
+                <th className="px-4 py-3 text-left font-normal">SLA Risk</th>
+                <th className="px-4 py-3 text-left font-normal">Approval &amp; Status</th>
               </tr>
             </thead>
-            <tbody className="divide-y divide-slate-100 bg-white">
+            <tbody className="divide-y divide-[#dfe3dc] bg-white">
               {filteredGrievances.length === 0 ? (
                 <tr>
                   <td
                     colSpan={7}
-                    className="px-4 py-10 text-center text-slate-500 text-sm"
+                    className="px-4 py-10 text-center font-mono text-[#647478] text-xs"
                   >
                     No grievances match the current filters.
                   </td>
                 </tr>
               ) : (
-                filteredGrievances.map((g) => (
-                  <tr
-                    key={g.ticket_id}
-                    onClick={() => openTicketDrawer(g)}
-                    className="hover:bg-indigo-50/40 cursor-pointer transition"
-                  >
-                    <td className="px-4 py-3.5 align-top">
-                      <div className="font-mono text-xs font-semibold text-indigo-700">
-                        {g.ticket_id}
-                      </div>
-                      <div className="mt-1 flex items-center gap-1.5 text-xs">
-                        {g.identity_hiding ? (
-                          <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-rose-50 border border-rose-200 text-rose-700 font-semibold">
-                            <Lock className="w-3 h-3" />
-                            {g.citizen_name}
-                          </span>
-                        ) : (
-                          <span className="text-slate-700 font-medium">
-                            {g.citizen_name || "Anonymous"}
+                filteredGrievances.map((g) => {
+                  const sent = getSentimentStyle(g.sentiment);
+                  return (
+                    <tr
+                      key={g.ticket_id}
+                      onClick={() => openTicketDrawer(g)}
+                      className="hover:bg-[#edf0e9] cursor-pointer transition"
+                    >
+                      <td className="px-4 py-3.5 align-top">
+                        <div className="font-mono text-xs text-[#28645b]">
+                          {g.ticket_id}
+                        </div>
+                        <div className="mt-1 flex items-center gap-1.5 font-mono text-xs">
+                          {g.identity_hiding ? (
+                            <span className="v-chip">
+                              <span className="w-1.5 h-1.5 rounded-full bg-[#b91c1c]" />
+                              <Lock className="w-3 h-3 text-[#b91c1c]" />
+                              <span className="text-[#991b1b]">{g.citizen_name}</span>
+                            </span>
+                          ) : (
+                            <span className="text-[#0d2429]">
+                              {g.citizen_name || "Anonymous"}
+                            </span>
+                          )}
+                        </div>
+                        {g.sensitive && (
+                          <span className="mt-1.5 v-chip">
+                            <span className="w-1.5 h-1.5 rounded-full bg-[#b91c1c]" />
+                            <span className="text-[#991b1b]">SENSITIVE</span>
                           </span>
                         )}
-                      </div>
-                      {g.sensitive && (
-                        <span className="mt-1 inline-flex items-center gap-1 text-[10px] font-bold uppercase px-1.5 py-0.5 rounded bg-rose-600 text-white">
-                          Sensitive
-                        </span>
-                      )}
-                    </td>
+                      </td>
 
-                    <td className="px-4 py-3.5 align-top max-w-xs">
-                      <div className="font-medium text-slate-900 text-xs">
-                        {g.category_id} • {g.category || "Unmapped"}
-                      </div>
-                      <div className="text-xs text-slate-500 truncate">
-                        {g.description || g.raw_input}
-                      </div>
-                      <div className="text-[11px] text-slate-500 mt-0.5">
-                        {g.department_name} ({g.taluka || "N/A"})
-                      </div>
-                    </td>
+                      <td className="px-4 py-3.5 align-top max-w-xs">
+                        <div className="font-mono text-[#0d2429] text-xs">
+                          {g.category_id} • {g.category || "Unmapped"}
+                        </div>
+                        <div className="text-xs text-[#647478] truncate mt-0.5">
+                          {g.description || g.raw_input}
+                        </div>
+                        <div className="font-mono text-[11px] text-[#647478] mt-0.5">
+                          {g.department_name} ({g.taluka || "N/A"})
+                        </div>
+                        {g.is_multi_department && (
+                          <div className="mt-1 inline-flex flex-wrap items-center gap-1 px-2 py-0.5 rounded-full bg-[#ddd9f4] border border-[#c4bee8] text-[#0d2429] font-mono text-[10px] font-bold">
+                            <span>MULTI-DEPT:</span>
+                            <span>
+                              {(g.involved_departments || []).map((d) => d.department_id).join(" · ")}
+                            </span>
+                          </div>
+                        )}
+                      </td>
 
-                    <td className="px-4 py-3.5 align-top max-w-[230px]">
-                      <div className="flex flex-wrap items-center gap-1.5">
-                        <span
-                          className={`inline-flex items-center px-2 py-0.5 rounded border text-[10px] font-bold uppercase ${getSentimentStyle(
-                            g.sentiment
-                          )}`}
+                      <td className="px-4 py-3.5 align-top max-w-[230px]">
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <span className="v-chip">
+                            <span className={`w-1.5 h-1.5 rounded-full ${sent.dot}`} />
+                            <span className={sent.text}>{g.sentiment || "NEUTRAL"}</span>
+                          </span>
+                          <span className="font-mono text-[11px] text-[#0d2429]">
+                            {Math.round((g.confidence || 0) * 100)}%
+                          </span>
+                        </div>
+                        <p
+                          title={g.policy_gate_reason || ""}
+                          className="font-mono text-[11px] text-[#647478] truncate mt-1.5"
                         >
-                          {g.sentiment || "NEUTRAL"}
-                        </span>
-                        <span className="text-[11px] font-semibold text-slate-700">
-                          Conf: {Math.round((g.confidence || 0) * 100)}%
-                        </span>
-                      </div>
-                      <p
-                        title={g.policy_gate_reason || ""}
-                        className="text-[11px] text-slate-500 truncate mt-1"
-                      >
-                        {g.policy_gate_reason || "Standard policy routing"}
-                      </p>
-                    </td>
+                          {g.policy_gate_reason || "Standard policy routing"}
+                        </p>
+                      </td>
 
-                    <td className="px-4 py-3.5 align-top">
-                      <div className="font-mono text-xs text-slate-700">
-                        {g.incident_id || "—"}
-                      </div>
-                      <span
-                        className={`inline-flex items-center gap-1 mt-1 text-[11px] font-semibold px-2 py-0.5 rounded-full ${
-                          (g.incident_ticket_count || 1) > 1
-                            ? "bg-amber-100 text-amber-800 border border-amber-200"
-                            : "bg-slate-100 text-slate-600"
-                        }`}
-                      >
-                        <Layers className="w-3 h-3" />
-                        {g.incident_ticket_count || 1} linked
-                      </span>
-                    </td>
-
-                    <td className="px-4 py-3.5 align-top">
-                      <div className="text-sm font-bold text-slate-900">
-                        {g.holistic_priority_score ?? "—"}
-                      </div>
-                      <span className="text-[11px] text-slate-500">
-                        Urgency: {g.urgency}
-                      </span>
-                    </td>
-
-                    <td className="px-4 py-3.5 align-top">
-                      <div className="flex items-center gap-2">
-                        <div className="w-16 h-2 bg-slate-100 rounded-full overflow-hidden">
-                          <div
-                            className={`h-full ${
-                              g.escalation_alert_sent
-                                ? "bg-amber-500"
-                                : "bg-emerald-500"
+                      <td className="px-4 py-3.5 align-top">
+                        <div className="font-mono text-xs text-[#0d2429]">
+                          {g.incident_id || "—"}
+                        </div>
+                        <span className="v-chip mt-1">
+                          <span
+                            className={`w-1.5 h-1.5 rounded-full ${
+                              (g.incident_ticket_count || 1) > 1 ? "bg-[#28645b]" : "bg-[#b9c6db]"
                             }`}
-                            style={{
-                              width: `${Math.min(
-                                100,
-                                Math.round((g.predicted_breach_risk || 0) * 100)
-                              )}%`,
-                            }}
                           />
-                        </div>
-                        <span className="text-xs font-medium text-slate-700">
-                          {Math.round((g.predicted_breach_risk || 0) * 100)}%
+                          <span>{g.incident_ticket_count || 1} LINKED</span>
                         </span>
-                      </div>
-                      {g.escalation_alert_sent && (
-                        <span className="mt-1 inline-flex items-center gap-1 text-[10px] font-semibold px-2 py-0.5 rounded bg-amber-100 text-amber-800 border border-amber-200">
-                          <Clock className="w-3 h-3" />
-                          BREACH RISK ALERT
-                        </span>
-                      )}
-                    </td>
+                      </td>
 
-                    <td className="px-4 py-3.5 align-top space-y-1">
-                      <StatusPill status={g.status} />
-                      <div className="text-[10px] font-semibold text-slate-500">
-                        L{g.escalation_level || 1} • {g.policy_version || "V1"}
-                      </div>
-                      {g.human_intervention_required && (
-                        <div className="inline-block px-1.5 py-0.5 rounded bg-rose-100 text-rose-800 text-[10px] font-bold">
-                          Intervention Req
+                      <td className="px-4 py-3.5 align-top font-mono">
+                        <div className="text-sm font-semibold text-[#0d2429]">
+                          {g.holistic_priority_score ?? "—"}
                         </div>
-                      )}
-                    </td>
-                  </tr>
-                ))
+                        <span className="text-[11px] text-[#647478]">
+                          URG: {g.urgency}
+                        </span>
+                      </td>
+
+                      <td className="px-4 py-3.5 align-top font-mono">
+                        <div className="flex items-center gap-2">
+                          <div className="w-16 h-1.5 bg-[#dfe3dc] rounded-sm overflow-hidden">
+                            <div
+                              className={`h-full rounded-sm ${
+                                g.escalation_alert_sent
+                                  ? "bg-[#b45309]"
+                                  : "bg-[#15803d]"
+                              }`}
+                              style={{
+                                width: `${Math.min(
+                                  100,
+                                  Math.round((g.predicted_breach_risk || 0) * 100)
+                                )}%`,
+                              }}
+                            />
+                          </div>
+                          <span className="text-xs text-[#0d2429]">
+                            {Math.round((g.predicted_breach_risk || 0) * 100)}%
+                          </span>
+                        </div>
+                        {g.escalation_alert_sent && (
+                          <span className="mt-1.5 v-chip">
+                            <span className="w-1.5 h-1.5 rounded-full bg-[#b45309]" />
+                            <span className="text-[#b45309]">BREACH ALERT</span>
+                          </span>
+                        )}
+                      </td>
+
+                      <td className="px-4 py-3.5 align-top space-y-1.5">
+                        <div>
+                          <ApprovalBadge grievance={g} />
+                        </div>
+                        <StatusPill status={g.status} />
+                        <div className="font-mono text-[10px] text-[#647478]">
+                          L{g.escalation_level || 1} • {g.policy_version || "V1"}
+                        </div>
+                        {g.human_intervention_required && (
+                          <div className="v-chip">
+                            <span className="w-1.5 h-1.5 rounded-full bg-[#b91c1c]" />
+                            <span className="text-[#991b1b]">INTERVENTION REQ</span>
+                          </div>
+                        )}
+                      </td>
+                    </tr>
+                  );
+                })
               )}
             </tbody>
           </table>
         </div>
-        <div className="px-5 py-2.5 border-t border-slate-100 bg-slate-50/70 text-[11px] text-slate-500">
+        <div className="px-5 py-2.5 border-t border-[#dfe3dc] bg-[#f7f6f1] font-mono text-[11px] text-[#647478]">
           Note: SLA deadlines, risk scores, AI summaries, RAG precedents, and photo assessments are synthetic hackathon demo values &amp; advisory recommendations.
         </div>
       </div>
 
       {/* Slide-Over Explainability Drawer */}
       {selectedTicket && (
-        <div className="fixed inset-0 z-50 flex justify-end bg-slate-900/40 backdrop-blur-xs">
-          <div className="w-full max-w-2xl bg-white h-full shadow-2xl overflow-y-auto p-6 space-y-6">
-            <div className="flex items-start justify-between gap-4 border-b border-slate-200 pb-4">
+        <div className="fixed inset-0 z-50 flex justify-end bg-[#071619]/60 backdrop-blur-xs">
+          <div className="w-full max-w-2xl bg-[#f7f6f1] border-l border-[#dfe3dc] rounded-l-[28px] shadow-2xl h-full overflow-y-auto p-6 space-y-6 text-[#0d2429]">
+            <div className="flex items-start justify-between gap-4 border-b border-[#dfe3dc] pb-4">
               <div>
                 <div className="flex flex-wrap items-center gap-2">
-                  <span className="font-mono text-sm font-bold text-indigo-700">
+                  <span className="font-mono text-sm text-[#28645b]">
                     {selectedTicket.ticket_id}
                   </span>
                   <StatusPill status={selectedTicket.status} />
-                  <span className="px-2 py-0.5 rounded-full bg-indigo-50 border border-indigo-200 text-[10px] font-bold text-indigo-800">
-                    Policy {selectedTicket.policy_version || "V1"} • Level {selectedTicket.escalation_level || 1}
+                  <ApprovalBadge grievance={selectedTicket} />
+                  <span className="v-chip">
+                    <span className="w-1.5 h-1.5 rounded-full bg-[#28645b]" />
+                    <span className="text-[#0d2429]">
+                      POLICY {selectedTicket.policy_version || "V1"} • L{selectedTicket.escalation_level || 1}
+                    </span>
                   </span>
                   {selectedTicket.human_intervention_required && (
-                    <span className="px-2 py-0.5 rounded-full bg-rose-100 border border-rose-300 text-[10px] font-bold text-rose-800">
-                      Human Intervention Required
+                    <span className="v-chip">
+                      <span className="w-1.5 h-1.5 rounded-full bg-[#b91c1c]" />
+                      <span className="text-[#991b1b]">INTERVENTION REQ</span>
                     </span>
                   )}
                 </div>
-                <h3 className="text-lg font-semibold text-slate-900 mt-1">
+                <h3 className="text-lg font-medium text-[#0d2429] tracking-tight mt-2">
                   AI Explainability &amp; Governance Drawer
                 </h3>
-                <p className="text-xs text-slate-500 mt-0.5">
-                  Citizen: {selectedTicket.citizen_name} | Contact:{" "}
-                  {selectedTicket.citizen_contact}
+                <p className="font-mono text-xs text-[#647478] mt-0.5">
+                  CITIZEN: {selectedTicket.citizen_name} | CONTACT: {selectedTicket.citizen_contact}
                 </p>
-                <p className="text-[11px] text-slate-500 mt-0.5">
-                  Escalation Owner: <strong>{selectedTicket.escalation_owner || selectedTicket.assignee}</strong> • Created: {String(selectedTicket.created_at || "").slice(0, 16)} • Level Deadline: {String(selectedTicket.level_deadline_at || selectedTicket.sla_deadline || "").slice(0, 16)}
+                <p className="font-mono text-[11px] text-[#647478] mt-0.5">
+                  OWNER: <strong className="text-[#0d2429]">{selectedTicket.escalation_owner || selectedTicket.assignee}</strong> • CREATED: {String(selectedTicket.created_at || "").slice(0, 16)} • DEADLINE: {String(selectedTicket.level_deadline_at || selectedTicket.sla_deadline || "").slice(0, 16)}
                 </p>
               </div>
               <button
                 type="button"
                 onClick={() => setSelectedTicket(null)}
-                className="p-2 rounded-lg hover:bg-slate-100 text-slate-500"
+                className="p-2 border border-[#dfe3dc] bg-[#f7f6f1] hover:bg-[#edf0e9] text-[#647478] hover:text-[#0d2429]"
               >
                 <X className="w-5 h-5" />
               </button>
             </div>
 
             {Array.isArray(selectedTicket.security_flags) && selectedTicket.security_flags.length > 0 && (
-              <div className="p-3.5 rounded-xl bg-amber-50 border border-amber-300 text-xs text-amber-900 flex items-start gap-2">
-                <ShieldCheck className="w-4 h-4 text-amber-700 shrink-0 mt-0.5" />
-                <div>
-                  <strong>Prompt Injection / Spoofing Guardrail Triggered:</strong>{" "}
+              <div className="p-3.5 bg-[#fceee6] border border-[#b45309]/50 text-xs text-[#7c381f] flex items-start gap-2">
+                <ShieldCheck className="w-4 h-4 text-[#b45309] shrink-0 mt-0.5" />
+                <div className="font-mono text-[11px]">
+                  <strong className="text-[#0d2429]">PROMPT INJECTION / SPOOFING GUARDRAIL TRIGGERED:</strong>{" "}
                   Blocked untrusted instructions (
                   {selectedTicket.security_flags
                     .map((f) => (typeof f === "string" ? f : f.code || f.reason || "BLOCKED"))
@@ -1734,115 +1910,156 @@ export default function OfficerQueue({
 
             {/* Policy Gate & Schema Explanation */}
             <section className="space-y-2">
-              <h4 className="text-xs font-bold uppercase tracking-wider text-slate-500 flex items-center gap-1.5">
-                <ShieldAlert className="w-4 h-4 text-rose-600" />
+              <h4 className="font-mono text-xs uppercase tracking-wider text-[#647478] flex items-center gap-1.5">
+                <ShieldAlert className="w-4 h-4 text-[#b91c1c]" />
                 Policy Gate &amp; Active Schema ({selectedTicket.policy_version || "V1"})
               </h4>
-              <div className="p-3.5 rounded-xl bg-slate-50 border border-slate-200 text-xs text-slate-800 space-y-1">
+              <div className="p-3.5 bg-[#f7f6f1] border border-[#dfe3dc] font-mono text-xs text-[#0d2429] space-y-1.5">
                 <p>
-                  <strong>Rule Applied:</strong>{" "}
+                  <strong className="text-[#0d2429]">Rule Applied:</strong>{" "}
                   {selectedTicket.policy_gate_reason || "Standard Policy Gate"}
                 </p>
                 <p>
-                  <strong>Assigned Department:</strong>{" "}
+                  <strong className="text-[#0d2429]">Assigned Dept:</strong>{" "}
                   {selectedTicket.department_name} •{" "}
-                  <strong>Assignee:</strong> {selectedTicket.assignee}
+                  <strong className="text-[#0d2429]">Assignee:</strong> {selectedTicket.assignee}
                 </p>
-                <p>
-                  <strong>Confidence:</strong>{" "}
-                  {((selectedTicket.confidence || 0) * 100).toFixed(0)}% |{" "}
-                  <strong>Evidence Mode:</strong> {selectedTicket.evidence_mode || "officer_note"} |{" "}
-                  <strong>Escalation Schedule:</strong> {selectedTicket.escalation_hours || "24|12"}h
+                <p className="text-[#647478]">
+                  Confidence: <span className="text-[#0d2429]">{((selectedTicket.confidence || 0) * 100).toFixed(0)}%</span> |{" "}
+                  Evidence Mode: <span className="text-[#28645b]">{selectedTicket.evidence_mode || "officer_note"}</span> |{" "}
+                  Escalation Schedule: <span className="text-[#0d2429]">{selectedTicket.escalation_hours || "24|12"}h</span>
                 </p>
                 {selectedTicket.missing_fields?.length > 0 && (
-                  <p className="text-amber-800 font-semibold">
-                    Missing Dynamic Fields: {selectedTicket.missing_fields.map((m) => m.field_id).join(", ")}
+                  <p className="text-[#0d2429]">
+                    MISSING DYNAMIC FIELDS: {selectedTicket.missing_fields.map((m) => m.field_id).join(", ")}
                   </p>
                 )}
               </div>
             </section>
 
+            {/* Citizen Attachments & Photo Verification Summary */}
+            {Array.isArray(selectedTicket.attachments) && selectedTicket.attachments.length > 0 && (
+              <section className="space-y-2">
+                <h4 className="font-mono text-xs uppercase tracking-wider text-[#647478] flex items-center gap-1.5">
+                  <Camera className="w-4 h-4 text-[#28645b]" />
+                  Citizen Evidence &amp; Photo Verification ({selectedTicket.attachments.length})
+                </h4>
+                <div className="p-3 bg-[#f7f6f1] border border-[#dfe3dc] space-y-1.5 text-xs font-mono">
+                  {selectedTicket.attachments.map((att, idx) => (
+                    <div
+                      key={idx}
+                      className="p-2 bg-white border border-[#dfe3dc] flex flex-wrap items-center justify-between gap-2"
+                    >
+                      <span className="text-[#0d2429] font-semibold">
+                        {att.name || "attachment"}
+                      </span>
+                      <span className="text-[#647478] text-[11px]">
+                        {att.note ? att.note : att.type || "uploaded"}
+                      </span>
+                    </div>
+                  ))}
+                </div>
+              </section>
+            )}
+
             {/* Extension 03: Linked Multi-Department Tasks DAG & Loop Guard */}
-            <section className="space-y-2.5 p-4 rounded-xl bg-slate-50 border border-slate-200">
+            <section className="space-y-3 p-4 bg-[#f7f6f1] border border-[#dfe3dc]">
               <div className="flex flex-wrap items-center justify-between gap-2">
-                <h4 className="text-xs font-bold uppercase tracking-wider text-slate-700 flex items-center gap-1.5">
-                  <ArrowRightLeft className="w-4 h-4 text-indigo-600" />
-                  Linked Multi-Department Tasks &amp; Hand-Off Loop Guard ({drawerTasks.length})
+                <h4 className="font-mono text-xs uppercase tracking-wider text-[#0d2429] flex items-center gap-1.5">
+                  <ArrowRightLeft className="w-4 h-4 text-[#28645b]" />
+                  Linked Multi-Dept Tasks &amp; Hand-Off Loop Guard ({drawerTasks.length})
                 </h4>
                 <button
                   type="button"
                   disabled={taskBusy}
                   onClick={handleCreatePresetTasks}
-                  className="px-2.5 py-1 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white text-[11px] font-semibold disabled:opacity-50"
+                  className="btn-pill btn-dark px-2.5 py-1 font-mono text-[11px] disabled:opacity-40"
                 >
                   + Burst-Pipe 3-Dept Demo Tasks
                 </button>
               </div>
 
               {loadingDrawerExtras ? (
-                <div className="text-xs text-slate-500">Loading tasks...</div>
+                <div className="font-mono text-xs text-[#647478]">Loading tasks...</div>
               ) : drawerTasks.length === 0 ? (
-                <div className="text-xs text-slate-500">
+                <div className="font-mono text-xs text-[#647478]">
                   No linked sub-tasks yet. Create the Burst-Pipe 3-team dependency preset or add a custom task below.
                 </div>
               ) : (
-                <div className="space-y-2">
+                <div className="space-y-2.5">
                   {drawerTasks.map((tk) => {
                     const tDraft = transferDrafts[tk.task_id] || {};
                     const nextDefaultDept = tk.owner_department_id === "D001" ? "D002" : "D001";
+                    const canActOnTask = !officerDeptId || tk.owner_department_id === officerDeptId;
+                    const taskDot =
+                      tk.status === "COMPLETED"
+                        ? "bg-[#15803d]"
+                        : tk.status === "BLOCKED"
+                        ? "bg-[#b91c1c]"
+                        : "bg-[#28645b]";
                     return (
                       <div
                         key={tk.task_id}
-                        className="p-3 rounded-xl bg-white border border-slate-200 text-xs space-y-2"
+                        className={`p-3 rounded-xl bg-white border text-xs space-y-2 ${
+                          officerDeptId && tk.owner_department_id === officerDeptId
+                            ? "border-[#b9d95e] ring-1 ring-[#d8f27b]"
+                            : "border-[#dfe3dc]"
+                        }`}
                       >
                         <div className="flex flex-wrap items-start justify-between gap-2">
                           <div>
-                            <div className="font-semibold text-slate-900">{tk.title}</div>
-                            <div className="text-[11px] text-slate-500">
-                              <span className="font-mono">{tk.task_id}</span> • Owner: <strong>{tk.owner_department_id}</strong> ({tk.owner_department_name}) • Transfers: {tk.transfer_count}
-                              {tk.depends_on_task_id && ` • Waits for ${tk.depends_on_task_id}`}
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              <span className="font-medium text-[#0d2429]">{tk.title}</span>
+                              {officerDeptId && tk.owner_department_id === officerDeptId && (
+                                <span className="px-2 py-0.5 rounded-full bg-[#edf6d4] border border-[#b9d95e] font-mono text-[10px] font-bold text-[#0d2429]">
+                                  YOUR DEPT ({officerDeptId})
+                                </span>
+                              )}
+                            </div>
+                            <div className="font-mono text-[11px] text-[#647478] mt-0.5">
+                              <span className="text-[#28645b]">{tk.task_id}</span> • OWNER: <strong className="text-[#0d2429]">{tk.owner_department_id}</strong> ({tk.owner_department_name}) • TRANSFERS: {tk.transfer_count}
+                              {tk.depends_on_task_id && ` • WAITS FOR ${tk.depends_on_task_id}`}
                             </div>
                           </div>
-                          <span
-                            className={`px-2 py-0.5 rounded-full font-bold text-[10px] ${
-                              tk.status === "COMPLETED"
-                                ? "bg-emerald-100 text-emerald-800"
-                                : tk.status === "BLOCKED"
-                                ? "bg-amber-100 text-amber-800"
-                                : "bg-indigo-100 text-indigo-800"
-                            }`}
-                          >
-                            {tk.status}
+                          <span className="v-chip">
+                            <span className={`w-1.5 h-1.5 rounded-full ${taskDot}`} />
+                            <span className="text-[#0d2429]">{tk.status}</span>
                           </span>
                         </div>
 
                         {tk.transfer_locked && (
-                          <div className="p-2 rounded-lg bg-rose-50 border border-rose-200 text-[11px] text-rose-800 font-semibold">
-                            Hand-Off Loop Stopped — Escalated Responsibility: {tk.escalated_owner || "Senior District Grievance Officer"}
+                          <div className="p-2 bg-[#fdeaea] border border-[#b91c1c]/50 font-mono text-[11px] text-[#991b1b]">
+                            HAND-OFF LOOP STOPPED — ESCALATED RESPONSIBILITY: {tk.escalated_owner || "Senior District Grievance Officer"}
+                          </div>
+                        )}
+
+                        {!canActOnTask && (
+                          <div className="font-mono text-[10.5px] text-[#647478] bg-[#f7f6f1] px-2.5 py-1.5 rounded-lg border border-[#dfe3dc]">
+                            Coordinated task owned by {tk.owner_department_name} ({tk.owner_department_id}). Only {tk.owner_department_id} or District Coordinator can execute or transfer this task.
                           </div>
                         )}
 
                         <div className="flex flex-wrap items-center gap-1.5">
                           <button
                             type="button"
-                            disabled={taskBusy || tk.is_blocked || tk.status === "COMPLETED"}
+                            disabled={!canActOnTask || taskBusy || tk.is_blocked || tk.status === "COMPLETED"}
                             onClick={() => handleUpdateTaskStatus(tk.task_id, "IN_PROGRESS")}
-                            className="px-2 py-1 rounded border border-slate-300 bg-slate-50 hover:bg-slate-100 text-[11px] font-semibold disabled:opacity-40"
+                            className="btn-pill btn-ghost px-2.5 py-1 font-mono text-[11px] disabled:opacity-40"
                           >
-                            Start
+                            START
                           </button>
                           <button
                             type="button"
-                            disabled={taskBusy || tk.is_blocked || tk.status === "COMPLETED"}
+                            disabled={!canActOnTask || taskBusy || tk.is_blocked || tk.status === "COMPLETED"}
                             onClick={() => handleUpdateTaskStatus(tk.task_id, "COMPLETED")}
-                            className="px-2 py-1 rounded bg-emerald-600 hover:bg-emerald-700 text-white text-[11px] font-semibold disabled:opacity-40"
+                            className="btn-pill btn-dark px-2.5 py-1 font-mono text-[11px] disabled:opacity-40"
                           >
-                            Complete Task
+                            COMPLETE TASK
                           </button>
                         </div>
 
-                        {tk.status !== "COMPLETED" && (
-                          <div className="pt-2 border-t border-slate-100 flex flex-wrap items-center gap-1.5">
+                        {tk.status !== "COMPLETED" && canActOnTask && (
+                          <div className="pt-2 border-t border-[#dfe3dc] flex flex-wrap items-center gap-1.5">
                             <select
                               value={tDraft.to_department_id || nextDefaultDept}
                               disabled={tk.transfer_locked}
@@ -1852,7 +2069,7 @@ export default function OfficerQueue({
                                   [tk.task_id]: { ...tDraft, to_department_id: e.target.value },
                                 }))
                               }
-                              className="border border-slate-300 rounded px-2 py-1 text-[11px] bg-white disabled:opacity-50"
+                              className="border border-[#dfe3dc] px-2 py-1 font-mono text-[11px] bg-[#f7f6f1] text-[#0d2429] disabled:opacity-40 focus:outline-none focus:border-[#28645b]"
                             >
                               {departmentOptions.map((d) => (
                                 <option key={d.department_id} value={d.department_id}>
@@ -1871,9 +2088,9 @@ export default function OfficerQueue({
                                 }))
                               }
                               placeholder="Transfer reason..."
-                              className="flex-1 min-w-[120px] border border-slate-300 rounded px-2 py-1 text-[11px] disabled:opacity-50"
+                              className="flex-1 min-w-[120px] border border-[#dfe3dc] px-2 py-1 font-mono text-[11px] bg-[#f7f6f1] text-[#0d2429] placeholder-[#647478]/60 disabled:opacity-40 focus:outline-none focus:border-[#28645b]"
                             />
-                            <label className="inline-flex items-center gap-1 text-[11px] text-slate-700">
+                            <label className="inline-flex items-center gap-1 font-mono text-[11px] text-[#0d2429]">
                               <input
                                 type="checkbox"
                                 disabled={tk.transfer_locked}
@@ -1884,16 +2101,17 @@ export default function OfficerQueue({
                                     [tk.task_id]: { ...tDraft, progress_made: e.target.checked },
                                   }))
                                 }
+                                className="accent-[#15803d]"
                               />
-                              Progress made
+                              PROGRESS MADE
                             </label>
                             <button
                               type="button"
                               disabled={taskBusy || tk.transfer_locked}
                               onClick={() => handleTransferTaskSubmit(tk)}
-                              className="px-2.5 py-1 rounded bg-slate-800 hover:bg-slate-900 text-white text-[11px] font-semibold disabled:opacity-40"
+                              className="btn-pill btn-ghost px-2.5 py-1 font-mono text-[11px] disabled:opacity-40"
                             >
-                              Transfer
+                              TRANSFER
                             </button>
                           </div>
                         )}
@@ -1903,18 +2121,18 @@ export default function OfficerQueue({
                 </div>
               )}
 
-              <form onSubmit={handleCreateCustomTask} className="pt-2 border-t border-slate-200 flex flex-wrap gap-1.5 text-xs">
+              <form onSubmit={handleCreateCustomTask} className="pt-2.5 border-t border-[#dfe3dc] flex flex-wrap gap-1.5 text-xs">
                 <input
                   type="text"
                   value={newTaskTitle}
                   onChange={(e) => setNewTaskTitle(e.target.value)}
                   placeholder="Add custom linked sub-task title..."
-                  className="flex-1 min-w-[160px] border border-slate-300 rounded-lg px-2.5 py-1.5 bg-white"
+                  className="flex-1 min-w-[160px] border border-[#dfe3dc] px-2.5 py-1.5 font-mono bg-white text-[#0d2429] placeholder-[#647478]/60 focus:outline-none focus:border-[#28645b]"
                 />
                 <select
                   value={newTaskDeptId}
                   onChange={(e) => setNewTaskDeptId(e.target.value)}
-                  className="border border-slate-300 rounded-lg px-2 py-1.5 bg-white"
+                  className="border border-[#dfe3dc] px-2 py-1.5 font-mono bg-white text-[#0d2429] focus:outline-none focus:border-[#28645b]"
                 >
                   {departmentOptions.map((d) => (
                     <option key={d.department_id} value={d.department_id}>
@@ -1926,7 +2144,7 @@ export default function OfficerQueue({
                   <select
                     value={newTaskDependsOn}
                     onChange={(e) => setNewTaskDependsOn(e.target.value)}
-                    className="border border-slate-300 rounded-lg px-2 py-1.5 bg-white"
+                    className="border border-[#dfe3dc] px-2 py-1.5 font-mono bg-white text-[#0d2429] focus:outline-none focus:border-[#28645b]"
                   >
                     <option value="">No dependency</option>
                     {drawerTasks.map((t) => (
@@ -1939,25 +2157,25 @@ export default function OfficerQueue({
                 <button
                   type="submit"
                   disabled={taskBusy || !newTaskTitle.trim()}
-                  className="px-3 py-1.5 rounded-lg bg-slate-800 text-white font-semibold disabled:opacity-50"
+                  className="btn-pill btn-dark px-3 py-1.5 font-mono text-[11px] disabled:opacity-40"
                 >
-                  Add Task
+                  ADD TASK
                 </button>
               </form>
 
               {drawerTransfers.length > 0 && (
-                <div className="pt-2 space-y-1 text-[11px]">
-                  <div className="font-bold text-slate-600">Department Hand-Off History</div>
+                <div className="pt-2 space-y-1 font-mono text-[11px]">
+                  <div className="text-[#647478] uppercase tracking-wider">Department Hand-Off History</div>
                   {drawerTransfers.map((tr) => (
                     <div
                       key={tr.id}
-                      className={`px-2 py-1 rounded border ${
+                      className={`px-2.5 py-1.5 rounded-xl border ${
                         tr.blocked_loop
-                          ? "bg-rose-50 border-rose-200 text-rose-900 font-semibold"
-                          : "bg-white border-slate-200 text-slate-700"
+                          ? "bg-[#fdeaea] border-[#f2b8b5] text-[#7f1d1d]"
+                          : "bg-white border-[#dfe3dc] text-[#0d2429]"
                       }`}
                     >
-                      {tr.from_department_id} &rarr; {tr.to_department_id} | Progress={String(tr.progress_made)} | {tr.reason} {tr.blocked_loop ? "[LOOP BLOCKED]" : ""}
+                      {tr.from_department_id} &rarr; {tr.to_department_id} | PROGRESS={String(tr.progress_made)} | {tr.reason} {tr.blocked_loop ? "[LOOP BLOCKED]" : ""}
                     </div>
                   ))}
                 </div>
@@ -1965,19 +2183,19 @@ export default function OfficerQueue({
             </section>
 
             {/* Extension 04: Field Repair Evidence Anti-Spoofing Verification */}
-            <section className="space-y-2.5 p-4 rounded-xl bg-amber-50/50 border border-amber-200">
+            <section className="space-y-3 p-4 bg-[#f7f6f1] border border-[#dfe3dc]">
               <div className="flex items-center justify-between">
-                <h4 className="text-xs font-bold uppercase tracking-wider text-amber-950 flex items-center gap-1.5">
-                  <Camera className="w-4 h-4 text-amber-700" />
+                <h4 className="font-mono text-xs uppercase tracking-wider text-[#0d2429] flex items-center gap-1.5">
+                  <Camera className="w-4 h-4 text-[#28645b]" />
                   Field Repair Verification &amp; Anti-Spoofing ({selectedTicket.evidence_mode || "officer_note"})
                 </h4>
               </div>
 
-              <form onSubmit={handleSubmitRepairEvidence} className="space-y-2 text-xs">
+              <form onSubmit={handleSubmitRepairEvidence} className="space-y-2.5 text-xs">
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
-                  <label className="p-2.5 rounded-lg bg-white border border-amber-200 cursor-pointer block">
-                    <div className="font-semibold text-slate-700 mb-1">
-                      After-Repair Photo (Required in before_after mode)
+                  <label className="p-2.5 bg-white border border-[#dfe3dc] cursor-pointer block hover:border-[#28645b]/50">
+                    <div className="font-mono text-[11px] text-[#0d2429] mb-1">
+                      After-Repair Photo (Required in before_after)
                     </div>
                     <input
                       type="file"
@@ -1986,16 +2204,16 @@ export default function OfficerQueue({
                         const f = e.target.files?.[0];
                         if (f) setRepairAfterImg(await readImageAsBase64(f));
                       }}
-                      className="w-full text-[11px]"
+                      className="w-full font-mono text-[11px] text-[#647478]"
                     />
                     {repairAfterImg && (
-                      <div className="mt-1 text-[10px] text-emerald-700 font-semibold">
-                        Loaded: {repairAfterImg.name}
+                      <div className="mt-1 font-mono text-[10px] text-[#15803d]">
+                        LOADED: {repairAfterImg.name}
                       </div>
                     )}
                   </label>
-                  <label className="p-2.5 rounded-lg bg-white border border-amber-200 cursor-pointer block">
-                    <div className="font-semibold text-slate-700 mb-1">
+                  <label className="p-2.5 bg-white border border-[#dfe3dc] cursor-pointer block hover:border-[#28645b]/50">
+                    <div className="font-mono text-[11px] text-[#0d2429] mb-1">
                       Before Photo Reference (Optional Override)
                     </div>
                     <input
@@ -2005,11 +2223,11 @@ export default function OfficerQueue({
                         const f = e.target.files?.[0];
                         if (f) setRepairBeforeImg(await readImageAsBase64(f));
                       }}
-                      className="w-full text-[11px]"
+                      className="w-full font-mono text-[11px] text-[#647478]"
                     />
                     {repairBeforeImg && (
-                      <div className="mt-1 text-[10px] text-emerald-700 font-semibold">
-                        Loaded: {repairBeforeImg.name}
+                      <div className="mt-1 font-mono text-[10px] text-[#15803d]">
+                        LOADED: {repairBeforeImg.name}
                       </div>
                     )}
                   </label>
@@ -2019,55 +2237,55 @@ export default function OfficerQueue({
                   value={repairNote}
                   onChange={(e) => setRepairNote(e.target.value)}
                   placeholder="Field officer repair inspection note..."
-                  className="w-full border border-amber-200 rounded-lg px-2.5 py-1.5 bg-white"
+                  className="w-full border border-[#dfe3dc] px-2.5 py-1.5 font-mono bg-white text-[#0d2429] placeholder-[#647478]/60 focus:outline-none focus:border-[#28645b]"
                 />
                 <div className="flex flex-wrap items-center justify-between gap-2">
-                  <span className="text-[11px] text-amber-900">
-                    Policy: AI alone never proves repair; missing EXIF metadata asks for review without accusing fraud.
+                  <span className="font-mono text-[11px] text-[#647478]">
+                    Policy: AI alone never proves repair; missing EXIF asks for review without accusing fraud.
                   </span>
                   <button
                     type="submit"
                     disabled={submittingRepair}
-                    className="px-3 py-1.5 rounded-lg bg-amber-600 hover:bg-amber-700 text-white font-semibold disabled:opacity-50"
+                    className="btn-pill btn-dark px-3 py-1.5 font-mono text-[11px] disabled:opacity-40"
                   >
-                    {submittingRepair ? "Checking Forensics..." : "Run Repair Evidence Check"}
+                    {submittingRepair ? "CHECKING FORENSICS..." : "RUN REPAIR EVIDENCE CHECK"}
                   </button>
                 </div>
               </form>
 
               {repairReport && (
-                <div className="p-3 rounded-xl bg-white border border-amber-200 space-y-2 text-xs">
+                <div className="p-3 bg-white border border-[#dfe3dc] space-y-2.5 text-xs">
                   <div className="flex flex-wrap items-center justify-between gap-2">
-                    <span className="font-bold text-slate-900">
-                      Forensic Decision: {repairReport.decision}
+                    <span className="font-mono text-[#0d2429]">
+                      FORENSIC DECISION: <span className="text-[#28645b]">{repairReport.decision}</span>
                     </span>
-                    <span className="text-[11px] text-slate-600">
+                    <span className="font-mono text-[11px] text-[#647478]">
                       {repairReport.what_changed}
                     </span>
                   </div>
-                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-2 text-[11px]">
-                    <div className="p-2 rounded-lg bg-emerald-50 border border-emerald-200">
-                      <div className="font-bold text-emerald-800 mb-1">
-                        Matched ({repairReport.matched?.length || 0})
+                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-2 font-mono text-[11px]">
+                    <div className="p-2.5 bg-[#f7f6f1] border border-[#15803d]/40">
+                      <div className="text-[#15803d] mb-1">
+                        MATCHED ({repairReport.matched?.length || 0})
                       </div>
                       {(repairReport.matched || []).map((m, i) => (
-                        <div key={i} className="text-emerald-900">• {m}</div>
+                        <div key={i} className="text-[#0d2429]">• {m}</div>
                       ))}
                     </div>
-                    <div className="p-2 rounded-lg bg-rose-50 border border-rose-200">
-                      <div className="font-bold text-rose-800 mb-1">
-                        Suspicious ({repairReport.suspicious?.length || 0})
+                    <div className="p-2.5 bg-[#fdeaea] border border-[#b91c1c]/45">
+                      <div className="text-[#991b1b] mb-1">
+                        SUSPICIOUS ({repairReport.suspicious?.length || 0})
                       </div>
                       {(repairReport.suspicious || []).map((s, i) => (
-                        <div key={i} className="text-rose-900">• {s}</div>
+                        <div key={i} className="text-[#7f1d1d]">• {s}</div>
                       ))}
                     </div>
-                    <div className="p-2 rounded-lg bg-amber-50 border border-amber-200">
-                      <div className="font-bold text-amber-800 mb-1">
-                        Uncertain ({repairReport.uncertain?.length || 0})
+                    <div className="p-2.5 bg-[#f7f6f1] border border-[#dfe3dc]">
+                      <div className="text-[#647478] mb-1">
+                        UNCERTAIN ({repairReport.uncertain?.length || 0})
                       </div>
                       {(repairReport.uncertain || []).map((u, i) => (
-                        <div key={i} className="text-amber-900">• {u}</div>
+                        <div key={i} className="text-[#647478]">• {u}</div>
                       ))}
                     </div>
                   </div>
@@ -2077,8 +2295,8 @@ export default function OfficerQueue({
 
             {/* Top-3 Retrieved RAG Historical Precedents */}
             <section className="space-y-2">
-              <h4 className="text-xs font-bold uppercase tracking-wider text-slate-500 flex items-center gap-1.5">
-                <FileSearch className="w-4 h-4 text-indigo-600" />
+              <h4 className="font-mono text-xs uppercase tracking-wider text-[#647478] flex items-center gap-1.5">
+                <FileSearch className="w-4 h-4 text-[#28645b]" />
                 Top-3 Retrieved RAG Historical Precedents (FAISS)
               </h4>
               {selectedTicket.retrieved_precedents?.length > 0 ? (
@@ -2086,27 +2304,30 @@ export default function OfficerQueue({
                   {selectedTicket.retrieved_precedents.map((p, idx) => (
                     <div
                       key={idx}
-                      className="p-3 rounded-xl border border-slate-200 bg-white text-xs space-y-1"
+                      className="p-3 border border-[#dfe3dc] bg-[#f7f6f1] text-xs space-y-1.5"
                     >
                       <div className="flex items-center justify-between">
-                        <span className="font-mono font-semibold text-indigo-700">
+                        <span className="font-mono text-[#28645b]">
                           {p.grievance_id} ({p.category_id})
                         </span>
-                        <span className="px-2 py-0.5 rounded bg-indigo-50 text-indigo-700 font-semibold">
-                          Cosine Sim: {(p.similarity_score * 100).toFixed(1)}%
+                        <span className="v-chip">
+                          <span className="w-1.5 h-1.5 rounded-full bg-[#28645b]" />
+                          <span className="text-[#0d2429]">
+                            COSINE SIM: {(p.similarity_score * 100).toFixed(1)}%
+                          </span>
                         </span>
                       </div>
-                      <p className="text-slate-700">{p.complaint_text}</p>
+                      <p className="text-[#0d2429]">{p.complaint_text}</p>
                       {p.resolution_text && (
-                        <p className="text-emerald-700">
-                          <strong>Past Resolution:</strong> {p.resolution_text}
+                        <p className="font-mono text-[11px] text-[#15803d]">
+                          <strong>PAST RESOLUTION:</strong> {p.resolution_text}
                         </p>
                       )}
                     </div>
                   ))}
                 </div>
               ) : (
-                <p className="text-xs text-slate-500">
+                <p className="font-mono text-xs text-[#647478]">
                   No historical precedents stored.
                 </p>
               )}
@@ -2114,28 +2335,28 @@ export default function OfficerQueue({
 
             {/* Officer Human Action, Reassignment & Field Work-Order */}
             {actionFeedback && (
-              <div className="p-3 rounded-xl bg-emerald-50 border border-emerald-200 text-xs text-emerald-900">
-                <div className="font-bold">{actionFeedback.title}</div>
+              <div className="p-3 bg-[#f7f6f1] border border-[#15803d]/40 font-mono text-xs text-[#15803d]">
+                <div>{actionFeedback.title}</div>
                 {actionFeedback.detail && (
-                  <div className="mt-0.5 text-emerald-800">
+                  <div className="mt-0.5 text-[#0d2429]">
                     {actionFeedback.detail}
                   </div>
                 )}
               </div>
             )}
             {drawerError && (
-              <div className="p-3 rounded-xl bg-rose-50 border border-rose-200 text-xs text-rose-800">
+              <div className="p-3 bg-[#fdeaea] border border-[#b91c1c]/50 font-mono text-xs text-[#7f1d1d]">
                 {drawerError}
               </div>
             )}
 
-            <section className="space-y-2 p-4 rounded-xl bg-indigo-50/60 border border-indigo-200">
-              <h4 className="text-xs font-bold uppercase tracking-wider text-indigo-800">
+            <section className="space-y-3 p-4 bg-[#f7f6f1] border border-[#28645b]/40">
+              <h4 className="font-mono text-xs uppercase tracking-wider text-[#28645b]">
                 Human Officer Review &amp; Resolution (Notifies Citizen via Email &amp; SMS)
               </h4>
               {selectedTicket.has_incomplete_tasks && (
-                <div className="p-2.5 rounded-lg bg-amber-50 border border-amber-300 text-xs text-amber-900 font-semibold">
-                  Closure Locked: Complete all linked department tasks above before resolving this grievance.
+                <div className="p-2.5 bg-[#fceee6] border border-[#b45309]/50 font-mono text-xs text-[#7c381f]">
+                  CLOSURE LOCKED: Complete all linked department tasks above before resolving this grievance.
                 </div>
               )}
               <textarea
@@ -2143,34 +2364,54 @@ export default function OfficerQueue({
                 value={resolutionNote}
                 onChange={(e) => setResolutionNote(e.target.value)}
                 placeholder="Enter field inspection notes or official resolution message..."
-                className="w-full text-xs border border-indigo-200 rounded-lg p-2.5 bg-white"
+                className="w-full text-xs font-mono border border-[#dfe3dc] p-2.5 bg-white text-[#0d2429] placeholder-[#647478]/60 focus:outline-none focus:border-[#28645b]"
               />
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <label className="inline-flex items-center gap-1.5 text-xs font-medium text-indigo-900 cursor-pointer">
-                  <input
-                    type="checkbox"
-                    checked={humanSignedOff}
-                    onChange={(e) => setHumanSignedOff(e.target.checked)}
-                    className="rounded border-indigo-300 text-indigo-600"
-                  />
-                  Human Reviewer Sign-Off Override
-                </label>
-                <div className="flex items-center gap-2">
+              <div className="space-y-2.5">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <label className="inline-flex items-center gap-1.5 font-mono text-xs text-[#0d2429] cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={humanSignedOff}
+                      onChange={(e) => setHumanSignedOff(e.target.checked)}
+                      className="accent-[#15803d]"
+                    />
+                    HUMAN REVIEWER SIGN-OFF OVERRIDE
+                  </label>
+                  <ApprovalBadge grievance={selectedTicket} />
+                </div>
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    disabled={updating}
+                    onClick={() => handleOfficerResolve("Approved")}
+                    className="btn-pill btn-lime px-3.5 py-1.5 font-mono text-xs disabled:opacity-40"
+                  >
+                    {updating ? "SAVING..." : "APPROVE COMPLAINT"}
+                  </button>
+                  <button
+                    type="button"
+                    disabled={updating || resolutionNote.trim().length < 3}
+                    title="Enter reason above before marking Not Approved"
+                    onClick={() => handleOfficerResolve("Not Approved")}
+                    className="btn-pill btn-ghost px-3 py-1.5 font-mono text-xs border-[#f2b8b5] text-[#991b1b] hover:border-[#b91c1c] disabled:opacity-40"
+                  >
+                    {updating ? "SAVING..." : "NOT APPROVED / DECLINE"}
+                  </button>
                   <button
                     type="button"
                     disabled={updating}
                     onClick={() => handleOfficerResolve("In Progress")}
-                    className="px-3 py-1.5 rounded-lg border border-indigo-300 bg-white text-xs font-medium text-indigo-700 hover:bg-indigo-50 disabled:opacity-50"
+                    className="btn-pill btn-ghost px-3 py-1.5 font-mono text-xs disabled:opacity-40"
                   >
-                    {updating ? "Updating..." : "Mark In Progress"}
+                    {updating ? "UPDATING..." : "MARK IN PROGRESS"}
                   </button>
                   <button
                     type="button"
                     disabled={updating || Boolean(selectedTicket.has_incomplete_tasks)}
                     onClick={() => handleOfficerResolve("Resolved")}
-                    className="px-3.5 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold disabled:opacity-50"
+                    className="btn-pill btn-dark px-3.5 py-1.5 font-mono text-xs disabled:opacity-40"
                   >
-                    {updating ? "Saving..." : "Approve & Resolve Ticket"}
+                    {updating ? "SAVING..." : "APPROVE & RESOLVE TICKET"}
                   </button>
                 </div>
               </div>
@@ -2179,17 +2420,17 @@ export default function OfficerQueue({
             <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
               <form
                 onSubmit={handleReassignTicket}
-                className="space-y-2 p-3.5 rounded-xl bg-slate-50 border border-slate-200"
+                className="space-y-2.5 p-3.5 bg-[#f7f6f1] border border-[#dfe3dc]"
               >
-                <h4 className="text-xs font-bold uppercase tracking-wider text-slate-700 flex items-center gap-1.5">
-                  <Briefcase className="w-3.5 h-3.5 text-indigo-600" />
+                <h4 className="font-mono text-xs uppercase tracking-wider text-[#0d2429] flex items-center gap-1.5">
+                  <Briefcase className="w-3.5 h-3.5 text-[#28645b]" />
                   Reassign Dept / Assignee
                 </h4>
                 <select
                   aria-label="Reassign department"
                   value={reassignDeptId}
                   onChange={(e) => setReassignDeptId(e.target.value)}
-                  className="w-full text-xs border border-slate-300 rounded-lg px-2.5 py-1.5 bg-white"
+                  className="w-full text-xs font-mono border border-[#dfe3dc] px-2.5 py-1.5 bg-white text-[#0d2429] focus:outline-none focus:border-[#28645b]"
                 >
                   {departmentOptions.map((d) => (
                     <option key={d.department_id} value={d.department_id}>
@@ -2202,30 +2443,30 @@ export default function OfficerQueue({
                   value={reassignAssignee}
                   onChange={(e) => setReassignAssignee(e.target.value)}
                   placeholder="Assignee officer / unit role"
-                  className="w-full text-xs border border-slate-300 rounded-lg px-2.5 py-1.5 bg-white"
+                  className="w-full text-xs font-mono border border-[#dfe3dc] px-2.5 py-1.5 bg-white text-[#0d2429] placeholder-[#647478]/60 focus:outline-none focus:border-[#28645b]"
                 />
                 <button
                   type="submit"
                   disabled={reassigning}
-                  className="w-full py-1.5 rounded-lg bg-slate-800 hover:bg-slate-900 text-white text-xs font-semibold disabled:opacity-50"
+                  className="w-full btn-pill btn-ghost py-1.5 font-mono text-xs disabled:opacity-40"
                 >
-                  {reassigning ? "Reassigning..." : "Save Reassignment"}
+                  {reassigning ? "REASSIGNING..." : "SAVE REASSIGNMENT"}
                 </button>
               </form>
 
               <form
                 onSubmit={handleDispatchWorkOrder}
-                className="space-y-2 p-3.5 rounded-xl bg-amber-50/60 border border-amber-200"
+                className="space-y-2.5 p-3.5 bg-[#f7f6f1] border border-[#dfe3dc]"
               >
-                <h4 className="text-xs font-bold uppercase tracking-wider text-amber-900 flex items-center gap-1.5">
-                  <ClipboardList className="w-3.5 h-3.5 text-amber-700" />
+                <h4 className="font-mono text-xs uppercase tracking-wider text-[#0d2429] flex items-center gap-1.5">
+                  <ClipboardList className="w-3.5 h-3.5 text-[#28645b]" />
                   Dispatch Field Work-Order
                 </h4>
                 <select
                   aria-label="Work order priority"
                   value={workOrderPriority}
                   onChange={(e) => setWorkOrderPriority(e.target.value)}
-                  className="w-full text-xs border border-amber-200 rounded-lg px-2.5 py-1.5 bg-white"
+                  className="w-full text-xs font-mono border border-[#dfe3dc] px-2.5 py-1.5 bg-white text-[#0d2429] focus:outline-none focus:border-[#28645b]"
                 >
                   <option value="CRITICAL">CRITICAL Priority</option>
                   <option value="HIGH">HIGH Priority</option>
@@ -2237,7 +2478,7 @@ export default function OfficerQueue({
                   value={workOrderInstructions}
                   onChange={(e) => setWorkOrderInstructions(e.target.value)}
                   placeholder="Field crew action instructions..."
-                  className="w-full text-xs border border-amber-200 rounded-lg px-2.5 py-1.5 bg-white"
+                  className="w-full text-xs font-mono border border-[#dfe3dc] px-2.5 py-1.5 bg-white text-[#0d2429] placeholder-[#647478]/60 focus:outline-none focus:border-[#28645b]"
                 />
                 <button
                   type="submit"
@@ -2245,19 +2486,19 @@ export default function OfficerQueue({
                     dispatchingWorkOrder ||
                     workOrderInstructions.trim().length < 3
                   }
-                  className="w-full py-1.5 rounded-lg bg-amber-600 hover:bg-amber-700 text-white text-xs font-semibold disabled:opacity-50"
+                  className="w-full btn-pill btn-dark py-1.5 font-mono text-xs disabled:opacity-40"
                 >
                   {dispatchingWorkOrder
-                    ? "Dispatching..."
-                    : "Dispatch Work Order"}
+                    ? "DISPATCHING..."
+                    : "DISPATCH WORK ORDER"}
                 </button>
               </form>
             </div>
 
             {/* Extension 07: Unified Audit, Policy, Transfer & Escalation Timeline */}
-            <section className="space-y-2 p-4 rounded-xl bg-slate-50 border border-slate-200">
-              <h4 className="text-xs font-bold uppercase tracking-wider text-slate-700 flex items-center gap-1.5">
-                <History className="w-4 h-4 text-indigo-600" />
+            <section className="space-y-2.5 p-4 bg-[#f7f6f1] border border-[#dfe3dc]">
+              <h4 className="font-mono text-xs uppercase tracking-wider text-[#0d2429] flex items-center gap-1.5">
+                <History className="w-4 h-4 text-[#28645b]" />
                 Unified Ticket Timeline ({selectedTicket.ticket_id})
               </h4>
               {drawerTimeline?.audit_timeline?.length > 0 ? (
@@ -2265,20 +2506,20 @@ export default function OfficerQueue({
                   {drawerTimeline.audit_timeline.map((ev) => (
                     <div
                       key={ev.id}
-                      className="p-2 rounded-lg bg-white border border-slate-200 space-y-0.5"
+                      className="p-2.5 bg-white border border-[#dfe3dc] space-y-0.5"
                     >
-                      <div className="flex items-center justify-between text-[10px]">
-                        <span className="font-bold text-indigo-700">{ev.action_type}</span>
-                        <span className="text-slate-400">
+                      <div className="flex items-center justify-between font-mono text-[10px]">
+                        <span className="text-[#28645b]">{ev.action_type}</span>
+                        <span className="text-[#647478]">
                           {ev.actor} • {String(ev.timestamp || "").slice(0, 19).replace("T", " ")}
                         </span>
                       </div>
-                      <p className="text-[11px] text-slate-700">{ev.reasoning}</p>
+                      <p className="text-[11px] text-[#0d2429]">{ev.reasoning}</p>
                     </div>
                   ))}
                 </div>
               ) : (
-                <p className="text-xs text-slate-500">No timeline events recorded yet.</p>
+                <p className="font-mono text-xs text-[#647478]">No timeline events recorded yet.</p>
               )}
             </section>
           </div>
@@ -2288,17 +2529,31 @@ export default function OfficerQueue({
   );
 }
 
-function KpiCard({ title, value, icon, accent }) {
+function KpiCard({ title, value, unit, icon, sub }) {
   return (
-    <div
-      className={`bg-white rounded-2xl border border-slate-200 border-l-4 ${accent} p-4 shadow-sm flex items-center justify-between`}
-    >
-      <div>
-        <div className="text-xs font-medium text-slate-500">{title}</div>
-        <div className="text-2xl font-bold text-slate-900 mt-1">{value}</div>
+    <div className="card-paper p-5 flex flex-col justify-between gap-4">
+      <div className="flex items-center justify-between">
+        <span className="text-[11px] font-extrabold uppercase tracking-wider text-[#647478]">
+          {title}
+        </span>
+        <div className="p-2 rounded-xl border border-[#dfe3dc] bg-[#f7f6f1]">
+          {icon}
+        </div>
       </div>
-      <div className="p-2.5 rounded-xl bg-slate-50 border border-slate-100">
-        {icon}
+      <div>
+        <div className="flex items-baseline gap-1.5">
+          <span className="text-[38px] font-bold leading-none tracking-[-0.04em] text-[#0d2429]">
+            {value}
+          </span>
+          {unit && (
+            <span className="font-mono text-xs text-[#647478] uppercase">
+              {unit}
+            </span>
+          )}
+        </div>
+        {sub && (
+          <div className="text-[11px] text-[#647478] mt-1">{sub}</div>
+        )}
       </div>
     </div>
   );

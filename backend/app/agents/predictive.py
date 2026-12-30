@@ -196,7 +196,7 @@ def get_supervisor_bottlenecks(db: Session) -> list[dict[str, Any]]:
     """Surface department-level SLA and review backlog bottleneck insights to supervisors."""
     open_tickets = (
         db.query(Grievance)
-        .filter(~Grievance.status.in_(["Resolved", "Closed", "AUTO_RESOLVED", "CLOSED"]))
+        .filter(~Grievance.status.in_(["Resolved", "Closed", "Not Approved", "Rejected", "AUTO_RESOLVED", "CLOSED"]))
         .all()
     )
     dept_map = {d.department_id: d.department_name for d in db.query(Department).all()}

@@ -72,10 +72,11 @@ export const api = {
       method: "POST",
       body: JSON.stringify(payload),
     }),
-  demoLogin: (role) =>
+  demoOfficers: () => request("/api/auth/demo-officers"),
+  demoLogin: (role, departmentId = null) =>
     request("/api/auth/demo", {
       method: "POST",
-      body: JSON.stringify({ role }),
+      body: JSON.stringify({ role, department_id: departmentId }),
     }),
   intakeDraft: (payload) =>
     request("/api/intake/draft", {
@@ -99,6 +100,13 @@ export const api = {
     }),
   submitFollowupAnswers: (ticketId, payload) =>
     request(`/api/grievances/${encodeURIComponent(ticketId)}/answers`, {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  ticketChatHistory: (ticketId) =>
+    request(`/api/grievances/${encodeURIComponent(ticketId)}/chat`),
+  sendTicketChat: (ticketId, payload) =>
+    request(`/api/grievances/${encodeURIComponent(ticketId)}/chat`, {
       method: "POST",
       body: JSON.stringify(payload),
     }),
@@ -187,10 +195,11 @@ export const api = {
       body: JSON.stringify(payload),
     }),
   // Extension 05: Draft Persistence & Scheduler Tick
-  saveDraft: (payload) =>
+  saveDraft: (payload, options = {}) =>
     request("/api/drafts", {
       method: "POST",
       body: JSON.stringify(payload),
+      ...options,
     }),
   listDrafts: (userEmail = "") =>
     request(

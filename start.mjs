@@ -1,14 +1,30 @@
 import { spawn, execSync } from "node:child_process";
+import fs from "node:fs";
+import path from "node:path";
 
 const isWin = process.platform === "win32";
 const BACKEND_HEALTH_URL = "http://127.0.0.1:8000/api/health";
 
+function resolvePythonExecutable() {
+  const candidates = isWin
+    ? [
+        path.join("backend", ".venv", "Scripts", "python.exe"),
+        path.join(".venv", "Scripts", "python.exe"),
+      ]
+    : [
+        path.join("backend", ".venv", "bin", "python"),
+        path.join(".venv", "bin", "python"),
+      ];
+  return candidates.find((p) => fs.existsSync(p)) || "python";
+}
+
 let frontend = null;
 let exiting = false;
+const pythonExe = resolvePythonExecutable();
 
-console.log("[saahayak] Starting FastAPI backend on http://127.0.0.1:8000 ...");
+console.log(`[saahayak] Starting FastAPI backend (${pythonExe}) on http://127.0.0.1:8000 ...`);
 const backend = spawn(
-  "python",
+  pythonExe,
   [
     "-m",
     "uvicorn",
@@ -55,7 +71,7 @@ backend.on("exit", (code) => {
   }
 });
 
-async function waitForBackend(timeoutMs = 45000) {
+async function waitForBackend(timeoutMs = 60000) {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline && !exiting) {
     try {

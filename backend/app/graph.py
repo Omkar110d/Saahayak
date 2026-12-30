@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import time
 import uuid
 from contextlib import contextmanager
@@ -25,7 +26,7 @@ from app.agents import (
 )
 from app.agents.memory_rag import encode_text
 from app.clock import get_effective_now
-from app.database import BASE_DIR, AgentTrace, AuditLog, CategoryMaster, Grievance
+from app.database import BASE_DIR, AgentTrace, AuditLog, CategoryMaster, Department, Grievance
 from app.policy_manager import (
     get_active_field_defs,
     resolve_effective_policy,
@@ -275,43 +276,159 @@ def run_intake_agent(
     }
 
 
-def _maybe_build_multi_team_tasks(text: str, category_id: str | None) -> list[dict[str, Any]]:
-    """Create coordinated multi-department task DAGs when complaint impacts multiple assets."""
-    lowered = (text or "").lower()
-    has_pipe_leak = any(w in lowered for w in ("pipe", "pipeline", "water", "leak", "burst", "पाईप", "पाणी", "पाइप"))
-    has_road_damage = any(w in lowered for w in ("road", "pothole", "asphalt", "surface", "रस्ता", "सड़क", "गड्ढ"))
-    has_light_damage = any(w in lowered for w in ("streetlight", "street light", "light", "pole", "lamp", "wire", "दिवा", "बिजली", "लाइट"))
+def _resolve_domain_dept_id(
+    db: Session,
+    *,
+    category_id: str,
+    taluka: str | None,
+    version_id: str | None,
+    preferred_dept_ids: set[str],
+    primary_dept_id: str | None,
+    fallback_dept_id: str,
+) -> str:
+    """Resolve the active department_id for a domain respecting V1-V4 local policy overrides."""
+    if primary_dept_id and primary_dept_id in preferred_dept_ids:
+        return primary_dept_id
+    eff = resolve_effective_policy(db, category_id=category_id, taluka=taluka, version_id=version_id)
+    return str(eff.get("department_id") or fallback_dept_id).strip()
 
-    if has_pipe_leak and (has_road_damage or has_light_damage):
-        tasks: list[dict[str, Any]] = [
-            {
-                "key": "pipe_repair",
-                "title": "Water Supply: Repair burst pipe and stop leakage",
-                "owner_department_id": "D002",
-                "deadline_hours": 24,
-            }
-        ]
-        if has_light_damage:
-            tasks.append(
+
+def maybe_link_multi_department_tasks(
+    db: Session,
+    ticket: Grievance,
+    *,
+    actor: str = "AI Workflow Coordinator",
+) -> list[Any]:
+    """Build and link policy-aware multi-department tasks when a complaint impacts multiple infrastructure teams."""
+    existing = db.query(CategoryMaster).first()  # keep import usage clean
+    _ = existing
+    from app.database import GrievanceTask
+
+    if db.query(GrievanceTask.task_id).filter(GrievanceTask.ticket_id == ticket.ticket_id).first() is not None:
+        return []
+
+    lowered = f"{ticket.raw_input or ''} {ticket.description or ''}".lower()
+    active_depts = {d.department_id: d for d in db.query(Department).all()}
+    taluka = ticket.taluka
+    ver = ticket.policy_version
+    primary_dept = ticket.department_id
+
+    has_water = bool(
+        re.search(
+            r"\b(burst pipe|burst water|water pipe|water line|water leak|water main|drinking water|water supply|pipeline|leak)\b",
+            lowered,
+        )
+        or any(w in lowered for w in ("पाईप", "पाणी", "पाइप"))
+    )
+    has_sanitation = bool(
+        re.search(
+            r"\b(sewer|sewage|overflowing drain|blocked drain|drainage|garbage dump|sanitation waste)\b",
+            lowered,
+        )
+    )
+    has_light = bool(
+        re.search(
+            r"\b(streetlight|street light|electric|electricity|power line|live wire|transformer|power pole|lamp|wire)\b",
+            lowered,
+        )
+        or any(w in lowered for w in ("दिवा", "बिजली", "लाइट"))
+    )
+    has_road = bool(
+        re.search(
+            r"\b(road|pothole|pavement|footpath|asphalt|culvert|highway)\b",
+            lowered,
+        )
+        or any(w in lowered for w in ("रस्ता", "सड़क", "गड्ढ"))
+    )
+
+    domain_depts: list[tuple[str, str]] = []
+    if has_water:
+        wid = _resolve_domain_dept_id(
+            db,
+            category_id="C003",
+            taluka=taluka,
+            version_id=ver,
+            preferred_dept_ids={"D002", "D022"},
+            primary_dept_id=primary_dept,
+            fallback_dept_id="D002",
+        )
+        if wid in active_depts:
+            domain_depts.append(("water", wid))
+    if has_sanitation:
+        sid = _resolve_domain_dept_id(
+            db,
+            category_id="C008",
+            taluka=taluka,
+            version_id=ver,
+            preferred_dept_ids={"D003", "D023"},
+            primary_dept_id=primary_dept,
+            fallback_dept_id="D003",
+        )
+        if sid in active_depts:
+            domain_depts.append(("sanitation", sid))
+    if has_light:
+        eid = _resolve_domain_dept_id(
+            db,
+            category_id="C009",
+            taluka=taluka,
+            version_id=ver,
+            preferred_dept_ids={"D005"},
+            primary_dept_id=primary_dept,
+            fallback_dept_id="D005",
+        )
+        if eid in active_depts:
+            domain_depts.append(("electricity", eid))
+    if has_road:
+        rid = _resolve_domain_dept_id(
+            db,
+            category_id="C001",
+            taluka=taluka,
+            version_id=ver,
+            preferred_dept_ids={"D001", "D021"},
+            primary_dept_id=primary_dept,
+            fallback_dept_id="D001",
+        )
+        if rid in active_depts:
+            domain_depts.append(("road", rid))
+
+    seen_ids = {d for _, d in domain_depts}
+    if len(seen_ids) < 2:
+        return []
+
+    if primary_dept and primary_dept in active_depts and primary_dept not in seen_ids:
+        domain_depts.insert(0, ("primary", primary_dept))
+
+    upstream_key = next((k for k, d in domain_depts if d in {"D002", "D022", "D003", "D023"}), None)
+    tasks_spec: list[dict[str, Any]] = []
+    emitted_depts: set[str] = set()
+    for key, dept_id in domain_depts:
+        if dept_id in emitted_depts:
+            continue
+        emitted_depts.add(dept_id)
+        dept_obj = active_depts.get(dept_id)
+        dept_label = dept_obj.department_name if dept_obj else dept_id
+        if key == "road" and upstream_key and upstream_key != key:
+            tasks_spec.append(
                 {
-                    "key": "light_inspect",
-                    "title": "Electricity: Inspect damaged streetlight wiring (parallel)",
-                    "owner_department_id": "D005",
-                    "deadline_hours": 24,
-                }
-            )
-        if has_road_damage:
-            tasks.append(
-                {
-                    "key": "road_repair",
-                    "title": "Public Works: Repair road surface (blocked until pipe fixed)",
-                    "owner_department_id": "D001",
-                    "depends_on_key": "pipe_repair",
+                    "key": key,
+                    "title": f"{dept_label}: Surface & road restoration (waits for utility fix)",
+                    "owner_department_id": dept_id,
+                    "depends_on_key": upstream_key,
                     "deadline_hours": 72,
                 }
             )
-        return tasks
-    return []
+        else:
+            tasks_spec.append(
+                {
+                    "key": key,
+                    "title": f"{dept_label}: Field inspection & repair for {ticket.location or ticket.taluka or 'site'}",
+                    "owner_department_id": dept_id,
+                    "deadline_hours": 24,
+                }
+            )
+    if len(tasks_spec) < 2:
+        return []
+    return create_linked_tasks(db, ticket=ticket, tasks_spec=tasks_spec, actor=actor)
 
 
 @_safe_observe(name="grievance_agentic_pipeline", as_type="agent")
@@ -481,10 +598,6 @@ def run_grievance_pipeline(
     if image_base64:
         register_photo_fingerprint(db, ticket_id=ticket_id, role="before", image_base64=image_base64)
 
-    auto_tasks = _maybe_build_multi_team_tasks(f"{raw_input} {description}", category_id)
-    if auto_tasks:
-        create_linked_tasks(db, ticket=grievance, tasks_spec=auto_tasks, actor="AI Workflow Coordinator")
-
     for step_name, agent_name, input_data, output_data, duration_ms in buffered_spans:
         _record_span(
             db,
@@ -524,6 +637,7 @@ def run_grievance_pipeline(
         output_data=action_result,
         duration_ms=t5["ms"],
     )
+    maybe_link_multi_department_tasks(db, grievance, actor="AI Workflow Coordinator")
     db.commit()
 
     return {

@@ -19,6 +19,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
+from sqlalchemy import or_
 from sqlalchemy.orm import Session
 
 BACKEND_DIR = Path(__file__).resolve().parent.parent
@@ -35,6 +36,7 @@ from app.agents.intake import (  # noqa: E402
     IMAGE_REQUIRED_CATEGORIES,
     TALUKA_LIST,
     category_requires_image,
+    reply_to_ticket_followup,
     synthesize_speech_base64,
     verify_grievance_image,
 )
@@ -102,6 +104,7 @@ async def lifespan(_app: FastAPI):
 
             seed_sqlite()
         ensure_initial_policy_version(db)
+        _ensure_demo_officers(db, verify_passwords=True)
     yield
 
 
@@ -176,6 +179,7 @@ class GrievanceConfirmRequest(BaseModel):
     category_id: str
     description: str
     location: str = ""
+    landmark: str = ""
     taluka: str = ""
     urgency: str = "MEDIUM"
     sentiment: str = "CONCERNED"
@@ -191,6 +195,18 @@ class GrievanceConfirmRequest(BaseModel):
 
 class FollowUpAnswersRequest(BaseModel):
     answers_json: dict[str, Any] | str
+
+
+class TicketChatRequest(BaseModel):
+    message: str = ""
+    language: str = "en"
+    audio_base64: str | None = None
+    audio_mime_type: str | None = None
+    image_base64: str | None = None
+    image_mime_type: str | None = None
+    attachments: list[AttachmentMeta] = Field(default_factory=list)
+    voice_reply: bool = False
+    history: list[dict[str, Any]] = Field(default_factory=list)
 
 
 class PolicyActivateRequest(BaseModel):
@@ -290,6 +306,7 @@ class LoginRequest(BaseModel):
 
 class DemoAuthRequest(BaseModel):
     role: str = Field(default="citizen")
+    department_id: str | None = None
 
 
 class DisputeRequest(BaseModel):
@@ -385,6 +402,20 @@ def _sanitize_trace_value(value: Any) -> Any:
     return value
 
 
+def _derive_approval_state(g: Grievance) -> tuple[str, str]:
+    """Compute clear human/policy approval state for Main Officer & department queues."""
+    st = str(g.status or "").strip().lower()
+    if st in {"not approved", "rejected", "declined"}:
+        return "NOT_APPROVED", "Not Approved"
+    if st in {"human review required", "disputed_reopened"} or bool(g.human_intervention_required):
+        return "PENDING_APPROVAL", "Pending Approval"
+    if st in {"approved", "resolved", "closed", "auto_resolved"}:
+        return "APPROVED", "Approved"
+    if bool(g.review_required):
+        return "PENDING_APPROVAL", "Pending Approval"
+    return "APPROVED", "Approved (In Progress)"
+
+
 def _serialize_grievance(
     g: Grievance,
     cat_map: dict[str, CategoryMaster],
@@ -458,6 +489,8 @@ def _serialize_grievance(
         "sentiment": g.sentiment,
         "confidence": g.confidence,
         "status": g.status,
+        "approval_status": _derive_approval_state(g)[0],
+        "approval_label": _derive_approval_state(g)[1],
         "sensitive": sensitive,
         "identity_hiding": identity_hiding,
         "sla_days": cat.sla_days if cat else None,
@@ -502,15 +535,209 @@ def _verify_password(password: str, stored_hash: str) -> bool:
     return hmac.compare_digest(candidate, expected_hex)
 
 
-def _serialize_user(user: User) -> dict[str, Any]:
+MAIN_OFFICER_EMAIL = "tsgomkar19@gmail.com"
+DEMO_OFFICER_PASSWORD = "demo1234"
+
+
+def _is_main_officer_email(email: str | None) -> bool:
+    return (email or "").strip().lower() == MAIN_OFFICER_EMAIL
+
+
+def _department_officer_presets(db: Session, *, include_inactive: bool = False) -> list[dict[str, Any]]:
+    """Build department officer demo logins from department_directory (contact_email_demo)."""
+    presets: list[dict[str, Any]] = [
+        {
+            "email": "demo-officer@saahayak.local",
+            "name": "District Grievance Coordinator",
+            "department_id": None,
+            "department_label": "All Departments (District Oversight)",
+            "taluka": "Nanded",
+        }
+    ]
+    q = db.query(Department).order_by(Department.department_id)
+    if not include_inactive:
+        q = q.filter(or_(Department.active_in_version.is_(True), Department.active_in_version.is_(None)))
+    seen_emails: set[str] = {presets[0]["email"]}
+    for d in q.all():
+        did = str(d.department_id or "").strip()
+        if not did:
+            continue
+        raw_email = (d.contact_email_demo or f"demo-{did.lower()}@example.invalid").strip().lower()
+        if raw_email in seen_emails:
+            raw_email = f"demo-{did.lower()}@example.invalid"
+        seen_emails.add(raw_email)
+        dept_label = str(d.department_name or did).strip()
+        base_name = dept_label[:-len(" Department")].strip() if dept_label.endswith(" Department") else dept_label
+        presets.append(
+            {
+                "email": raw_email,
+                "name": f"{base_name} Officer",
+                "department_id": did,
+                "department_label": dept_label,
+                "taluka": "Nanded",
+            }
+        )
+    return presets
+
+
+def _ensure_demo_officers(db: Session, *, verify_passwords: bool = False) -> None:
+    """Seed idempotent pre-provisioned officer logins from all departments in department_directory."""
+    presets = _department_officer_presets(db, include_inactive=True)
+    officer_rows = db.query(User).filter(User.role == "officer").all()
+    by_email = {str(u.email or "").strip().lower(): u for u in officer_rows}
+    pw_hash_cache: str | None = None
+
+    def get_pw_hash() -> str:
+        nonlocal pw_hash_cache
+        if pw_hash_cache is None:
+            pw_hash_cache = _hash_password(DEMO_OFFICER_PASSWORD)
+        return pw_hash_cache
+
+    changed = False
+    for preset in presets:
+        dept_id = preset["department_id"]
+        email = preset["email"]
+        user = by_email.get(email)
+        if user is None:
+            user = db.query(User).filter(User.email == email).first()
+            if user is not None:
+                by_email[email] = user
+        if user is None and dept_id:
+            legacy = next(
+                (
+                    u
+                    for u in officer_rows
+                    if u.department_id == dept_id
+                    and str(u.email or "").endswith("@saahayak.local")
+                    and u.email != "demo-officer@saahayak.local"
+                    and not _is_main_officer_email(u.email)
+                ),
+                None,
+            )
+            if legacy is not None:
+                legacy.email = email
+                legacy.name = preset["name"]
+                legacy.contact = email
+                legacy.password_hash = get_pw_hash()
+                by_email[email] = legacy
+                user = legacy
+                changed = True
+        if user is None:
+            new_user = User(
+                name=preset["name"],
+                email=email,
+                contact=email if dept_id else "demo-grievance@example.invalid",
+                password_hash=get_pw_hash(),
+                role="officer",
+                department_id=dept_id,
+                taluka=preset["taluka"],
+            )
+            db.add(new_user)
+            by_email[email] = new_user
+            changed = True
+        elif user.role == "officer":
+            if user.department_id != dept_id:
+                user.department_id = dept_id
+                changed = True
+            if user.name != preset["name"] and not _is_main_officer_email(email):
+                user.name = preset["name"]
+                changed = True
+            if (
+                verify_passwords
+                and not _is_main_officer_email(email)
+                and not _verify_password(DEMO_OFFICER_PASSWORD, user.password_hash)
+            ):
+                user.password_hash = get_pw_hash()
+                changed = True
+
+    main_user = by_email.get(MAIN_OFFICER_EMAIL) or db.query(User).filter(User.email == MAIN_OFFICER_EMAIL).first()
+    if main_user is not None and (main_user.role != "officer" or main_user.department_id is not None):
+        main_user.role = "officer"
+        main_user.department_id = None
+        changed = True
+    if changed:
+        db.commit()
+
+
+def _serialize_user(user: User, db: Session | None = None) -> dict[str, Any]:
+    is_main = user.role == "officer" and _is_main_officer_email(user.email)
+    dept_id = None if is_main else getattr(user, "department_id", None)
+    dept_name = "All Departments (Main Officer)" if is_main else None
+    if dept_id and db is not None:
+        d = db.query(Department).filter(Department.department_id == dept_id).first()
+        dept_name = d.department_name if d else dept_id
     return {
         "id": user.id,
         "name": user.name,
         "email": user.email,
         "contact": user.contact,
         "role": user.role,
+        "department_id": dept_id,
+        "department_name": dept_name,
+        "is_main_officer": is_main,
         "taluka": user.taluka,
     }
+
+
+def _get_officer_dept_scope(claims: dict[str, Any] | None) -> str | None:
+    """Return assigned department_id if claims represent a department-scoped officer; None means District/Main Oversight."""
+    if not claims or claims.get("role") != "officer":
+        return None
+    if _is_main_officer_email(claims.get("email")):
+        return None
+    dept_id = str(claims.get("department_id") or "").strip()
+    if not dept_id or dept_id.upper() in {"ALL", "NONE"}:
+        return None
+    return dept_id
+
+
+def _get_dept_visible_ticket_ids(db: Session, dept_id: str) -> set[str]:
+    direct = {
+        r[0]
+        for r in db.query(Grievance.ticket_id).filter(Grievance.department_id == dept_id).all()
+    }
+    via_tasks = {
+        r[0]
+        for r in db.query(GrievanceTask.ticket_id)
+        .filter(GrievanceTask.owner_department_id == dept_id)
+        .all()
+    }
+    return direct | via_tasks
+
+
+def _require_ticket_dept_scope(
+    claims: dict[str, Any] | None, db: Session, grievance: Grievance
+) -> str | None:
+    """Ensure a department-scoped officer only acts on grievances involving their department."""
+    officer_dept = _get_officer_dept_scope(claims)
+    if not officer_dept:
+        return None
+    if grievance.department_id == officer_dept:
+        return officer_dept
+    has_task = (
+        db.query(GrievanceTask.task_id)
+        .filter(
+            GrievanceTask.ticket_id == grievance.ticket_id,
+            GrievanceTask.owner_department_id == officer_dept,
+        )
+        .first()
+    )
+    if not has_task:
+        raise HTTPException(
+            status_code=403,
+            detail=(
+                f"Access denied: ticket {grievance.ticket_id} is routed to {grievance.department_id} "
+                f"with no task assigned to your department ({officer_dept})."
+            ),
+        )
+    return officer_dept
+
+
+def _auto_link_multi_department_tasks(db: Session, ticket: Grievance) -> list[GrievanceTask]:
+    """Delegate compound multi-department task generation to policy-aware graph coordinator."""
+    from app.graph import maybe_link_multi_department_tasks
+
+    return maybe_link_multi_department_tasks(db, ticket, actor="MULTI_DEPT_ROUTER")
 
 
 def _get_auth_claims(
@@ -555,58 +782,155 @@ def _require_officer_claims(
 
 @app.post("/api/auth/signup")
 def signup_user(payload: SignupRequest, db: Session = Depends(get_db)) -> dict[str, Any]:
+    requested_role = str(payload.role or "citizen").strip().lower()
+    if requested_role == "officer":
+        raise HTTPException(
+            status_code=403,
+            detail="Officer accounts cannot be self-registered. Please sign in with department credentials.",
+        )
     email = payload.email.strip().lower()
     existing = db.query(User).filter(User.email == email).first()
     if existing:
         raise HTTPException(status_code=409, detail="An account with this email already exists.")
-    role = payload.role if payload.role in {"citizen", "officer"} else "citizen"
     user = User(
         name=payload.name.strip(),
         email=email,
         contact=(payload.contact or "").strip() or None,
         password_hash=_hash_password(payload.password),
-        role=role,
+        role="citizen",
         taluka=(payload.taluka or "").strip() or None,
     )
     db.add(user)
     db.commit()
     db.refresh(user)
-    return {"user": _serialize_user(user), "token": create_auth_token(user, db=db)}
+    return {"user": _serialize_user(user, db), "token": create_auth_token(user, db=db)}
 
 
 @app.post("/api/auth/login")
 def login_user(payload: LoginRequest, db: Session = Depends(get_db)) -> dict[str, Any]:
     email = payload.email.strip().lower()
     user = db.query(User).filter(User.email == email).first()
+    if user is None and (email.endswith("@example.invalid") or email == "demo-officer@saahayak.local"):
+        _ensure_demo_officers(db)
+        user = db.query(User).filter(User.email == email).first()
     if user is None or not _verify_password(payload.password, user.password_hash):
         raise HTTPException(status_code=401, detail="Invalid email or password.")
+    if _is_main_officer_email(user.email) and (user.role != "officer" or user.department_id is not None):
+        user.role = "officer"
+        user.department_id = None
+        db.commit()
+        db.refresh(user)
     if payload.expected_role in {"citizen", "officer"} and user.role != payload.expected_role:
         target_portal = "Officer Command Portal" if user.role == "officer" else "Citizen Portal"
         raise HTTPException(
             status_code=403,
             detail=f"This account is registered as '{user.role}'. Please sign in through the {target_portal}.",
         )
-    return {"user": _serialize_user(user), "token": create_auth_token(user, db=db)}
+    return {"user": _serialize_user(user, db), "token": create_auth_token(user, db=db)}
+
+
+@app.get("/api/auth/demo-officers")
+def list_demo_officers(db: Session = Depends(get_db)) -> dict[str, Any]:
+    """List pre-provisioned department officer demo logins from department_directory plus ticket counts."""
+    _ensure_demo_officers(db)
+    presets = _department_officer_presets(db, include_inactive=False)
+    all_tickets = db.query(Grievance).all()
+    all_tasks = db.query(GrievanceTask).all()
+
+    task_depts_by_ticket: dict[str, set[str]] = {}
+    for tk in all_tasks:
+        task_depts_by_ticket.setdefault(tk.ticket_id, set()).add(tk.owner_department_id)
+
+    officers: list[dict[str, Any]] = []
+    for preset in presets:
+        did = preset["department_id"]
+        direct_cnt = 0
+        multi_cnt = 0
+        for g in all_tickets:
+            t_depts = task_depts_by_ticket.get(g.ticket_id, set())
+            involved = ({g.department_id} if g.department_id else set()) | t_depts
+            is_multi = len(involved) > 1
+            if did is None:
+                direct_cnt += 1
+                if is_multi:
+                    multi_cnt += 1
+            else:
+                if g.department_id == did:
+                    direct_cnt += 1
+                if did in involved and is_multi:
+                    multi_cnt += 1
+        visible_total = (
+            len(all_tickets)
+            if did is None
+            else sum(
+                1
+                for g in all_tickets
+                if g.department_id == did or did in task_depts_by_ticket.get(g.ticket_id, set())
+            )
+        )
+        officers.append(
+            {
+                "email": preset["email"],
+                "name": preset["name"],
+                "department_id": did,
+                "department_name": preset["department_label"],
+                "direct_count": direct_cnt,
+                "multi_dept_count": multi_cnt,
+                "total_visible_count": visible_total,
+                "demo_password": DEMO_OFFICER_PASSWORD,
+            }
+        )
+    return {"count": len(officers), "officers": officers}
 
 
 @app.post("/api/auth/demo")
 def demo_login(payload: DemoAuthRequest, db: Session = Depends(get_db)) -> dict[str, Any]:
     role = payload.role if payload.role in {"citizen", "officer"} else "citizen"
+    dept_req = str(payload.department_id or "").strip().upper()
+    if dept_req in {"", "ALL", "NONE"}:
+        dept_req = ""
+
+    if role == "officer":
+        _ensure_demo_officers(db)
+
+    if role == "officer" and dept_req:
+        presets = _department_officer_presets(db, include_inactive=True)
+        preset = next((x for x in presets if x["department_id"] == dept_req), None)
+        if preset is None:
+            raise HTTPException(status_code=404, detail=f"Department '{dept_req}' not found.")
+        email = preset["email"]
+        user = db.query(User).filter(User.email == email).first()
+        if user is None:
+            user = User(
+                name=preset["name"],
+                email=email,
+                contact=email,
+                password_hash=_hash_password(DEMO_OFFICER_PASSWORD),
+                role="officer",
+                department_id=dept_req,
+                taluka="Nanded",
+            )
+            db.add(user)
+            db.commit()
+            db.refresh(user)
+        return {"user": _serialize_user(user, db), "token": create_auth_token(user, db=db)}
+
     email = f"demo-{role}@saahayak.local"
     user = db.query(User).filter(User.email == email).first()
     if user is None:
         user = User(
-            name="Aarav Patil" if role == "citizen" else "District Duty Officer",
+            name="Aarav Patil" if role == "citizen" else "District Grievance Coordinator",
             email=email,
             contact="+91-9890011223" if role == "citizen" else "demo-grievance@example.invalid",
-            password_hash=_hash_password("demo1234"),
+            password_hash=_hash_password(DEMO_OFFICER_PASSWORD),
             role=role,
+            department_id=None,
             taluka="Ardhapur" if role == "citizen" else "Nanded",
         )
         db.add(user)
         db.commit()
         db.refresh(user)
-    return {"user": _serialize_user(user), "token": create_auth_token(user, db=db)}
+    return {"user": _serialize_user(user, db), "token": create_auth_token(user, db=db)}
 
 
 @app.get("/api/health")
@@ -810,6 +1134,14 @@ def confirm_grievance(
         or None
     )
 
+    clean_loc = (payload.location or "").strip()
+    clean_landmark = (payload.landmark or "").strip()
+    combined_location = clean_loc
+    if clean_landmark and clean_landmark.lower() not in clean_loc.lower():
+        combined_location = (
+            f"{clean_loc} (Landmark: {clean_landmark})" if clean_loc else clean_landmark
+        )
+
     result = run_grievance_pipeline(
         db=db,
         ticket_id=ticket_id,
@@ -818,7 +1150,7 @@ def confirm_grievance(
         raw_input=payload.raw_input,
         language=payload.language,
         description=payload.description,
-        location=payload.location,
+        location=combined_location,
         taluka=payload.taluka,
         category_id=payload.category_id,
         urgency=payload.urgency,
@@ -858,6 +1190,8 @@ def confirm_grievance(
             draft_row.status = "SUBMITTED"
             draft_row.updated_at = eff_now
 
+    _auto_link_multi_department_tasks(db, result["ticket"])
+
     db.commit()
     db.refresh(result["ticket"])
 
@@ -882,16 +1216,28 @@ def _enrich_serialized_tasks(db: Session, items: list[dict[str, Any]]) -> list[d
         return items
     ticket_ids = [i["ticket_id"] for i in items]
     all_tasks = db.query(GrievanceTask).filter(GrievanceTask.ticket_id.in_(ticket_ids)).all()
-    if not all_tasks:
-        for i in items:
-            i["tasks"] = []
-        return items
     dept_map = {d.department_id: d for d in db.query(Department).all()}
     grouped: dict[str, list[dict[str, Any]]] = {}
     for t in all_tasks:
         grouped.setdefault(t.ticket_id, []).append(serialize_task(t, dept_map))
     for i in items:
-        i["tasks"] = grouped.get(i["ticket_id"], [])
+        tlist = grouped.get(i["ticket_id"], [])
+        i["tasks"] = tlist
+        ordered_depts: list[str] = []
+        if i.get("department_id"):
+            ordered_depts.append(i["department_id"])
+        for t in tlist:
+            od = t.get("owner_department_id")
+            if od and od not in ordered_depts:
+                ordered_depts.append(od)
+        i["involved_departments"] = [
+            {
+                "department_id": did,
+                "department_name": dept_map[did].department_name if did in dept_map else did,
+            }
+            for did in ordered_depts
+        ]
+        i["is_multi_department"] = len(ordered_depts) > 1
     return items
 
 
@@ -907,7 +1253,7 @@ def list_grievances(
     claims: dict[str, Any] | None = Depends(_get_auth_claims),
     db: Session = Depends(get_db),
 ) -> dict[str, Any]:
-    """List tickets with verified role PII checks and strict redaction on identity_hiding cases."""
+    """List tickets with verified role PII checks, department isolation + multi-dept involvement, and identity redaction."""
     query = db.query(Grievance)
     if status:
         query = query.filter(Grievance.status == status)
@@ -916,7 +1262,26 @@ def list_grievances(
     if category_id:
         query = query.filter(Grievance.category_id == category_id)
     if department_id:
-        query = query.filter(Grievance.department_id == department_id)
+        dept_task_ids = {
+            r[0]
+            for r in db.query(GrievanceTask.ticket_id)
+            .filter(GrievanceTask.owner_department_id == department_id)
+            .all()
+        }
+        if dept_task_ids:
+            query = query.filter(
+                (Grievance.department_id == department_id)
+                | (Grievance.ticket_id.in_(dept_task_ids))
+            )
+        else:
+            query = query.filter(Grievance.department_id == department_id)
+
+    officer_dept = _get_officer_dept_scope(claims)
+    if officer_dept:
+        visible_ids = _get_dept_visible_ticket_ids(db, officer_dept)
+        if not visible_ids:
+            return {"count": 0, "grievances": [], "scoped_department_id": officer_dept}
+        query = query.filter(Grievance.ticket_id.in_(visible_ids))
 
     tickets = query.order_by(Grievance.created_at.desc()).all()
     cat_map = {c.category_id: c for c in db.query(CategoryMaster).all()}
@@ -946,7 +1311,11 @@ def list_grievances(
             )
         )
     _enrich_serialized_tasks(db, items)
-    return {"count": len(items), "grievances": items}
+    return {
+        "count": len(items),
+        "grievances": items,
+        "scoped_department_id": officer_dept,
+    }
 
 
 def _record_department_webhook_event(
@@ -1096,8 +1465,28 @@ def officer_action(
     grievance = db.query(Grievance).filter(Grievance.ticket_id == ticket_id).first()
     if grievance is None:
         raise HTTPException(status_code=404, detail=f"Ticket {ticket_id} not found")
+    _require_ticket_dept_scope(claims, db, grievance)
 
-    if payload.status in CLOSED_STATUSES:
+    req_status = str(payload.status or "").strip()
+    action_type = "HUMAN_OFFICER_UPDATE"
+    res_text = payload.resolution_text
+    if req_status.lower() in {"not approved", "rejected", "declined"}:
+        req_status = "Not Approved"
+        reason_note = (payload.resolution_text or payload.notes or "").strip()
+        if not reason_note or reason_note == "Reviewed by human officer.":
+            raise HTTPException(
+                status_code=400,
+                detail="Please enter an inspection reason/note before marking a complaint as Not Approved.",
+            )
+        res_text = reason_note
+        grievance.human_intervention_required = False
+        grievance.escalation_alert_sent = False
+        action_type = "HUMAN_OFFICER_NOT_APPROVED"
+    elif req_status.lower() == "approved":
+        req_status = "Approved"
+        grievance.human_intervention_required = False
+        action_type = "HUMAN_OFFICER_APPROVED"
+    elif req_status in CLOSED_STATUSES:
         incomplete = list_incomplete_tasks(db, ticket_id)
         if incomplete:
             raise HTTPException(
@@ -1128,11 +1517,11 @@ def officer_action(
     updated = record_status_transition(
         db=db,
         grievance=grievance,
-        new_status=payload.status,
+        new_status=req_status,
         actor="HUMAN_OFFICER",
         reasoning=f"{payload.officer_name}: {payload.notes}",
-        action_type="HUMAN_OFFICER_UPDATE",
-        resolution_text=payload.resolution_text,
+        action_type=action_type,
+        resolution_text=res_text,
         model="human-officer-console",
         confidence=1.0,
     )
@@ -1173,6 +1562,7 @@ def reassign_grievance(
     grievance = db.query(Grievance).filter(Grievance.ticket_id == ticket_id).first()
     if grievance is None:
         raise HTTPException(status_code=404, detail=f"Ticket {ticket_id} not found")
+    _require_ticket_dept_scope(claims, db, grievance)
 
     prev_dept = grievance.department_id
     prev_assignee = grievance.assignee
@@ -1224,6 +1614,7 @@ def dispatch_work_order(
     grievance = db.query(Grievance).filter(Grievance.ticket_id == payload.ticket_id).first()
     if grievance is None:
         raise HTTPException(status_code=404, detail=f"Ticket {payload.ticket_id} not found")
+    _require_ticket_dept_scope(claims, db, grievance)
 
     target_dept_id = payload.department_id or grievance.department_id
     dept = (
@@ -1413,27 +1804,57 @@ def list_agents(db: Session = Depends(get_db)) -> dict[str, Any]:
 def get_observability_traces(
     ticket_id: str | None = Query(default=None),
     limit: int = Query(default=100, ge=1, le=500),
+    claims: dict[str, Any] | None = Depends(_get_auth_claims),
     db: Session = Depends(get_db),
 ) -> dict[str, Any]:
-    """Return full agent-to-agent execution spans, audit logs, webhook receipts, and clusters."""
+    """Return agent-to-agent execution spans, audit logs, webhook receipts, and clusters (scoped by department if officer)."""
     trace_q = db.query(AgentTrace)
     audit_q = db.query(AuditLog)
     webhook_q = db.query(WebhookReceipt)
+
+    officer_dept = _get_officer_dept_scope(claims)
+    visible_ticket_ids: set[str] | None = None
+    visible_incident_ids: set[str] | None = None
+    if officer_dept:
+        visible_ticket_ids = _get_dept_visible_ticket_ids(db, officer_dept)
+        if visible_ticket_ids:
+            trace_q = trace_q.filter(AgentTrace.ticket_id.in_(visible_ticket_ids))
+            audit_q = audit_q.filter(AuditLog.ticket_id.in_(visible_ticket_ids))
+            webhook_q = webhook_q.filter(WebhookReceipt.ticket_id.in_(visible_ticket_ids))
+            visible_incident_ids = {
+                r[0]
+                for r in db.query(Grievance.incident_id)
+                .filter(
+                    Grievance.ticket_id.in_(visible_ticket_ids),
+                    Grievance.incident_id.isnot(None),
+                )
+                .all()
+            }
+        else:
+            visible_incident_ids = set()
 
     if ticket_id:
         trace_q = trace_q.filter(AgentTrace.ticket_id == ticket_id)
         audit_q = audit_q.filter(AuditLog.ticket_id == ticket_id)
         webhook_q = webhook_q.filter(WebhookReceipt.ticket_id == ticket_id)
 
-    traces = trace_q.order_by(AgentTrace.id.desc()).limit(limit).all()
-    audits = audit_q.order_by(AuditLog.id.desc()).limit(limit).all()
-    receipts = webhook_q.order_by(WebhookReceipt.id.desc()).limit(limit).all()
-    clusters = (
-        db.query(IncidentCluster)
-        .order_by(IncidentCluster.holistic_priority_score.desc())
-        .limit(limit)
-        .all()
-    )
+    if officer_dept and visible_ticket_ids == set():
+        traces, audits, receipts, clusters = [], [], [], []
+    else:
+        traces = trace_q.order_by(AgentTrace.id.desc()).limit(limit).all()
+        audits = audit_q.order_by(AuditLog.id.desc()).limit(limit).all()
+        receipts = webhook_q.order_by(WebhookReceipt.id.desc()).limit(limit).all()
+        cluster_q = db.query(IncidentCluster)
+        if visible_incident_ids is not None:
+            if visible_incident_ids:
+                cluster_q = cluster_q.filter(IncidentCluster.incident_id.in_(visible_incident_ids))
+            else:
+                cluster_q = cluster_q.filter(False)
+        clusters = (
+            cluster_q.order_by(IncidentCluster.holistic_priority_score.desc())
+            .limit(limit)
+            .all()
+        )
 
     def _safe_json(raw: str | None) -> Any:
         if not raw:
@@ -1442,6 +1863,29 @@ def get_observability_traces(
             return json.loads(raw)
         except json.JSONDecodeError:
             return raw
+
+    bottlenecks_raw = get_supervisor_bottlenecks(db)
+    hotspots_raw = detect_recurring_hotspots(db)
+    hotspot_analysis_raw = analyze_hotspots_and_root_causes(db)
+    if officer_dept:
+        bottlenecks_raw = [b for b in bottlenecks_raw if b.get("department_id") == officer_dept]
+        if visible_incident_ids is not None:
+            hotspots_raw = [h for h in hotspots_raw if h.get("incident_id") in visible_incident_ids]
+            hotspot_analysis_raw = {
+                **hotspot_analysis_raw,
+                "single_event_bursts": [
+                    b for b in hotspot_analysis_raw.get("single_event_bursts", [])
+                    if b.get("incident_id") in visible_incident_ids
+                ],
+                "recurring_root_causes": [
+                    rc for rc in hotspot_analysis_raw.get("recurring_root_causes", [])
+                    if any(
+                        (c.get("case_id") or c.get("ticket_id")) in (visible_ticket_ids or set())
+                        for c in (rc.get("cited_cases") or [])
+                    )
+                    or (rc.get("department_id") == officer_dept)
+                ],
+            }
 
     return {
         "traces": [
@@ -1496,12 +1940,13 @@ def get_observability_traces(
             }
             for c in clusters
         ],
-        "recurring_hotspots": _sanitize_trace_value(detect_recurring_hotspots(db)),
-        "bottlenecks": _sanitize_trace_value(get_supervisor_bottlenecks(db)),
-        "hotspot_analysis": _sanitize_trace_value(analyze_hotspots_and_root_causes(db)),
+        "recurring_hotspots": _sanitize_trace_value(hotspots_raw),
+        "bottlenecks": _sanitize_trace_value(bottlenecks_raw),
+        "hotspot_analysis": _sanitize_trace_value(hotspot_analysis_raw),
         "active_policy_version": get_active_policy_version(db),
         "clock": get_clock_status(db),
         "agents": _serialize_agent_catalog(db),
+        "scoped_department_id": officer_dept,
     }
 
 
@@ -1804,6 +2249,7 @@ def activate_live_policy(
                 "detail": res.get("error", {}).get("message") or "Policy validation failed.",
             },
         )
+    _ensure_demo_officers(db)
     return res
 
 
@@ -1889,6 +2335,209 @@ def submit_followup_answers(
     }
 
 
+def _load_ticket_chat_messages(db: Session, ticket_id: str) -> list[dict[str, Any]]:
+    rows = (
+        db.query(AuditLog)
+        .filter(
+            AuditLog.ticket_id == ticket_id,
+            AuditLog.action_type.in_(["CITIZEN_CHAT_FOLLOWUP", "CITIZEN_CHAT_REPLY"]),
+        )
+        .order_by(AuditLog.timestamp.asc(), AuditLog.id.asc())
+        .all()
+    )
+    out: list[dict[str, Any]] = []
+    for r in rows:
+        role = "user" if r.action_type == "CITIZEN_CHAT_FOLLOWUP" else "assistant"
+        model_str = str(r.model or "en")
+        lang = model_str.split("|")[-1] if "|" in model_str else model_str
+        if lang not in {"en", "mr", "hi"}:
+            lang = "en"
+        out.append(
+            {
+                "id": r.id,
+                "role": role,
+                "text": r.reasoning or "",
+                "language": lang,
+                "timestamp": r.timestamp.isoformat() if r.timestamp else None,
+            }
+        )
+    return out
+
+
+@app.get("/api/grievances/{ticket_id}/chat")
+def get_ticket_chat_history(
+    ticket_id: str,
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    """Return follow-up conversation messages scoped strictly to one grievance ticket."""
+    grievance = db.query(Grievance).filter(Grievance.ticket_id == ticket_id).first()
+    if grievance is None:
+        raise HTTPException(status_code=404, detail=f"Ticket {ticket_id} not found")
+    return {
+        "ticket_id": ticket_id,
+        "messages": _load_ticket_chat_messages(db, ticket_id),
+    }
+
+
+@app.post("/api/grievances/{ticket_id}/chat")
+def post_ticket_chat_message(
+    ticket_id: str,
+    payload: TicketChatRequest,
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    """Append a citizen follow-up message/attachment directly onto an existing ticket."""
+    grievance = db.query(Grievance).filter(Grievance.ticket_id == ticket_id).first()
+    if grievance is None:
+        raise HTTPException(status_code=404, detail=f"Ticket {ticket_id} not found")
+
+    if not (payload.message or "").strip() and not payload.audio_base64 and not payload.attachments and not payload.image_base64:
+        raise HTTPException(status_code=400, detail="Please provide a message, voice note, or attachment.")
+
+    now_eff = get_effective_now(db)
+    serialized = _serialize_single_grievance(db, grievance, include_pii=True)
+    updated_details: list[str] = []
+
+    try:
+        existing_atts = json.loads(grievance.attachments_json or "[]")
+        if not isinstance(existing_atts, list):
+            existing_atts = []
+    except Exception:
+        existing_atts = []
+
+    if payload.attachments:
+        existing_names = {str(a.get("name") or "") for a in existing_atts if isinstance(a, dict)}
+        for att in payload.attachments:
+            dumped = att.model_dump()
+            if dumped.get("name") not in existing_names:
+                existing_atts.append(dumped)
+                existing_names.add(str(dumped.get("name") or ""))
+        updated_details.append(f"attached {len(payload.attachments)} file(s)")
+
+    if payload.image_base64:
+        vr = verify_grievance_image(
+            db=db,
+            category_id=grievance.category_id or "C028",
+            description=grievance.description or grievance.raw_input or payload.message,
+            image_base64=payload.image_base64,
+            image_mime_type=payload.image_mime_type,
+        )
+        existing_atts.append(
+            {
+                "name": f"followup_photo_{now_eff.strftime('%H%M%S')}",
+                "type": "image/verification",
+                "size": 0,
+                "note": (
+                    f"{'ADVISORY MATCH' if vr['verified'] else 'ADVISORY FLAG (HUMAN REVIEW)'}: "
+                    f"{vr['detected_subject']} ({vr['confidence']:.0%})"
+                ),
+            }
+        )
+        updated_details.append("updated photo verification evidence")
+
+    if updated_details:
+        grievance.attachments_json = json.dumps(existing_atts, ensure_ascii=False)
+
+    ticket_context = {
+        "ticket_id": serialized["ticket_id"],
+        "status": serialized["status"],
+        "approval_label": serialized.get("approval_label"),
+        "category": serialized.get("category"),
+        "department_id": serialized.get("department_id"),
+        "department_name": serialized.get("department_name"),
+        "assignee": serialized.get("assignee"),
+        "escalation_level": serialized.get("escalation_level"),
+        "escalation_owner": serialized.get("escalation_owner"),
+        "level_deadline_at": serialized.get("level_deadline_at"),
+        "sla_deadline": serialized.get("sla_deadline"),
+        "location": grievance.location,
+        "taluka": grievance.taluka,
+        "description": grievance.description,
+        "missing_fields": serialized.get("missing_fields") or [],
+        "resolution_text": serialized.get("resolution_text"),
+    }
+
+    reply_res = reply_to_ticket_followup(
+        ticket_context=ticket_context,
+        message=payload.message,
+        preferred_lang=(payload.language or grievance.language or "en")[:2],
+        audio_base64=payload.audio_base64,
+        audio_mime_type=payload.audio_mime_type,
+        history=payload.history,
+        updated_details=updated_details or None,
+    )
+
+    if reply_res.get("security_flags"):
+        try:
+            existing_flags = json.loads(grievance.security_flags_json or "[]")
+            if not isinstance(existing_flags, list):
+                existing_flags = []
+        except Exception:
+            existing_flags = []
+        existing_flags.extend(reply_res["security_flags"])
+        grievance.security_flags_json = json.dumps(existing_flags, ensure_ascii=False)
+        db.add(
+            AuditLog(
+                ticket_id=ticket_id,
+                actor="SECURITY_GUARD",
+                model="prompt-injection-classifier",
+                confidence=1.0,
+                timestamp=now_eff,
+                reasoning="Untrusted instruction text neutralized in citizen follow-up chat on existing ticket.",
+                action_type="ADVERSARIAL_INPUT_GUARD",
+            )
+        )
+
+    grievance.last_citizen_reply_at = now_eff
+    grievance.citizen_reminder_sent_at = None
+
+    user_msg = reply_res["user_message"]
+    assistant_msg = reply_res["assistant_reply"]
+    lang = reply_res["language"]
+    used_model = reply_res["model_used"]
+
+    db.add(
+        AuditLog(
+            ticket_id=ticket_id,
+            actor="CITIZEN",
+            model=lang,
+            confidence=1.0,
+            timestamp=now_eff,
+            reasoning=user_msg,
+            action_type="CITIZEN_CHAT_FOLLOWUP",
+        )
+    )
+    db.add(
+        AuditLog(
+            ticket_id=ticket_id,
+            actor="SAAHAYAK_AI",
+            model=f"{used_model}|{lang}",
+            confidence=1.0,
+            timestamp=now_eff,
+            reasoning=assistant_msg,
+            action_type="CITIZEN_CHAT_REPLY",
+        )
+    )
+    db.commit()
+    db.refresh(grievance)
+
+    tts_res = (
+        synthesize_speech_base64(assistant_msg, lang)
+        if payload.voice_reply
+        else {"audio_base64": None, "mime_type": None}
+    )
+
+    return {
+        "ticket": _serialize_single_grievance(db, grievance, include_pii=True),
+        "user_message": user_msg,
+        "spoken_transcript": reply_res.get("spoken_transcript") or "",
+        "assistant_reply": assistant_msg,
+        "language": lang,
+        "messages": _load_ticket_chat_messages(db, ticket_id),
+        "reply_audio_base64": tts_res.get("audio_base64"),
+        "reply_audio_mime_type": tts_res.get("mime_type"),
+    }
+
+
 # ---------------------------------------------------------------------------
 # Extension 03: Multi-Department Tasks, Dependencies & Hand-Off Loop Guard
 # ---------------------------------------------------------------------------
@@ -1944,6 +2593,7 @@ def create_ticket_tasks(
     grievance = db.query(Grievance).filter(Grievance.ticket_id == ticket_id).first()
     if grievance is None:
         raise HTTPException(status_code=404, detail=f"Ticket {ticket_id} not found")
+    _require_ticket_dept_scope(claims, db, grievance)
 
     if payload.preset == "burst_pipe_multi_team":
         specs = [
@@ -1992,6 +2642,12 @@ def patch_task_status(
     if task is None:
         raise HTTPException(status_code=404, detail=f"Task {task_id} not found")
     _require_officer_claims(claims, db, action_label="update-task-status", ticket_id=task.ticket_id)
+    officer_dept = _get_officer_dept_scope(claims)
+    if officer_dept and task.owner_department_id != officer_dept:
+        raise HTTPException(
+            status_code=403,
+            detail=f"Task {task.task_id} belongs to department {task.owner_department_id}; your session ({officer_dept}) cannot alter it.",
+        )
     try:
         res = update_task_status(
             db, task=task, new_status=payload.status, notes=payload.notes, actor=payload.officer_name
@@ -2019,6 +2675,12 @@ def post_task_transfer(
     if task is None:
         raise HTTPException(status_code=404, detail=f"Task {task_id} not found")
     _require_officer_claims(claims, db, action_label="transfer-task", ticket_id=task.ticket_id)
+    officer_dept = _get_officer_dept_scope(claims)
+    if officer_dept and task.owner_department_id != officer_dept:
+        raise HTTPException(
+            status_code=403,
+            detail=f"Task {task.task_id} belongs to department {task.owner_department_id}; your session ({officer_dept}) cannot transfer it.",
+        )
     try:
         res = transfer_task_with_loop_guard(
             db,
@@ -2055,6 +2717,7 @@ def submit_repair_verification(
     grievance = db.query(Grievance).filter(Grievance.ticket_id == ticket_id).first()
     if grievance is None:
         raise HTTPException(status_code=404, detail=f"Ticket {ticket_id} not found")
+    _require_ticket_dept_scope(claims, db, grievance)
 
     if payload.after_image_base64 or payload.officer_note:
         incomplete = list_incomplete_tasks(db, ticket_id)

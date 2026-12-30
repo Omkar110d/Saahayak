@@ -17,7 +17,11 @@ from PIL import ExifTags, Image, ImageStat, UnidentifiedImageError
 from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 
-from app.agents.intake import GEMINI_FALLBACK_MODELS, _inspect_image_metadata
+from app.agents.intake import (
+    GEMINI_FALLBACK_MODELS,
+    _inspect_image_metadata,
+    analyze_pixel_forensics,
+)
 from app.clock import get_effective_now
 from app.database import Grievance, PhotoFingerprint
 
@@ -160,6 +164,7 @@ def analyze_photo_signals(img_bytes: bytes) -> dict[str, Any]:
         dhash = _compute_dhash(im)
         crop_hashes = _compute_crop_dhashes(im)
         meta_info = _inspect_image_metadata(im, img_bytes)
+        pixel_forensics = analyze_pixel_forensics(im, meta_info)
         exif_info = _extract_exif_time_gps(im)
 
     return {
@@ -171,6 +176,7 @@ def analyze_photo_signals(img_bytes: bytes) -> dict[str, Any]:
         "format": img_format,
         "stddev_max": max(stddev) if stddev else 0.0,
         "meta_info": meta_info,
+        "pixel_forensics": pixel_forensics,
         **exif_info,
     }
 
@@ -310,6 +316,13 @@ def verify_repair_evidence(
         suspicious.append(f"Metadata carries AI-generation tag ({after_sig['meta_info']['ai_marker']}).")
     if after_sig["meta_info"].get("stock_marker"):
         suspicious.append(f"Metadata carries stock agency tag ({after_sig['meta_info']['stock_marker']}).")
+    pf = after_sig.get("pixel_forensics") or {}
+    if pf.get("ai_grid_match") and pf.get("smooth_tile_ratio", 0) >= 0.45:
+        suspicious.append(
+            f"Matches AI generator grid ({after_sig['width']}x{after_sig['height']}) with no camera EXIF and smooth synthetic gradients."
+        )
+    elif after_sig["meta_info"].get("has_camera_optics"):
+        matched.append(f"Camera hardware EXIF optics present ({after_sig['meta_info'].get('camera')}).")
 
     # Check exact SHA-256 reuse & perceptual/crop reuse against prior PhotoFingerprints
     prior_fps = db.query(PhotoFingerprint).all()
@@ -401,6 +414,7 @@ def verify_repair_evidence(
                 f"Ticket ID: {ticket.ticket_id} | Category: {ticket.category_id} | Taluka: {ticket.taluka} | Location: {ticket.location}\n"
                 f"Original Complaint: {ticket.description or ticket.raw_input}\n"
                 f"Officer Claim Note: {officer_note or '(none)'}\n"
+                f"Pixel/Metadata Telemetry: camera={after_sig['meta_info'].get('camera')}, hf_noise={pf.get('hf_noise_median')}, smooth_ratio={pf.get('smooth_tile_ratio')}, ela_mean={pf.get('ela_mean')}, ai_grid={pf.get('ai_grid_match')}\n"
                 f"Automated Forensic Findings So Far: matched={matched}; suspicious={suspicious}; uncertain={uncertain}\n\n"
                 "Rules:\n"
                 "- Compare visual evidence objectively without assuming guilt when timestamps/EXIF are missing.\n"

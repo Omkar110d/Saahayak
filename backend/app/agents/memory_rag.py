@@ -3,48 +3,61 @@
 from __future__ import annotations
 
 import json
-from typing import Any
+import threading
+from typing import TYPE_CHECKING, Any
 
-import faiss
 import numpy as np
-from sentence_transformers import SentenceTransformer
 
 from app.agents.base import AgentSpec, BaseAgent
 from app.database import DATA_DIR
 
+if TYPE_CHECKING:
+    import faiss
+    from sentence_transformers import SentenceTransformer
+
 EMBEDDING_MODEL_NAME = "paraphrase-multilingual-MiniLM-L12-v2"
 
-_model: SentenceTransformer | None = None
-_faiss_index: faiss.Index | None = None
+_model: Any = None
+_faiss_index: Any = None
 _history_meta: list[dict[str, Any]] | None = None
+_model_lock = threading.Lock()
+_history_lock = threading.Lock()
 
 
-def _get_model() -> SentenceTransformer:
+def _get_model() -> "SentenceTransformer":
     global _model
     if _model is None:
-        try:
-            _model = SentenceTransformer(EMBEDDING_MODEL_NAME, local_files_only=True)
-        except Exception:
-            _model = SentenceTransformer(EMBEDDING_MODEL_NAME)
+        with _model_lock:
+            if _model is None:
+                from sentence_transformers import SentenceTransformer
+
+                try:
+                    _model = SentenceTransformer(EMBEDDING_MODEL_NAME, local_files_only=True)
+                except Exception:
+                    _model = SentenceTransformer(EMBEDDING_MODEL_NAME)
     return _model
 
 
-def _get_history_store() -> tuple[faiss.Index, list[dict[str, Any]]]:
+def _get_history_store() -> tuple["faiss.Index", list[dict[str, Any]]]:
     global _faiss_index, _history_meta
-    if _faiss_index is None:
-        index_path = DATA_DIR / "history.index"
-        if not index_path.exists():
-            raise FileNotFoundError(
-                f"FAISS index not found at {index_path}. Run backend/app/seed.py first."
-            )
-        _faiss_index = faiss.read_index(str(index_path))
-    if _history_meta is None:
-        meta_path = DATA_DIR / "history_meta.json"
-        if not meta_path.exists():
-            raise FileNotFoundError(
-                f"History metadata not found at {meta_path}. Run backend/app/seed.py first."
-            )
-        _history_meta = json.loads(meta_path.read_text(encoding="utf-8"))
+    if _faiss_index is None or _history_meta is None:
+        with _history_lock:
+            if _faiss_index is None:
+                import faiss
+
+                index_path = DATA_DIR / "history.index"
+                if not index_path.exists():
+                    raise FileNotFoundError(
+                        f"FAISS index not found at {index_path}. Run backend/app/seed.py first."
+                    )
+                _faiss_index = faiss.read_index(str(index_path))
+            if _history_meta is None:
+                meta_path = DATA_DIR / "history_meta.json"
+                if not meta_path.exists():
+                    raise FileNotFoundError(
+                        f"History metadata not found at {meta_path}. Run backend/app/seed.py first."
+                    )
+                _history_meta = json.loads(meta_path.read_text(encoding="utf-8"))
     return _faiss_index, _history_meta
 
 

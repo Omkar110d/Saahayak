@@ -75,12 +75,21 @@ def _get_hmac_secret(db: Session | None = None) -> bytes:
     return _FALLBACK_RUNTIME_SECRET.encode("utf-8")
 
 
+MAIN_OFFICER_EMAIL = "tsgomkar19@gmail.com"
+
+
 def create_auth_token(user: User, db: Session | None = None, ttl_seconds: int = 86400 * 7) -> str:
-    """Create a compact HMAC-SHA256 signed bearer token encoding user id, email, and role."""
+    """Create a compact HMAC-SHA256 signed bearer token encoding user id, email, role, and department scope."""
+    is_main_officer = (
+        str(user.role or "").strip().lower() == "officer"
+        and str(user.email or "").strip().lower() == MAIN_OFFICER_EMAIL
+    )
     payload = {
         "uid": int(user.id),
         "email": str(user.email),
         "role": str(user.role),
+        "department_id": None if is_main_officer else getattr(user, "department_id", None),
+        "is_main_officer": is_main_officer,
         "exp": int(time.time()) + int(ttl_seconds),
     }
     raw = json.dumps(payload, separators=(",", ":"), sort_keys=True).encode("utf-8")

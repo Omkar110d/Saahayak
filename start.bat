@@ -38,6 +38,8 @@ netstat -ano | findstr /C:":8000 " | findstr /I "LISTENING" >nul
 if %errorlevel% neq 0 (
     echo [1/2] Starting FastAPI Backend on Port 8000...
     start "Saahayak Backend" /D "%~dp0" cmd /k "%PYTHON_EXE% -m uvicorn app.main:app --app-dir backend --host 127.0.0.1 --port 8000"
+    echo [WAIT] Waiting for FastAPI Backend health check before starting Vite...
+    powershell -NoProfile -Command "$d=(Get-Date).AddSeconds(60); while((Get-Date)-lt $d){ try{ $r=Invoke-WebRequest -Uri 'http://127.0.0.1:8000/api/health' -UseBasicParsing -TimeoutSec 2 -ErrorAction Stop; if($r.StatusCode -eq 200){ exit 0 } }catch{}; Start-Sleep -Milliseconds 500 }; exit 0"
 ) else (
     echo [1/2] FastAPI Backend is already active on Port 8000.
 )

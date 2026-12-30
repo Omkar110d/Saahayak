@@ -10,7 +10,7 @@ import {
 import { API_BASE, api } from "./api";
 import AuthPage from "./components/AuthPage";
 import CitizenPortal from "./components/CitizenPortal";
-import LandingPage from "./components/LandingPage";
+import LandingPage, { BrandLogo, StatusChip } from "./components/LandingPage";
 import OfficerQueue from "./components/OfficerQueue";
 
 const AUTH_STORAGE_KEY = "saahayak_auth";
@@ -160,59 +160,63 @@ export default function App() {
   }
 
   return (
-    <div className="min-h-screen bg-slate-50 flex flex-col">
-      {/* Top Navigation Bar (Role-Isolated) */}
-      <header className="sticky top-0 z-40 bg-white border-b border-slate-200 shadow-xs">
-        <div className="max-w-7xl mx-auto px-4 sm:px-6 py-2.5 flex flex-wrap items-center justify-between gap-3">
+    <div className="min-h-screen bg-[#f7f6f1] text-[#0d2429] flex flex-col">
+      {/* Top Navigation Bar */}
+      <header className="sticky top-0 z-40 bg-[#f7f6f1]/90 backdrop-blur-md border-b border-[#dfe3dc]">
+        <div className="max-w-7xl mx-auto px-4 sm:px-6 py-3 flex flex-wrap items-center justify-between gap-3">
           <button
             type="button"
             onClick={() => {
               syncPath("/");
               setScreen("landing");
             }}
-            className="flex items-center gap-2.5 text-left"
+            className="flex items-center gap-3 text-left bg-transparent"
           >
-            <div
-              className={`w-9 h-9 rounded-xl text-white flex items-center justify-center shadow-sm ${
-                isOfficer ? "bg-amber-600" : "bg-indigo-600"
-              }`}
-            >
-              <ShieldCheck className="w-5 h-5" />
-            </div>
-            <div>
-              <h1 className="text-sm sm:text-base font-bold text-slate-900 leading-tight">
-                Saahayak {isOfficer ? "• Officer Portal" : "• Citizen Portal"}
-              </h1>
-              <p className="text-[11px] text-slate-500">
+            <BrandLogo />
+            <div className="hidden sm:block pl-3 border-l border-[#dfe3dc]">
+              <div className="text-xs font-extrabold text-[#0d2429] leading-tight">
                 {isOfficer
-                  ? "District Grievance Triage, Policy & SLA Console • Nanded"
-                  : "Multilingual Civic Grievance Assistant & Ticket Tracker • Nanded"}
+                  ? auth?.user?.department_id
+                    ? `${auth.user.department_name || auth.user.department_id} Console`
+                    : "District Officer Oversight"
+                  : "Citizen Self-Service"}
+              </div>
+              <p className="text-[11px] text-[#647478]">
+                {isOfficer
+                  ? auth?.user?.department_id
+                    ? `${auth.user.name} • Scoped to ${auth.user.department_id} & Multi-Dept Cases`
+                    : `${auth?.user?.name || "Coordinator"} • All Departments • Nanded`
+                  : "Multilingual Civic Assistant & Ticket Tracker • Nanded"}
               </p>
             </div>
           </button>
 
-          {/* Role-Specific Navigation */}
+          {/* Status Chips */}
           <div className="flex flex-wrap items-center gap-2">
             {metadata?.active_policy_version && (
-              <span className="inline-flex items-center px-2.5 py-1 rounded-lg bg-slate-100 border border-slate-200 text-[11px] font-bold text-slate-700">
-                Policy {metadata.active_policy_version}
-              </span>
+              <StatusChip
+                label={`Policy ${metadata.active_policy_version}`}
+                status="PASS"
+              />
             )}
             {metadata?.clock?.is_simulated && (
-              <span className="inline-flex items-center px-2.5 py-1 rounded-lg bg-amber-100 border border-amber-300 text-[11px] font-bold text-amber-900">
-                Sim Clock: {metadata.clock.effective_date}
-              </span>
+              <StatusChip
+                label={`Sim Clock ${metadata.clock.effective_date}`}
+                status="WARN"
+              />
             )}
             {isOfficer ? (
-              <div className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-amber-50 border border-amber-200 text-xs font-semibold text-amber-800">
-                <LayoutDashboard className="w-4 h-4" />
-                <span>Officer Command Centre</span>
-              </div>
+              <span className="inline-flex items-center gap-1.5 rounded-full bg-[#0d2429] text-[#d8f27b] px-3 py-1 text-[11px] font-bold">
+                <LayoutDashboard className="w-3 h-3" />
+                {auth?.user?.department_id
+                  ? `${auth.user.department_id} • Officer`
+                  : "All Depts Coordinator"}
+              </span>
             ) : (
-              <div className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-indigo-50 border border-indigo-200 text-xs font-semibold text-indigo-700">
-                <MessageSquarePlus className="w-4 h-4" />
-                <span>Citizen Grievance Chatbot &amp; My Tickets</span>
-              </div>
+              <span className="inline-flex items-center gap-1.5 rounded-full bg-[#edf0e9] border border-[#dfe3dc] text-[#28645b] px-3 py-1 text-[11px] font-bold">
+                <MessageSquarePlus className="w-3 h-3" />
+                Citizen Portal
+              </span>
             )}
           </div>
 
@@ -223,17 +227,17 @@ export default function App() {
                 type="button"
                 disabled={scanning}
                 onClick={handleRunSlaScan}
-                className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl bg-amber-500 hover:bg-amber-600 text-white text-xs font-semibold shadow-sm transition disabled:opacity-50"
+                className="btn-pill btn-dark px-3.5 py-2 text-xs disabled:opacity-50"
               >
-                <AlertTriangle className="w-3.5 h-3.5" />
-                <span>{scanning ? "Scanning..." : "Run Proactive SLA Scan"}</span>
+                <AlertTriangle className="w-3.5 h-3.5 text-[#d8f27b]" />
+                <span>{scanning ? "Scanning..." : "Run SLA Scan"}</span>
               </button>
             )}
             <button
               type="button"
               onClick={refreshAll}
               title="Refresh Data"
-              className="p-2 rounded-xl border border-slate-200 bg-white hover:bg-slate-50 text-slate-600"
+              className="w-9 h-9 rounded-full border border-[#cfd6cf] bg-white hover:border-[#0d2429] grid place-items-center text-[#0d2429] transition"
             >
               <RefreshCw className="w-4 h-4" />
             </button>
@@ -241,7 +245,7 @@ export default function App() {
               type="button"
               onClick={handleLogout}
               title={`Sign Out (${auth?.user?.name || "User"})`}
-              className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl border border-slate-200 bg-white hover:bg-rose-50 hover:border-rose-200 hover:text-rose-700 text-xs font-medium text-slate-700 transition"
+              className="btn-pill btn-ghost px-3.5 py-2 text-xs"
             >
               <LogOut className="w-3.5 h-3.5" />
               <span className="hidden md:inline">Sign Out</span>
@@ -253,27 +257,24 @@ export default function App() {
       {/* Main Content */}
       <main className="max-w-7xl w-full mx-auto px-4 sm:px-6 py-5 flex-1 space-y-4">
         {backendError && (
-          <div className="p-3.5 rounded-xl bg-rose-50 border border-rose-200 text-xs text-rose-800">
+          <div className="p-3.5 rounded-2xl bg-[#fdeaea] border border-[#f2b8b5] text-xs font-semibold text-[#7f1d1d]">
             {backendError}
           </div>
         )}
 
         {scanResult && (
-          <div className="p-3.5 rounded-xl bg-amber-50 border border-amber-200 text-xs text-amber-900 flex flex-wrap items-center justify-between gap-2">
+          <div className="p-4 card-paper text-xs text-[#0d2429] flex flex-wrap items-center justify-between gap-2">
             <div>
-              <strong>Proactive SLA &amp; Hotspot Scan Complete:</strong> Scanned{" "}
+              <strong className="text-[#28645b]">Proactive SLA Scan Complete:</strong> Scanned{" "}
               {scanResult.scanned_count} active ticket(s) —{" "}
-              <strong>{scanResult.at_risk_count}</strong> at SLA breach risk (&ge;75%
-              threshold),{" "}
-              <strong>{scanResult.newly_escalated_tickets.length}</strong> newly
-              escalated, and{" "}
-              <strong>{scanResult.recurring_hotspots?.length || 0}</strong>{" "}
-              recurring hotspot(s) detected.
+              <strong>{scanResult.at_risk_count}</strong> at risk (&ge;75% SLA),{" "}
+              <strong>{scanResult.newly_escalated_tickets.length}</strong> escalated,{" "}
+              <strong>{scanResult.recurring_hotspots?.length || 0}</strong> hotspot(s).
             </div>
             <button
               type="button"
               onClick={() => setScanResult(null)}
-              className="text-amber-700 hover:underline font-medium"
+              className="btn-pill btn-ghost px-3 py-1 text-[11px]"
             >
               Dismiss
             </button>

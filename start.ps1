@@ -40,6 +40,26 @@ if (-not $port8000Active) {
     Write-Host "Launching FastAPI Backend on Port 8000..." -ForegroundColor Cyan
     $backendCmd = "cd '$scriptDir'; & '$pythonExe' -m uvicorn app.main:app --app-dir backend --host 127.0.0.1 --port 8000"
     Start-Process powershell -ArgumentList "-NoExit", "-Command", $backendCmd
+
+    Write-Host "Waiting for FastAPI Backend (/api/health) to come online before starting Vite..." -ForegroundColor DarkGray
+    $deadline = (Get-Date).AddSeconds(60)
+    $backendReady = $false
+    while ((Get-Date) -lt $deadline) {
+        try {
+            $resp = Invoke-WebRequest -Uri "http://127.0.0.1:8000/api/health" -UseBasicParsing -TimeoutSec 2 -ErrorAction Stop
+            if ($resp.StatusCode -eq 200) {
+                $backendReady = $true
+                break
+            }
+        } catch {
+            Start-Sleep -Milliseconds 500
+        }
+    }
+    if ($backendReady) {
+        Write-Host "FastAPI Backend is healthy on Port 8000." -ForegroundColor Green
+    } else {
+        Write-Host "Backend still initializing after 60s; starting Frontend anyway (UI will auto-connect)." -ForegroundColor Yellow
+    }
 } else {
     Write-Host "FastAPI Backend is already active on Port 8000." -ForegroundColor Yellow
 }
