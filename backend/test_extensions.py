@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import io
+import json
 import os
 import sys
 import tempfile
@@ -20,7 +21,11 @@ os.environ["SMTP_PASS"] = ""
 os.environ["SMTP_PASSWORD"] = ""
 os.environ["LANGFUSE_PUBLIC_KEY"] = ""
 os.environ["LANGFUSE_SECRET_KEY"] = ""
+<<<<<<< HEAD
 os.environ["SAAHAYAK_DISABLE_LIVE_MEMORY_INDEX"] = "1"
+=======
+os.environ["SAAHAYAK_OFFLINE_GEOCODE"] = "1"
+>>>>>>> 61ffd8d19ee02f3fe597ef425739ac63475d9db0
 
 BACKEND_DIR = Path(__file__).resolve().parent
 if str(BACKEND_DIR) not in sys.path:
@@ -1162,6 +1167,41 @@ def run_all_extension_tests() -> None:
             == 200
         )
 
+        # Verify direct Email Reset Link token flow (shr1 token -> verify -> reset password -> single-use replay blocked)
+        fp_req_2 = client.post(
+            "/api/auth/forgot-password",
+            json={"email": "meera.reset@example.com", "expected_role": "citizen"},
+        )
+        assert fp_req_2.status_code == 200, fp_req_2.text
+        link_token = fp_req_2.json().get("preview_reset_token")
+        assert link_token and link_token.startswith("shr1."), fp_req_2.json()
+
+        ver_link = client.get(f"/api/auth/reset-token/verify?token={link_token}")
+        assert ver_link.status_code == 200 and ver_link.json()["valid"] is True, ver_link.text
+        assert ver_link.json()["email"] == "meera.reset@example.com"
+
+        link_reset = client.post(
+            "/api/auth/reset-password",
+            json={"reset_token": link_token, "new_password": "linkpass789"},
+        )
+        assert link_reset.status_code == 200, link_reset.text
+        # Token cannot be verified or reused after password update
+        assert client.get(f"/api/auth/reset-token/verify?token={link_token}").status_code == 400
+        assert (
+            client.post(
+                "/api/auth/reset-password",
+                json={"reset_token": link_token, "new_password": "hackpass"},
+            ).status_code
+            == 400
+        )
+        assert (
+            client.post(
+                "/api/auth/login",
+                json={"email": "meera.reset@example.com", "password": "linkpass789", "expected_role": "citizen"},
+            ).status_code
+            == 200
+        )
+
         # Verify Location-Scoped RAG & Duplicate Clustering (Vishnupuri vs Shivaji Nagar vs Bhokar)
         shivaji_res = client.post(
             "/api/grievances/confirm",
@@ -1288,6 +1328,355 @@ def run_all_extension_tests() -> None:
             text_b="Pothole issue",
             strict_duplicate=True,
         )[0]
+
+        # Verify Device GPS reverse-geocoding & automatic intake completion without redundant prompts
+        rev_res = client.post(
+            "/api/location/reverse-geocode",
+            json={"lat": 19.1114, "lon": 77.2921, "accuracy_m": 15.0},
+        )
+        assert rev_res.status_code == 200, rev_res.text
+        rev_body = rev_res.json()
+        assert rev_body["has_gps"] is True and rev_body["taluka"] == "Nanded", rev_body
+        assert "Vishnupuri" in rev_body["address"], rev_body
+
+        # 1) Citizen complains with GPS active ("broken water pipe right here") -> AI skips address prompts!
+        gps_intake = client.post(
+            "/api/intake/draft",
+            json={
+                "raw_input": "There is a broken water pipe right here in front of me.",
+                "device_location": {"lat": 19.2470, "lon": 77.6740},
+            },
+        )
+        assert gps_intake.status_code == 200, gps_intake.text
+        gps_draft = gps_intake.json()["draft"]
+        assert gps_draft["taluka"] == "Bhokar", gps_draft
+        assert "Bhokar" in gps_draft["location"], gps_draft
+        assert gps_draft["landmark"], gps_draft
+        assert gps_draft["missing_details"] == [], gps_draft
+        assert gps_draft["gps_detected"] is True, gps_draft
+
+        # 2) Citizen mentions 'sggs clg' (even with raw GPS or colloquially) -> resolves cleanly without nagging
+        sggs_intake = client.post(
+            "/api/intake/draft",
+            json={
+                "raw_input": "i am having water pipeline leakage in sggs clg",
+                "device_location": {"lat": 19.1114, "lon": 77.2921},
+            },
+        )
+        assert sggs_intake.status_code == 200, sggs_intake.text
+        sggs_draft = sggs_intake.json()["draft"]
+        assert sggs_draft["taluka"] == "Nanded", sggs_draft
+        assert "SGGS" in sggs_draft["location"] and "Vishnupuri" in sggs_draft["location"], sggs_draft
+        assert "SGGS" in sggs_draft["landmark"], sggs_draft
+        assert sggs_draft["missing_details"] == [], sggs_draft
+
+        # 3) Without GPS or campus name, 'sggs clg' alone also resolves cleanly
+        sggs_text_only = client.post(
+            "/api/intake/draft",
+            json={"raw_input": "water pipeline leakage in sggs clg"},
+        )
+        assert sggs_text_only.status_code == 200, sggs_text_only.text
+        sggs_t_draft = sggs_text_only.json()["draft"]
+        assert sggs_t_draft["taluka"] == "Nanded", sggs_t_draft
+        assert "SGGS" in sggs_t_draft["location"], sggs_t_draft
+        assert sggs_t_draft["missing_details"] == [], sggs_t_draft
+
+        # Verify Duplicate Detection 04 Enhancements:
+        # Cross-category infra clustering + max-urgency preservation + embedding caching + cluster-wide fan-out
+        cross_1 = client.post(
+            "/api/grievances/confirm",
+            json={
+                "citizen_name": "Kiran Water",
+                "citizen_email": "water_c@example.com",
+                "citizen_phone": "+91-9000000001",
+                "raw_input": "Burst water pipeline flooding road near Bus Stand, Ardhapur",
+                "language": "en",
+                "category_id": "C003",
+                "description": "Burst water pipeline flooding road near Bus Stand, Ardhapur",
+                "location": "Ardhapur Main Road (Landmark: Near Ardhapur Bus Stand)",
+                "taluka": "Ardhapur",
+                "urgency": "CRITICAL",
+                "sentiment": "URGENT",
+                "confidence": 0.92,
+            },
+        )
+        assert cross_1.status_code == 200, cross_1.text
+        c1_data = cross_1.json()
+        inc_cross = c1_data["ticket"]["incident_id"]
+
+        cross_2 = client.post(
+            "/api/grievances/confirm",
+            json={
+                "citizen_name": "Meena Road",
+                "citizen_email": "road_c@example.com",
+                "citizen_phone": "+91-9000000002",
+                "raw_input": "Road damaged and flooded from broken water pipe near Bus Stand, Ardhapur",
+                "language": "en",
+                "category_id": "C001",
+                "description": "Road damaged and flooded from broken water pipe near Bus Stand, Ardhapur",
+                "location": "Main Road (Landmark: Near Ardhapur Bus Stand)",
+                "taluka": "Ardhapur",
+                "urgency": "LOW",
+                "sentiment": "CONCERNED",
+                "confidence": 0.91,
+            },
+        )
+        assert cross_2.status_code == 200, cross_2.text
+        c2_data = cross_2.json()
+        assert c2_data["ticket"]["ticket_id"] != c1_data["ticket"]["ticket_id"]
+        assert c2_data["ticket"]["incident_id"] == inc_cross, c2_data
+        assert c2_data["cluster_info"]["cross_category_match"] is True, c2_data
+        # Adding a LOW duplicate must keep cluster max urgency at CRITICAL (score >= 67.0, never dropping to LOW ~29.5)
+        assert c2_data["cluster_info"]["cluster_max_urgency"] == "CRITICAL", c2_data
+        assert c2_data["cluster_info"]["holistic_priority_score"] >= 67.0, c2_data
+
+        # Unrelated category at the SAME Ardhapur Bus Stand must stay in its own cluster
+        cross_unrelated = client.post(
+            "/api/grievances/confirm",
+            json={
+                "citizen_name": "Suresh Light",
+                "citizen_contact": "+91-9000000003",
+                "raw_input": "Streetlight not working near Bus Stand, Ardhapur",
+                "language": "en",
+                "category_id": "C009",
+                "description": "Streetlight not working near Bus Stand, Ardhapur",
+                "location": "Main Road (Landmark: Near Ardhapur Bus Stand)",
+                "taluka": "Ardhapur",
+                "urgency": "MEDIUM",
+                "sentiment": "CONCERNED",
+                "confidence": 0.90,
+            },
+        )
+        assert cross_unrelated.status_code == 200, cross_unrelated.text
+        assert cross_unrelated.json()["ticket"]["incident_id"] != inc_cross
+
+        # Verify persistent cached embeddings were stored on Grievance rows
+        with SessionLocal() as db:
+            g1_row = db.query(Grievance).filter(Grievance.ticket_id == c1_data["ticket"]["ticket_id"]).first()
+            g2_row = db.query(Grievance).filter(Grievance.ticket_id == c2_data["ticket"]["ticket_id"]).first()
+            assert g1_row is not None and g1_row.embedding_json, "Expected cached embedding_json on ticket 1"
+            assert g2_row is not None and g2_row.embedding_json, "Expected cached embedding_json on ticket 2"
+
+        # Verify Citizen RBAC block on cluster status update
+        blocked_cluster_res = client.post(
+            f"/api/incidents/{inc_cross}/status",
+            headers=cit_headers,
+            json={"status": "Resolved", "officer_name": "Fake"},
+        )
+        assert blocked_cluster_res.status_code == 403, blocked_cluster_res.text
+
+        # Verify Main Officer incident-wide Approved update succeeds for every ticket in cluster
+        cluster_approve_res = client.post(
+            f"/api/incidents/{inc_cross}/status",
+            headers=main_headers,
+            json={
+                "status": "Approved",
+                "officer_name": "District Main Officer",
+                "notes": "Cluster inspected and approved across Water + Roads teams.",
+            },
+        )
+        assert cluster_approve_res.status_code == 200, cluster_approve_res.text
+        ca_body = cluster_approve_res.json()
+        assert ca_body["updated_count"] == 2 and ca_body["skipped_count"] == 0, ca_body
+        for upd in ca_body["updated_tickets"]:
+            assert upd["status"] == "Approved", upd
+            assert upd["notifications"]["email"]["to"] in {"water_c@example.com", "road_c@example.com"}, upd
+            assert upd["notifications"]["sms"]["to"] in {"+91-9000000001", "+91-9000000002"}, upd
+
+        # Resolving while linked tasks remain incomplete must keep both tickets protected & report skipped reasons
+        cluster_blocked_res = client.post(
+            f"/api/incidents/{inc_cross}/status",
+            headers=main_headers,
+            json={
+                "status": "Resolved",
+                "officer_name": "District Main Officer",
+                "notes": "Premature resolve check",
+                "human_verified_override": True,
+            },
+        )
+        assert cluster_blocked_res.status_code == 200, cluster_blocked_res.text
+        cb_body = cluster_blocked_res.json()
+        assert cb_body["updated_count"] == 0 and cb_body["skipped_count"] == 2, cb_body
+
+        # Complete linked DAG tasks on both tickets, then resolve the whole cluster -> notifies EVERY citizen individually
+        for tid in (c1_data["ticket"]["ticket_id"], c2_data["ticket"]["ticket_id"]):
+            t_list = client.get(f"/api/grievances/{tid}/tasks").json()["tasks"]
+            # Complete upstream non-blocked tasks first, then dependent tasks
+            for tk in [x for x in t_list if not x.get("depends_on_task_id")]:
+                assert (
+                    client.patch(
+                        f"/api/tasks/{tk['task_id']}/status",
+                        json={"status": "COMPLETED", "notes": "Upstream repair done"},
+                        headers=main_headers,
+                    ).status_code
+                    == 200
+                )
+            for tk in [x for x in t_list if x.get("depends_on_task_id")]:
+                assert (
+                    client.patch(
+                        f"/api/tasks/{tk['task_id']}/status",
+                        json={"status": "COMPLETED", "notes": "Downstream road fix done"},
+                        headers=main_headers,
+                    ).status_code
+                    == 200
+                )
+
+        cluster_resolve_res = client.post(
+            f"/api/incidents/{inc_cross}/status",
+            headers=main_headers,
+            json={
+                "status": "Resolved",
+                "officer_name": "District Main Officer",
+                "notes": "Main water valve fixed and road restored for all residents.",
+                "resolution_text": "Main water valve fixed and road restored for all residents.",
+                "human_verified_override": True,
+            },
+        )
+        assert cluster_resolve_res.status_code == 200, cluster_resolve_res.text
+        cr_body = cluster_resolve_res.json()
+        assert cr_body["updated_count"] == 2, cr_body
+        assert cr_body["skipped_count"] == 0, cr_body
+        assert cr_body["cluster_status"] == "RESOLVED", cr_body
+        updated_tids = {u["ticket_id"] for u in cr_body["updated_tickets"]}
+        assert updated_tids == {c1_data["ticket"]["ticket_id"], c2_data["ticket"]["ticket_id"]}
+        for upd in cr_body["updated_tickets"]:
+            assert upd["status"] == "Resolved", upd
+            assert upd["notifications"]["email"]["to"] in {"water_c@example.com", "road_c@example.com"}, upd
+            assert upd["notifications"]["sms"]["to"] in {"+91-9000000001", "+91-9000000002"}, upd
+
+        # Verify CategoryMaster sparse-history effective_sla_fallback & inactive category HUMAN_REVIEW guard
+        from app.agents.memory_rag import synthesize_case_evidence
+        from app.agents.policy_gate import evaluate_policy_gate
+        from app.agents.predictive import evaluate_sla_risk
+        from app.database import CategoryMaster
+
+        # Verify Mock Grievance History API actor breakdown, duration & RAG actor synthesis
+        hist_all = client.get("/api/grievances/history?limit=10")
+        assert hist_all.status_code == 200, hist_all.text
+        h_body = hist_all.json()
+        assert h_body["filtered_total"] == 800, h_body
+        assert h_body["actor_breakdown"]["HUMAN_OFFICER"] == 403, h_body["actor_breakdown"]
+        assert h_body["actor_breakdown"]["AI_SYSTEM_DEMO"] == 93, h_body["actor_breakdown"]
+        assert h_body["actor_breakdown"]["NOT_RESOLVED"] == 304, h_body["actor_breakdown"]
+        for row in h_body["history"]:
+            assert "resolution_actor" in row and "citizen_feedback" in row, row
+            assert "submission_date" in row and "duration_days" in row, row
+
+        hist_ai = client.get("/api/grievances/history?resolution_actor=AI_SYSTEM_DEMO&limit=10")
+        assert hist_ai.status_code == 200, hist_ai.text
+        assert hist_ai.json()["total"] == 93, hist_ai.json()
+        for row in hist_ai.json()["history"]:
+            assert row["resolution_actor"] == "AI_SYSTEM_DEMO" and row["ai_auto_closed"] is True, row
+            assert row["duration_days"] is not None, row
+
+        ev_str = synthesize_case_evidence(
+            [
+                {
+                    "grievance_id": "GRV-00010",
+                    "category_id": "C003",
+                    "broad_location_locality": "Shivaji Nagar",
+                    "broad_location_taluka": "Nanded",
+                    "similarity_score": 0.91,
+                    "resolution_actor": "AI_SYSTEM_DEMO",
+                    "duration_days": 2,
+                    "citizen_feedback": "Satisfied",
+                    "resolution_text": "Valve replaced.",
+                }
+            ]
+        )
+        assert "actor=AI_SYSTEM_DEMO" in ev_str and "2d" in ev_str and "feedback=Satisfied" in ev_str, ev_str
+
+        with SessionLocal() as db:
+            sparse_sla = evaluate_sla_risk(
+                db=db,
+                category_id="C032",
+                taluka="Nanded",
+                sla_days=2,
+            )
+            assert sparse_sla["prediction_source"] == "effective_sla_fallback", sparse_sla
+            assert sparse_sla["p80_duration_hours"] == 28.8, sparse_sla
+
+            cat_c032 = db.query(CategoryMaster).filter(CategoryMaster.category_id == "C032").first()
+            assert cat_c032 is not None
+            orig_active = cat_c032.active_in_version
+            try:
+                cat_c032.active_in_version = False
+                db.flush()
+                dec_inactive = evaluate_policy_gate(
+                    db=db,
+                    category_id="C032",
+                    confidence=0.95,
+                    similar_cases=[{"similarity_score": 0.96, "resolution_text": "Tanker dispatched"}],
+                    taluka="Nanded",
+                )
+                assert dec_inactive.decision == "HUMAN_REVIEW", dec_inactive
+                assert dec_inactive.allow_auto_close is False, dec_inactive
+                assert "inactive" in dec_inactive.reason.lower(), dec_inactive
+            finally:
+                cat_c032.active_in_version = orig_active
+                db.rollback()
+
+        # Verify Chain-of-Thought (CoT) Langfuse span structure & PII redaction (zero UI exposure needed)
+        import app.graph as graph_mod
+
+        captured_lf_spans: list[dict] = []
+        orig_update_lf = graph_mod._update_langfuse_span
+
+        def _capture_lf_span(*, input_data=None, output_data=None, metadata=None):
+            captured_lf_spans.append(
+                {"input": input_data, "output": output_data, "metadata": metadata}
+            )
+
+        try:
+            graph_mod._update_langfuse_span = _capture_lf_span
+            cot_res = client.post(
+                "/api/grievances/confirm",
+                json={
+                    "citizen_name": "Kavita Rao",
+                    "citizen_email": "kavita.secret@example.com",
+                    "citizen_phone": "+91-9988776655",
+                    "raw_input": "Irregular water supply in Kinwat ward 2, call 9988776655.",
+                    "language": "en",
+                    "category_id": "C004",
+                    "description": "Irregular water supply in Ward 2, Kinwat.",
+                    "location": "Ward 2 Main Road (Landmark: Near Kinwat Bus Stand)",
+                    "taluka": "Kinwat",
+                    "urgency": "MEDIUM",
+                    "sentiment": "CONCERNED",
+                    "confidence": 0.72,
+                },
+            )
+            assert cot_res.status_code == 200, cot_res.text
+        finally:
+            graph_mod._update_langfuse_span = orig_update_lf
+
+        cot_ticket_id = cot_res.json()["ticket"]["ticket_id"]
+        trace_spans = client.get(f"/api/observability/traces?ticket_id={cot_ticket_id}", headers=main_headers).json()["traces"]
+        step_names = [sp["step_name"] for sp in trace_spans]
+        for expected_step in (
+            "intake_handoff",
+            "rag_retrieval",
+            "duplicate_clustering",
+            "policy_gate",
+            "decision_outcome",
+            "predictive_sla",
+            "action_executor",
+        ):
+            assert expected_step in step_names, step_names
+
+        # Confirm Langfuse span payloads captured clean CoT stages with zero db objects or raw PII
+        assert len(captured_lf_spans) >= 8, captured_lf_spans
+        serialized_lf = json.dumps(captured_lf_spans, default=str)
+        assert "kavita.secret@example.com" not in serialized_lf
+        assert "9988776655" not in serialized_lf
+        assert any(
+            isinstance(s.get("output"), dict) and s["output"].get("handoff_target")
+            for s in captured_lf_spans
+        ), captured_lf_spans
+        assert any(
+            isinstance(s.get("output"), dict) and "auto_resolution_approved" in s["output"] and "verdict_summary" in s["output"]
+            for s in captured_lf_spans
+        ), captured_lf_spans
 
         print("[PASS] Department Officer Scoping + Address/Landmark Intake + AI vs Real Photo Forensics + Per-Ticket Chat")
         print("\nALL 7 HACKFUSION EXTENSIONS + DEPARTMENT SCOPING VERIFIED SUCCESSFULLY!")

@@ -524,15 +524,18 @@ def execute_grievance_actions(
     dept = db.query(Department).filter(Department.department_id == dept_id).first()
     cat = (
         db.query(CategoryMaster)
-        .filter(CategoryMaster.category_id == policy_decision.category_id)
+        .filter(
+            CategoryMaster.category_id == policy_decision.category_id,
+            CategoryMaster.active_in_version.isnot(False),
+        )
         .first()
         if policy_decision.category_id
         else None
     )
 
     assignee = (
-        (cat.default_assignee if cat and cat.default_assignee else None)
-        or policy_decision.default_assignee
+        policy_decision.default_assignee
+        or (cat.default_assignee if cat and cat.default_assignee else None)
         or (f"{dept.department_name} - Duty Officer (Demo)" if dept else "District Duty Officer (Demo)")
     )
 
@@ -592,7 +595,7 @@ def execute_grievance_actions(
         db.add(
             AuditLog(
                 ticket_id=grievance.ticket_id,
-                actor="SECURITY_GATE",
+                actor="AI_SYSTEM",
                 model="prompt-injection-guard",
                 confidence=1.0,
                 timestamp=now,
@@ -913,6 +916,76 @@ def notify_citizen_status_update(
     return notifications
 
 
+def notify_department_supervisor_prebreach(
+    db: Session,
+    newly_alerted: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Dispatch pre-emptive SLA breach alerts grouped by department to supervisors."""
+    if not newly_alerted:
+        return []
+    now = get_effective_now(db)
+    dept_map = {d.department_id: d for d in db.query(Department).all()}
+    grouped: dict[str, list[dict[str, Any]]] = {}
+    for item in newly_alerted:
+        did = str(item.get("department_id") or "D020")
+        grouped.setdefault(did, []).append(item)
+
+    dispatches: list[dict[str, Any]] = []
+    for did, items in grouped.items():
+        dept = dept_map.get(did)
+        dept_name = dept.department_name if dept else did
+        target_email = (
+            dept.contact_email_demo
+            if dept and dept.contact_email_demo
+            else "demo-grievance@example.invalid"
+        )
+        subject = (
+            f"[Saahayak Proactive SLA Alert] {len(items)} ticket(s) at breach risk in {dept_name}"
+        )
+        lines = [
+            f"Supervisor Alert for {dept_name} ({did}):",
+            f"{len(items)} active grievance(s) reached >= 75% predicted SLA breach risk before deadline expiry:\n",
+        ]
+        for it in items:
+            lines.append(
+                f"- {it['ticket_id']} ({it.get('taluka') or 'Nanded'} | {it.get('category_id')}): "
+                f"Risk {round(float(it.get('predicted_breach_risk', 0)) * 100)}% — {it.get('alert_message') or 'Pre-emptive threshold crossed.'}"
+            )
+        body = "\n".join(lines)
+        mail_res = _dispatch_nodemailer(to=target_email, subject=subject, text=body)
+        anchor_tid = items[0]["ticket_id"]
+        db.add(
+            WebhookReceipt(
+                ticket_id=anchor_tid,
+                webhook_id=target_email,
+                channel="SUPERVISOR_PREEMPTIVE_ALERT",
+                payload=json.dumps(
+                    {
+                        "department_id": did,
+                        "department_name": dept_name,
+                        "ticket_ids": [it["ticket_id"] for it in items],
+                        "simulated": bool(mail_res.get("simulated", True)),
+                        "subject": subject,
+                        "nodemailer_result": mail_res,
+                    },
+                    ensure_ascii=False,
+                ),
+                timestamp=now,
+            )
+        )
+        dispatches.append(
+            {
+                "department_id": did,
+                "department_name": dept_name,
+                "to": target_email,
+                "ticket_count": len(items),
+                "simulated": bool(mail_res.get("simulated", True)),
+            }
+        )
+    db.commit()
+    return dispatches
+
+
 def record_status_transition(
     db: Session,
     grievance: Grievance,
@@ -953,19 +1026,38 @@ def send_password_reset_email(
     code: str,
     role: str,
     expires_minutes: int = 15,
+    reset_url: str | None = None,
 ) -> dict[str, Any]:
-    """Send a 6-digit password reset verification email via Nodemailer/SMTP (or offline simulation)."""
+    """Send password reset verification email containing both a direct reset link button and 6-digit OTP."""
     esc = html_lib.escape
     clean_name = (recipient_name or "").strip() or "User"
     portal_label = "Officer Command Console" if role == "officer" else "Citizen Portal"
-    subject = f"Saahayak Password Reset Code: {code}"
+    subject = f"Saahayak Password Reset Verification ({code})"
+    link_text = (
+        f"Click here to update your password directly:\n{reset_url}\n\n"
+        if reset_url
+        else ""
+    )
     text_body = (
         f"Hello {clean_name},\n\n"
         f"We received a request to reset your password for the Saahayak {portal_label}.\n\n"
-        f"Your 6-digit verification code is: {code}\n"
-        f"This code expires in {expires_minutes} minutes.\n\n"
+        f"{link_text}"
+        f"Or enter this 6-digit OTP verification code on the Sign In screen: {code}\n"
+        f"This link and OTP code expire in {expires_minutes} minutes.\n\n"
         "If you did not request a password reset, you can safely ignore this email — your password will remain unchanged.\n\n"
         "Saahayak Citizen Grievance Redressal Team"
+    )
+    cta_block = (
+        '<div style="margin:20px 0;text-align:center;">'
+        f'<a href="{esc(reset_url)}" '
+        'style="display:inline-block;padding:12px 24px;border-radius:999px;background:#0d2429;'
+        'color:#d8f27b;font-weight:700;font-size:14px;text-decoration:none;">'
+        "Reset Password Now &rarr;</a>"
+        f'<div style="margin-top:8px;font-size:11px;color:#647478;word-break:break-all;">'
+        f'Or open: <a href="{esc(reset_url)}" style="color:#28645b;">{esc(reset_url)}</a></div>'
+        "</div>"
+        if reset_url
+        else ""
     )
     html_body = (
         '<!DOCTYPE html><html><body style="margin:0;padding:24px;background:#f4f5f7;'
@@ -975,15 +1067,18 @@ def send_password_reset_email(
         '<div style="font-size:12px;font-weight:700;letter-spacing:0.1em;text-transform:uppercase;color:#28645b;">'
         "Saahayak Account Recovery</div>"
         f'<h2 style="margin:8px 0 12px;font-size:20px;color:#0d2429;">Reset Your Password</h2>'
-        f'<p style="margin:0 0 16px;font-size:14px;line-height:1.5;color:#334155;">'
-        f"Hello {esc(clean_name)}, use the verification code below to reset your password for the "
-        f"<strong>{esc(portal_label)}</strong>:</p>"
+        f'<p style="margin:0 0 14px;font-size:14px;line-height:1.5;color:#334155;">'
+        f"Hello {esc(clean_name)}, click the button below to choose a new password for the "
+        f"<strong>{esc(portal_label)}</strong> directly from this email, or enter the 6-digit OTP code in the portal:</p>"
+        f"{cta_block}"
         '<div style="margin:18px 0;padding:16px;background:#f7f6f1;border:1px solid #dfe3dc;'
         'border-radius:12px;text-align:center;">'
+        '<div style="font-size:11px;font-weight:700;letter-spacing:0.08em;text-transform:uppercase;color:#647478;margin-bottom:6px;">'
+        "6-Digit OTP Verification Code</div>"
         f'<span style="font-family:Consolas,Menlo,monospace;font-size:28px;font-weight:800;'
         f'letter-spacing:6px;color:#0d2429;">{esc(code)}</span></div>'
         f'<p style="margin:0 0 12px;font-size:13px;color:#475569;">'
-        f"This code expires in <strong>{expires_minutes} minutes</strong>. Never share it with anyone.</p>"
+        f"This link and verification code expire in <strong>{expires_minutes} minutes</strong>. Never share them with anyone.</p>"
         '<p style="margin:0;font-size:12px;color:#647478;">'
         "If you did not request this reset, please ignore this email.</p>"
         "</div></body></html>"

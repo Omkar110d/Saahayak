@@ -109,6 +109,7 @@ def create_linked_tasks(
     ticket: Grievance,
     tasks_spec: list[dict[str, Any]],
     actor: str = "Officer",
+    audit_actor: str | None = None,
 ) -> list[GrievanceTask]:
     """Create linked tasks with dependency status (READY vs BLOCKED) under one grievance."""
     now_eff = get_effective_now(db)
@@ -160,10 +161,15 @@ def create_linked_tasks(
         created.append(task)
         existing_tasks[tid] = task
 
+    resolved_audit_actor = audit_actor or (
+        "AI_SYSTEM"
+        if actor in {"AI Workflow Coordinator", "MULTI_DEPT_ROUTER", "AI_SYSTEM"}
+        else "HUMAN_OFFICER"
+    )
     db.add(
         AuditLog(
             ticket_id=ticket.ticket_id,
-            actor="HUMAN_OFFICER",
+            actor=resolved_audit_actor,
             model="multi-team-workflow",
             confidence=1.0,
             timestamp=now_eff,
@@ -321,7 +327,7 @@ def transfer_task_with_loop_guard(
         db.add(
             AuditLog(
                 ticket_id=task.ticket_id,
-                actor="WORKFLOW_GUARD",
+                actor="AI_SYSTEM",
                 model="handoff-loop-detector",
                 confidence=1.0,
                 timestamp=now_eff,
@@ -435,7 +441,7 @@ def trigger_dispute_escalation(
     db.add(
         AuditLog(
             ticket_id=grievance.ticket_id,
-            actor="ESCALATION_ENGINE",
+            actor="AI_SYSTEM",
             model="dispute-escalation-ladder",
             confidence=1.0,
             timestamp=now_eff,
@@ -521,7 +527,7 @@ def evaluate_deadlines_and_silence(db: Session, *, reminder_after_hours: float =
                 db.add(
                     AuditLog(
                         ticket_id=g.ticket_id,
-                        actor="ESCALATION_ENGINE",
+                        actor="AI_SYSTEM",
                         model="sla-escalation-ladder",
                         confidence=1.0,
                         timestamp=now_eff,
@@ -557,7 +563,7 @@ def evaluate_deadlines_and_silence(db: Session, *, reminder_after_hours: float =
                 db.add(
                     AuditLog(
                         ticket_id=g.ticket_id,
-                        actor="ESCALATION_ENGINE",
+                        actor="AI_SYSTEM",
                         model="sla-escalation-ladder",
                         confidence=1.0,
                         timestamp=now_eff,
@@ -587,7 +593,7 @@ def evaluate_deadlines_and_silence(db: Session, *, reminder_after_hours: float =
                 db.add(
                     AuditLog(
                         ticket_id=g.ticket_id,
-                        actor="ESCALATION_ENGINE",
+                        actor="AI_SYSTEM",
                         model="sla-escalation-ladder",
                         confidence=1.0,
                         timestamp=now_eff,
@@ -629,7 +635,7 @@ def evaluate_deadlines_and_silence(db: Session, *, reminder_after_hours: float =
                 db.add(
                     AuditLog(
                         ticket_id=g.ticket_id,
-                        actor="SILENCE_MONITOR",
+                        actor="AI_SYSTEM",
                         model="connectivity-silence-policy",
                         confidence=1.0,
                         timestamp=now_eff,
@@ -647,7 +653,7 @@ def evaluate_deadlines_and_silence(db: Session, *, reminder_after_hours: float =
                     db.add(
                         AuditLog(
                             ticket_id=g.ticket_id,
-                            actor="SILENCE_MONITOR",
+                            actor="AI_SYSTEM",
                             model="connectivity-silence-policy",
                             confidence=1.0,
                             timestamp=now_eff,

@@ -131,6 +131,7 @@ export default function OfficerQueue({
   const [actionFeedback, setActionFeedback] = useState(null);
   const [drawerError, setDrawerError] = useState("");
   const [confirmingClusterId, setConfirmingClusterId] = useState(null);
+<<<<<<< HEAD
   const [rebuildingMemory, setRebuildingMemory] = useState(false);
   const [memoryFeedback, setMemoryFeedback] = useState("");
 
@@ -149,6 +150,12 @@ export default function OfficerQueue({
       setRebuildingMemory(false);
     }
   };
+=======
+  const [clusterActionNote, setClusterActionNote] = useState("");
+  const [clusterHumanOverride, setClusterHumanOverride] = useState(false);
+  const [updatingCluster, setUpdatingCluster] = useState(false);
+  const [clusterActionFeedback, setClusterActionFeedback] = useState(null);
+>>>>>>> 61ffd8d19ee02f3fe597ef425739ac63475d9db0
 
   // Officer Console top-level aligned section tabs
   const [activeSectionTab, setActiveSectionTab] = useState("triage"); // "triage" | "sla" | "duplicates" | "hotspots" | "governance"
@@ -177,6 +184,13 @@ export default function OfficerQueue({
   const [approvingInspectionKey, setApprovingInspectionKey] = useState(null);
   const [inspectionFeedback, setInspectionFeedback] = useState(null);
 
+  // Mock Grievance History (800-case RAG & Duration corpus explorer)
+  const [historyData, setHistoryData] = useState(null);
+  const [historyLoading, setHistoryLoading] = useState(false);
+  const [historyActorFilter, setHistoryActorFilter] = useState("ALL");
+  const [historyTalukaFilter, setHistoryTalukaFilter] = useState("");
+  const [historyQuery, setHistoryQuery] = useState("");
+
   // Drawer Extensions 03, 04, 07 state
   const [drawerTasks, setDrawerTasks] = useState([]);
   const [drawerTransfers, setDrawerTransfers] = useState([]);
@@ -203,9 +217,39 @@ export default function OfficerQueue({
     }
   }, []);
 
+  const loadHistoricalCorpus = useCallback(
+    async ({
+      q = historyQuery,
+      taluka = historyTalukaFilter,
+      resolution_actor = historyActorFilter,
+    } = {}) => {
+      setHistoryLoading(true);
+      try {
+        const res = await api.grievanceHistory({
+          q: q.trim() || undefined,
+          taluka: taluka || undefined,
+          resolution_actor: resolution_actor !== "ALL" ? resolution_actor : undefined,
+          limit: 25,
+        });
+        setHistoryData(res);
+      } catch {
+        // Keep last loaded data on transient failure
+      } finally {
+        setHistoryLoading(false);
+      }
+    },
+    [historyQuery, historyTalukaFilter, historyActorFilter]
+  );
+
   useEffect(() => {
     loadGovernanceState();
   }, [loadGovernanceState]);
+
+  useEffect(() => {
+    if (activeSectionTab === "governance" && workbenchTab === "history") {
+      loadHistoricalCorpus();
+    }
+  }, [activeSectionTab, workbenchTab, loadHistoricalCorpus]);
 
   const loadDrawerDetails = useCallback(async (ticketId) => {
     if (!ticketId) return;
@@ -494,7 +538,8 @@ export default function OfficerQueue({
     const escalationAuditMap = new Map();
     (observability?.audit_logs || []).forEach((a) => {
       if (
-        a.action_type === "PREEMPTIVE_SLA_ESCALATION" &&
+        (a.action_type === "PREEMPTIVE_SLA_ESCALATION" ||
+          a.action_type === "PREEMPTIVE_SLA_SCAN_ALERT") &&
         a.ticket_id &&
         !escalationAuditMap.has(a.ticket_id)
       ) {
@@ -792,6 +837,35 @@ export default function OfficerQueue({
       await onDataChanged();
     } finally {
       setConfirmingClusterId(null);
+    }
+  };
+
+  const handleClusterStatusUpdate = async (incidentId, newStatus) => {
+    if (!incidentId || updatingCluster) return;
+    setUpdatingCluster(true);
+    setClusterActionFeedback(null);
+    try {
+      const note =
+        clusterActionNote.trim() ||
+        (newStatus === "Resolved"
+          ? "Root incident resolved by authorized officer across linked reports."
+          : `Incident cluster marked ${newStatus} by officer.`);
+      const res = await api.updateIncidentClusterStatus(incidentId, {
+        status: newStatus,
+        resolution_text: newStatus === "Resolved" ? note : undefined,
+        officer_name: user?.name || "District Duty Officer",
+        notes: note,
+        human_verified_override: clusterHumanOverride,
+      });
+      setClusterActionNote("");
+      setClusterActionFeedback(res);
+      await onDataChanged();
+    } catch (err) {
+      setClusterActionFeedback({
+        error: err.message || "Failed to update incident cluster.",
+      });
+    } finally {
+      setUpdatingCluster(false);
     }
   };
 
@@ -1493,10 +1567,10 @@ export default function OfficerQueue({
                                 {section.meta?.holistic_priority_score ?? firstTicket?.holistic_priority_score ?? "—"}
                               </strong>
                             </span>
-                            {section.meta?.status === "CONFIRMED" ? (
+                            {section.meta?.status === "CONFIRMED" || section.meta?.status === "RESOLVED" ? (
                               <span className="v-chip">
                                 <span className="w-1.5 h-1.5 rounded-full bg-[#15803d]" />
-                                <span className="text-[#15803d]">CONFIRMED</span>
+                                <span className="text-[#15803d]">{section.meta.status}</span>
                               </span>
                             ) : (
                               section.incidentId &&
@@ -1658,10 +1732,10 @@ export default function OfficerQueue({
                               {grp.holistic_priority_score}
                             </strong>
                           </div>
-                          {grp.status === "CONFIRMED" ? (
+                          {grp.status === "CONFIRMED" || grp.status === "RESOLVED" ? (
                             <span className="v-chip">
                               <span className="w-1.5 h-1.5 rounded-full bg-[#15803d]" />
-                              <span className="text-[#15803d]">CONFIRMED</span>
+                              <span className="text-[#15803d]">{grp.status}</span>
                             </span>
                           ) : (
                             <button
@@ -1770,45 +1844,143 @@ export default function OfficerQueue({
                       No tickets visible under current scope for this group.
                     </p>
                   ) : (
-                    <div className="divide-y divide-[#dfe3dc] border border-[#dfe3dc] bg-[#f7f6f1]">
-                      {selectedDuplicateGroup.tickets.map((t) => (
-                        <button
-                          key={t.ticket_id}
-                          type="button"
-                          onClick={() => openTicketDrawer(t)}
-                          className="w-full text-left p-3 hover:bg-[#edf0e9] transition flex flex-wrap items-center justify-between gap-3 text-xs"
-                        >
-                          <div className="min-w-0 flex-1 space-y-1">
-                            <div className="flex flex-wrap items-center gap-2 font-mono">
-                              <span className="text-[#28645b] font-bold">
-                                {t.ticket_id}
-                              </span>
-                              <span className="text-[#647478]">•</span>
-                              <span className="text-[#0d2429]">
-                                {t.identity_hiding ? t.citizen_name : t.citizen_name || "Anonymous"}
-                              </span>
-                              <span className="text-[#647478]">
-                                • {String(t.created_at || "").slice(0, 10) || "Recent"}
-                              </span>
-                            </div>
-                            <p className="text-[#0d2429] truncate">
-                              {t.description || t.raw_input}
+                    <>
+                      <div className="p-3 border border-[#dfe3dc] bg-[#f7f6f1] space-y-2.5">
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <span className="font-mono text-[11px] font-semibold uppercase tracking-wider text-[#28645b]">
+                            Group Action • Update All Linked Tickets &amp; Notify Each Citizen
+                          </span>
+                          <label className="inline-flex items-center gap-1.5 font-mono text-[11px] text-[#647478] cursor-pointer">
+                            <input
+                              type="checkbox"
+                              checked={clusterHumanOverride}
+                              onChange={(e) => setClusterHumanOverride(e.target.checked)}
+                              className="rounded border-[#dfe3dc]"
+                            />
+                            <span>Human Sign-Off Override</span>
+                          </label>
+                        </div>
+                        <div className="flex flex-wrap items-center gap-2">
+                          <input
+                            type="text"
+                            value={clusterActionNote}
+                            onChange={(e) => setClusterActionNote(e.target.value)}
+                            placeholder="Resolution / status note sent individually to every citizen in this group..."
+                            className="flex-1 min-w-[220px] bg-white rounded-xl border border-[#dfe3dc] px-3 py-1.5 text-xs text-[#0d2429] placeholder:text-[#647478]/65 focus:outline-none focus:border-[#28645b]"
+                          />
+                          <button
+                            type="button"
+                            disabled={updatingCluster}
+                            onClick={() =>
+                              handleClusterStatusUpdate(
+                                selectedDuplicateGroup.incident_id,
+                                "Approved"
+                              )
+                            }
+                            className="btn-pill btn-ghost px-3 py-1.5 font-mono text-[11px] disabled:opacity-40"
+                          >
+                            Approve Group
+                          </button>
+                          <button
+                            type="button"
+                            disabled={updatingCluster}
+                            onClick={() =>
+                              handleClusterStatusUpdate(
+                                selectedDuplicateGroup.incident_id,
+                                "In Progress"
+                              )
+                            }
+                            className="btn-pill btn-ghost px-3 py-1.5 font-mono text-[11px] disabled:opacity-40"
+                          >
+                            Mark In Progress
+                          </button>
+                          <button
+                            type="button"
+                            disabled={updatingCluster}
+                            onClick={() =>
+                              handleClusterStatusUpdate(
+                                selectedDuplicateGroup.incident_id,
+                                "Resolved"
+                              )
+                            }
+                            className="btn-pill btn-dark px-3.5 py-1.5 font-mono text-[11px] disabled:opacity-40"
+                          >
+                            {updatingCluster
+                              ? "Updating..."
+                              : "Resolve All & Notify Every Citizen"}
+                          </button>
+                        </div>
+                        {clusterActionFeedback &&
+                          (clusterActionFeedback.error ? (
+                            <p className="font-mono text-[11px] text-[#991b1b]">
+                              {clusterActionFeedback.error}
                             </p>
-                            <div className="font-mono text-[11px] text-[#647478] truncate">
-                              {t.location || t.taluka || "N/A"} • {t.department_name || t.department_id}
+                          ) : (
+                            <div className="font-mono text-[11px] space-y-1 text-[#0d2429]">
+                              <div className="text-[#15803d] font-semibold">
+                                Updated {clusterActionFeedback.updated_count}/
+                                {clusterActionFeedback.total_linked} ticket(s) in{" "}
+                                {clusterActionFeedback.incident_id} (Cluster:{" "}
+                                {clusterActionFeedback.cluster_status})
+                                {clusterActionFeedback.updated_tickets?.length > 0
+                                  ? ` — Individual Email & SMS sent for ${clusterActionFeedback.updated_tickets
+                                      .map((u) => u.ticket_id)
+                                      .join(", ")}`
+                                  : ""}
+                              </div>
+                              {Array.isArray(clusterActionFeedback.skipped_tickets) &&
+                                clusterActionFeedback.skipped_tickets.length > 0 && (
+                                  <div className="text-[#b45309]">
+                                    Skipped ({clusterActionFeedback.skipped_tickets.length}):{" "}
+                                    {clusterActionFeedback.skipped_tickets
+                                      .map((s) => `${s.ticket_id} (${s.reason})`)
+                                      .join(" • ")}
+                                  </div>
+                                )}
                             </div>
-                          </div>
-                          <div className="flex flex-wrap items-center gap-1.5 shrink-0">
-                            <ApprovalBadge grievance={t} />
-                            <StatusPill status={t.status} />
-                            <span className="v-chip">
-                              <span className="w-1.5 h-1.5 rounded-full bg-[#b45309]" />
-                              <span>{Math.round((t.predicted_breach_risk || 0) * 100)}% SLA</span>
-                            </span>
-                          </div>
-                        </button>
-                      ))}
-                    </div>
+                          ))}
+                      </div>
+
+                      <div className="divide-y divide-[#dfe3dc] border border-[#dfe3dc] bg-[#f7f6f1]">
+                        {selectedDuplicateGroup.tickets.map((t) => (
+                          <button
+                            key={t.ticket_id}
+                            type="button"
+                            onClick={() => openTicketDrawer(t)}
+                            className="w-full text-left p-3 hover:bg-[#edf0e9] transition flex flex-wrap items-center justify-between gap-3 text-xs"
+                          >
+                            <div className="min-w-0 flex-1 space-y-1">
+                              <div className="flex flex-wrap items-center gap-2 font-mono">
+                                <span className="text-[#28645b] font-bold">
+                                  {t.ticket_id}
+                                </span>
+                                <span className="text-[#647478]">•</span>
+                                <span className="text-[#0d2429]">
+                                  {t.identity_hiding ? t.citizen_name : t.citizen_name || "Anonymous"}
+                                </span>
+                                <span className="text-[#647478]">
+                                  • {String(t.created_at || "").slice(0, 10) || "Recent"}
+                                </span>
+                              </div>
+                              <p className="text-[#0d2429] truncate">
+                                {t.description || t.raw_input}
+                              </p>
+                              <div className="font-mono text-[11px] text-[#647478] truncate">
+                                {t.location || t.taluka || "N/A"} • {t.department_name || t.department_id}
+                              </div>
+                            </div>
+                            <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+                              <ApprovalBadge grievance={t} />
+                              <StatusPill status={t.status} />
+                              <span className="v-chip">
+                                <span className="w-1.5 h-1.5 rounded-full bg-[#b45309]" />
+                                <span>{Math.round((t.predicted_breach_risk || 0) * 100)}% SLA</span>
+                              </span>
+                            </div>
+                          </button>
+                        ))}
+                      </div>
+                    </>
                   )}
                 </div>
               )}
@@ -1889,40 +2061,99 @@ export default function OfficerQueue({
                           Click dept to open filtered queue
                         </span>
                       </div>
-                      <div className="space-y-2 max-h-64 overflow-y-auto pr-1">
+                      <div className="space-y-2 max-h-72 overflow-y-auto pr-1">
                         {bottlenecks.map((b) => (
-                          <button
+                          <div
                             key={b.department_id}
-                            type="button"
-                            onClick={() => {
-                              setDepartmentFilter(b.department_id);
-                              setActiveSectionTab("triage");
-                            }}
-                            className={`w-full text-left p-2.5 border text-xs flex items-center justify-between gap-3 transition ${
+                            className={`p-3 border text-xs space-y-2 transition ${
                               departmentFilter === b.department_id
                                 ? "border-[#28645b] bg-[#edf0e9]"
-                                : "border-[#dfe3dc] bg-[#f7f6f1] hover:bg-[#edf0e9]"
+                                : "border-[#dfe3dc] bg-[#f7f6f1]"
                             }`}
                           >
-                            <div className="min-w-0">
-                              <div className="font-medium text-[#0d2429] truncate">
-                                <span className="font-mono text-[#28645b]">{b.department_id}</span> • {b.department_name}
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setDepartmentFilter(b.department_id);
+                                setActiveSectionTab("triage");
+                              }}
+                              className="w-full text-left flex items-start justify-between gap-3 hover:opacity-85"
+                            >
+                              <div className="min-w-0">
+                                <div className="font-medium text-[#0d2429] truncate">
+                                  <span className="font-mono text-[#28645b]">{b.department_id}</span> • {b.department_name}
+                                </div>
+                                <div className="font-mono text-[11px] text-[#647478] mt-0.5 flex flex-wrap gap-x-2.5 gap-y-0.5">
+                                  <span>ACTIVE: {b.active_tickets}</span>
+                                  <span>OVERDUE: {b.overdue_tickets ?? 0}</span>
+                                  <span>REVIEW: {b.human_review_backlog}</span>
+                                  <span>L2/L3: {b.escalated_l2_l3 ?? 0}</span>
+                                  <span>BLOCKED TASKS: {b.blocked_tasks ?? 0}</span>
+                                  <span>AVG AGE: {b.avg_age_hours ?? 0}h</span>
+                                </div>
                               </div>
-                              <div className="font-mono text-[11px] text-[#647478]">
-                                ACTIVE: {b.active_tickets} • REVIEW BACKLOG: {b.human_review_backlog}
-                              </div>
-                            </div>
-                            <span className="v-chip shrink-0">
-                              <span
-                                className={`w-1.5 h-1.5 rounded-full ${
-                                  b.at_risk_tickets > 0 ? "bg-[#b45309]" : "bg-[#15803d]"
-                                }`}
-                              />
-                              <span className={b.at_risk_tickets > 0 ? "text-[#0d2429]" : "text-[#15803d]"}>
-                                {b.at_risk_tickets} AT RISK
+                              <span className="v-chip shrink-0">
+                                <span
+                                  className={`w-1.5 h-1.5 rounded-full ${
+                                    (b.overdue_tickets || 0) > 0
+                                      ? "bg-[#b91c1c]"
+                                      : b.at_risk_tickets > 0
+                                      ? "bg-[#b45309]"
+                                      : "bg-[#15803d]"
+                                  }`}
+                                />
+                                <span className={b.at_risk_tickets > 0 ? "text-[#0d2429]" : "text-[#15803d]"}>
+                                  {b.at_risk_tickets} AT RISK
+                                </span>
                               </span>
-                            </span>
-                          </button>
+                            </button>
+
+                            {(b.top_bottleneck_talukas?.length > 0 || b.top_bottleneck_categories?.length > 0 || b.oldest_ticket_id) && (
+                              <div className="pt-1.5 border-t border-[#dfe3dc]/80 flex flex-wrap items-center gap-1.5 font-mono text-[10px]">
+                                {b.oldest_ticket_id && (
+                                  <span className="px-2 py-0.5 bg-white border border-[#dfe3dc] text-[#647478]">
+                                    OLDEST: {b.oldest_ticket_id} ({b.oldest_age_hours}h)
+                                  </span>
+                                )}
+                                {(b.top_bottleneck_talukas || []).map((tl) => (
+                                  <button
+                                    key={tl.taluka}
+                                    type="button"
+                                    onClick={() => {
+                                      setTalukaFilter((prev) => (prev === tl.taluka ? "ALL" : tl.taluka));
+                                      setActiveSectionTab("triage");
+                                    }}
+                                    className={`px-2 py-0.5 border transition ${
+                                      talukaFilter === tl.taluka
+                                        ? "bg-[#28645b] text-white border-[#28645b]"
+                                        : "bg-white text-[#0d2429] border-[#dfe3dc] hover:border-[#28645b]"
+                                    }`}
+                                  >
+                                    {tl.taluka}: {tl.count} ({tl.at_risk} risk)
+                                  </button>
+                                ))}
+                                {(b.top_bottleneck_categories || []).map((ct) => (
+                                  <button
+                                    key={ct.category_id}
+                                    type="button"
+                                    onClick={() => {
+                                      setSearchQuery((prev) =>
+                                        prev === ct.category_id ? "" : ct.category_id
+                                      );
+                                      setActiveSectionTab("triage");
+                                    }}
+                                    className={`px-2 py-0.5 border transition ${
+                                      searchQuery === ct.category_id
+                                        ? "bg-[#0d2429] text-white border-[#0d2429]"
+                                        : "bg-white text-[#28645b] border-[#dfe3dc] hover:border-[#28645b]"
+                                    }`}
+                                  >
+                                    {ct.category_id}: {ct.count}
+                                  </button>
+                                ))}
+                              </div>
+                            )}
+                          </div>
                         ))}
                       </div>
                     </div>
@@ -2152,6 +2383,17 @@ export default function OfficerQueue({
                   }`}
                 >
                   Simulated Clock Controls
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setWorkbenchTab("history")}
+                  className={`rounded-full px-3.5 py-1.5 font-bold text-[11px] border transition ${
+                    workbenchTab === "history"
+                      ? "bg-[#0d2429] text-white border-[#0d2429]"
+                      : "bg-[#f7f6f1] text-[#647478] border-[#dfe3dc] hover:text-[#0d2429]"
+                  }`}
+                >
+                  Historical Corpus ({historyData?.filtered_total || 800} Cases)
                 </button>
               </div>
               <span className="font-mono text-[11px] text-[#647478]">
@@ -2440,6 +2682,169 @@ export default function OfficerQueue({
                 <p className="font-mono text-[11px] text-[#647478]">
                   Advancing the simulated clock automatically runs the escalation &amp; silence scheduler across all disputed tickets, silent drafts, and overdue deadlines without losing original <code>created_at</code>.
                 </p>
+              </div>
+            )}
+
+            {workbenchTab === "history" && (
+              <div className="p-3.5 bg-[#f7f6f1] border border-[#dfe3dc] space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <div className="font-mono text-[11px] uppercase tracking-wider text-[#0d2429] font-semibold">
+                      Mock Grievance History Corpus (FAISS RAG + Predictive p80)
+                    </div>
+                    <p className="text-[11px] text-[#647478] mt-0.5">
+                      Anonymised historical cases demonstrating <code>HUMAN_OFFICER</code> vs{" "}
+                      <code>AI_SYSTEM_DEMO</code> resolution actor tagging, turnaround durations, and feedback.
+                    </p>
+                  </div>
+                  <div className="flex flex-wrap gap-1.5">
+                    {[
+                      {
+                        key: "ALL",
+                        label: `ALL (${historyData?.filtered_total ?? 800})`,
+                      },
+                      {
+                        key: "HUMAN_OFFICER",
+                        label: `HUMAN_OFFICER (${historyData?.actor_breakdown?.HUMAN_OFFICER ?? "—"})`,
+                      },
+                      {
+                        key: "AI_SYSTEM_DEMO",
+                        label: `AI_SYSTEM_DEMO (${historyData?.actor_breakdown?.AI_SYSTEM_DEMO ?? "—"})`,
+                      },
+                      {
+                        key: "NOT_RESOLVED",
+                        label: `NOT_RESOLVED (${historyData?.actor_breakdown?.NOT_RESOLVED ?? "—"})`,
+                      },
+                    ].map((opt) => (
+                      <button
+                        key={opt.key}
+                        type="button"
+                        onClick={() => setHistoryActorFilter(opt.key)}
+                        className={`rounded-full px-2.5 py-1 font-mono text-[10.5px] border transition ${
+                          historyActorFilter === opt.key
+                            ? "bg-[#0d2429] text-[#d8f27b] border-[#0d2429] font-bold"
+                            : "bg-white text-[#0d2429] border-[#dfe3dc] hover:border-[#28645b]"
+                        }`}
+                      >
+                        {opt.label}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                <div className="flex flex-wrap items-center gap-2">
+                  <input
+                    type="text"
+                    value={historyQuery}
+                    onChange={(e) => setHistoryQuery(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter") {
+                        e.preventDefault();
+                        loadHistoricalCorpus();
+                      }
+                    }}
+                    placeholder="Search GRV- ID, complaint text, or locality..."
+                    className="flex-1 min-w-[200px] bg-white rounded-xl border border-[#dfe3dc] px-3 py-1.5 text-xs text-[#0d2429] placeholder:text-[#647478]/65 focus:outline-none focus:border-[#28645b]"
+                  />
+                  <select
+                    aria-label="Filter history by taluka"
+                    value={historyTalukaFilter}
+                    onChange={(e) => setHistoryTalukaFilter(e.target.value)}
+                    className="bg-white rounded-xl border border-[#dfe3dc] px-2.5 py-1.5 font-mono text-[11px] text-[#0d2429] focus:outline-none focus:border-[#28645b]"
+                  >
+                    <option value="">All Talukas</option>
+                    {talukas.map((tal) => (
+                      <option key={tal} value={tal}>
+                        {tal}
+                      </option>
+                    ))}
+                  </select>
+                  <button
+                    type="button"
+                    disabled={historyLoading}
+                    onClick={() => loadHistoricalCorpus()}
+                    className="btn-pill btn-dark px-3 py-1.5 font-mono text-[11px] disabled:opacity-40"
+                  >
+                    {historyLoading ? "Loading..." : "Search Corpus"}
+                  </button>
+                </div>
+
+                <div className="space-y-2 max-h-80 overflow-y-auto pr-1">
+                  {historyLoading && !historyData ? (
+                    <p className="font-mono text-xs text-[#647478]">
+                      Loading historical grievance records...
+                    </p>
+                  ) : (historyData?.history || []).length === 0 ? (
+                    <p className="font-mono text-xs text-[#647478]">
+                      No historical records matched the selected filter.
+                    </p>
+                  ) : (
+                    (historyData?.history || []).map((rec) => {
+                      const isAiActor = rec.resolution_actor === "AI_SYSTEM_DEMO";
+                      const isHumanActor = rec.resolution_actor === "HUMAN_OFFICER";
+                      return (
+                        <div
+                          key={rec.grievance_id}
+                          className="p-3 bg-white border border-[#dfe3dc] text-xs space-y-1.5"
+                        >
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <div className="flex flex-wrap items-center gap-1.5 font-mono">
+                              <span className="text-[#28645b] font-bold">
+                                {rec.grievance_id}
+                              </span>
+                              <span className="text-[#647478]">
+                                • {rec.category_id} • {rec.broad_location_locality || "N/A"},{" "}
+                                {rec.broad_location_taluka || "Nanded"}
+                              </span>
+                            </div>
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              <span className="v-chip">
+                                <span
+                                  className="w-1.5 h-1.5 rounded-full"
+                                  style={{
+                                    backgroundColor: isAiActor
+                                      ? "#28645b"
+                                      : isHumanActor
+                                      ? "#15803d"
+                                      : "#647478",
+                                  }}
+                                />
+                                <span className="text-[#0d2429]">
+                                  {rec.resolution_actor || "UNKNOWN"}
+                                </span>
+                              </span>
+                              {rec.duration_days !== null &&
+                                rec.duration_days !== undefined && (
+                                  <span className="v-chip">
+                                    <span className="w-1.5 h-1.5 rounded-full bg-[#b45309]" />
+                                    <span className="text-[#0d2429]">
+                                      {rec.duration_days}d duration
+                                    </span>
+                                  </span>
+                                )}
+                              {rec.citizen_feedback &&
+                                rec.citizen_feedback !== "Not yet provided" && (
+                                  <span className="v-chip">
+                                    <span className="w-1.5 h-1.5 rounded-full bg-[#b9c6db]" />
+                                    <span className="text-[#0d2429]">
+                                      {rec.citizen_feedback}
+                                    </span>
+                                  </span>
+                                )}
+                            </div>
+                          </div>
+                          <p className="text-[#0d2429]">{rec.complaint_text}</p>
+                          {rec.resolution_text && (
+                            <p className="font-mono text-[11px] text-[#15803d]">
+                              <strong>RESOLUTION ({rec.submission_date} → {rec.resolution_date}):</strong>{" "}
+                              {rec.resolution_text}
+                            </p>
+                          )}
+                        </div>
+                      );
+                    })
+                  )}
+                </div>
               </div>
             )}
           </div>
@@ -2925,6 +3330,7 @@ export default function OfficerQueue({
 
               {selectedTicket.retrieved_precedents?.length > 0 ? (
                 <div className="space-y-2">
+<<<<<<< HEAD
                   {selectedTicket.retrieved_precedents.map((p, idx) => (
                     <div
                       key={`${p.grievance_id || idx}-${idx}`}
@@ -2973,16 +3379,80 @@ export default function OfficerQueue({
                         )}
                         {p.citizen_feedback && p.citizen_feedback !== "Not yet provided" && (
                           <span>FEEDBACK: {p.citizen_feedback}</span>
+=======
+                  {selectedTicket.retrieved_precedents.map((p, idx) => {
+                    const isAiActor = p.resolution_actor === "AI_SYSTEM_DEMO";
+                    const isHumanActor = p.resolution_actor === "HUMAN_OFFICER";
+                    return (
+                      <div
+                        key={idx}
+                        className="p-3 border border-[#dfe3dc] bg-[#f7f6f1] text-xs space-y-1.5"
+                      >
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <div className="font-mono text-[#28645b]">
+                            {p.grievance_id} ({p.category_id})
+                            {(p.broad_location_locality || p.broad_location_taluka) && (
+                              <span className="text-[#647478]">
+                                {" "}
+                                • {p.broad_location_locality || "N/A"},{" "}
+                                {p.broad_location_taluka || "Nanded"}
+                              </span>
+                            )}
+                          </div>
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            {p.resolution_actor && (
+                              <span className="v-chip">
+                                <span
+                                  className="w-1.5 h-1.5 rounded-full"
+                                  style={{
+                                    backgroundColor: isAiActor
+                                      ? "#28645b"
+                                      : isHumanActor
+                                      ? "#15803d"
+                                      : "#647478",
+                                  }}
+                                />
+                                <span className="text-[#0d2429]">
+                                  {p.resolution_actor}
+                                </span>
+                              </span>
+                            )}
+                            {p.duration_days !== null &&
+                              p.duration_days !== undefined && (
+                                <span className="v-chip">
+                                  <span className="w-1.5 h-1.5 rounded-full bg-[#b45309]" />
+                                  <span className="text-[#0d2429]">
+                                    {p.duration_days}d
+                                  </span>
+                                </span>
+                              )}
+                            {p.citizen_feedback &&
+                              p.citizen_feedback !== "Not yet provided" && (
+                                <span className="v-chip">
+                                  <span className="w-1.5 h-1.5 rounded-full bg-[#b9c6db]" />
+                                  <span className="text-[#0d2429]">
+                                    {p.citizen_feedback}
+                                  </span>
+                                </span>
+                              )}
+                            <span className="v-chip">
+                              <span className="w-1.5 h-1.5 rounded-full bg-[#28645b]" />
+                              <span className="text-[#0d2429]">
+                                COSINE SIM: {(p.similarity_score * 100).toFixed(1)}%
+                              </span>
+                            </span>
+                          </div>
+                        </div>
+                        <p className="text-[#0d2429]">{p.complaint_text}</p>
+                        {p.resolution_text && (
+                          <p className="font-mono text-[11px] text-[#15803d]">
+                            <strong>PAST RESOLUTION:</strong> {p.resolution_text}
+                          </p>
+>>>>>>> 61ffd8d19ee02f3fe597ef425739ac63475d9db0
                         )}
                       </div>
-                      <p className="text-[#0d2429]">{p.complaint_text}</p>
-                      {p.resolution_text && (
-                        <p className="font-mono text-[11px] text-[#15803d]">
-                          <strong>PAST RESOLUTION:</strong> {p.resolution_text}
-                        </p>
-                      )}
-                    </div>
-                  ))}
+                    );
+                  })}
                 </div>
               ) : (
                 <p className="font-mono text-xs text-[#647478]">
@@ -3257,13 +3727,19 @@ export default function OfficerQueue({
                   {drawerTimeline.audit_timeline.map((ev) => (
                     <div
                       key={ev.id}
-                      className="p-2.5 bg-white border border-[#dfe3dc] space-y-0.5"
+                      className="p-2.5 bg-white border border-[#dfe3dc] space-y-1"
                     >
-                      <div className="flex items-center justify-between font-mono text-[10px]">
-                        <span className="text-[#28645b]">{ev.action_type}</span>
+                      <div className="flex flex-wrap items-center justify-between gap-1 font-mono text-[10px]">
+                        <span className="font-bold text-[#28645b]">{ev.action_type}</span>
                         <span className="text-[#647478]">
-                          {ev.actor} • {String(ev.timestamp || "").slice(0, 19).replace("T", " ")}
+                          <strong className="text-[#0d2429]">{ev.actor}</strong>
+                          {" • "}
+                          {String(ev.timestamp || "").slice(0, 19).replace("T", " ")}
                         </span>
+                      </div>
+                      <div className="font-mono text-[10px] text-[#647478]">
+                        Model: {ev.model || "n/a"} • Conf:{" "}
+                        {ev.confidence != null ? `${Math.round(ev.confidence * 100)}%` : "n/a"}
                       </div>
                       <p className="text-[11px] text-[#0d2429]">{ev.reasoning}</p>
                     </div>

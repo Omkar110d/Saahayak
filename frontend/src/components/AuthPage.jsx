@@ -6,6 +6,8 @@ import { BrandLogo, StatusChip } from "./LandingPage";
 export default function AuthPage({
   initialMode = "login",
   initialRole = "citizen",
+  initialResetToken = "",
+  onResetTokenConsumed,
   talukas = [],
   onAuthenticated,
   onSwitchPortal,
@@ -13,14 +15,18 @@ export default function AuthPage({
 }) {
   const [role, setRole] = useState(initialRole); // "citizen" | "officer"
   const [mode, setMode] = useState(() =>
-    initialRole === "officer" ? "login" : initialMode
+    initialResetToken ? "forgot" : initialRole === "officer" ? "login" : initialMode
   ); // "login" | "signup" | "forgot"
   const [name, setName] = useState("");
   const [email, setEmail] = useState("");
   const [contact, setContact] = useState("");
   const [taluka, setTaluka] = useState("Ardhapur");
   const [password, setPassword] = useState("");
-  const [resetStep, setResetStep] = useState("request"); // "request" | "verify"
+  const [resetStep, setResetStep] = useState(() =>
+    initialResetToken ? "verify" : "request"
+  ); // "request" | "verify"
+  const [verifiedLinkToken, setVerifiedLinkToken] = useState(initialResetToken || "");
+  const [verifyingToken, setVerifyingToken] = useState(Boolean(initialResetToken));
   const [resetCode, setResetCode] = useState("");
   const [newPassword, setNewPassword] = useState("");
   const [confirmPassword, setConfirmPassword] = useState("");
@@ -33,10 +39,15 @@ export default function AuthPage({
   const [error, setError] = useState("");
 
   useEffect(() => {
-    setMode(role === "officer" ? "login" : initialMode);
-  }, [initialMode, role]);
+    if (initialResetToken) {
+      setMode("forgot");
+      return;
+    }
+    setMode(role === "officer" && initialMode === "signup" ? "login" : initialMode);
+  }, [initialMode, role, initialResetToken]);
 
   useEffect(() => {
+    if (initialResetToken) return;
     setRole(initialRole);
     if (initialRole === "officer") {
       setMode("login");
@@ -44,7 +55,44 @@ export default function AuthPage({
     setError("");
     setStatusMessage("");
     setPreviewCode("");
-  }, [initialRole]);
+  }, [initialRole, initialResetToken]);
+
+  useEffect(() => {
+    if (!initialResetToken) {
+      setVerifiedLinkToken("");
+      setVerifyingToken(false);
+      return undefined;
+    }
+    let cancelled = false;
+    setVerifyingToken(true);
+    setMode("forgot");
+    setResetStep("verify");
+    setError("");
+    setStatusMessage("");
+    api
+      .verifyResetToken(initialResetToken)
+      .then((res) => {
+        if (cancelled) return;
+        setVerifiedLinkToken(initialResetToken);
+        if (res.email) setEmail(res.email);
+        if (res.role === "officer" || res.role === "citizen") setRole(res.role);
+        setStatusMessage(
+          `Email link verified for ${res.email}. Enter and confirm your new password below.`
+        );
+      })
+      .catch((err) => {
+        if (cancelled) return;
+        setVerifiedLinkToken("");
+        setResetStep("request");
+        setError(err.message || "Reset link is invalid or expired.");
+      })
+      .finally(() => {
+        if (!cancelled) setVerifyingToken(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [initialResetToken]);
 
   const isOfficer = role === "officer";
   const activeMode = isOfficer && mode === "signup" ? "login" : mode;
@@ -96,6 +144,7 @@ export default function AuthPage({
   const openForgotPassword = () => {
     setMode("forgot");
     setResetStep("request");
+    setVerifiedLinkToken("");
     setResetCode("");
     setNewPassword("");
     setConfirmPassword("");
@@ -109,6 +158,7 @@ export default function AuthPage({
     setError("");
     setStatusMessage("");
     setPreviewCode("");
+    setVerifiedLinkToken("");
     const cleanEmail = email.trim();
     if (!cleanEmail) {
       setError("Please enter your registered email address.");
@@ -122,7 +172,7 @@ export default function AuthPage({
       });
       setStatusMessage(
         res.message ||
-          `If an account exists for ${cleanEmail}, a 6-digit reset code has been sent.`
+          `If an account exists for ${cleanEmail}, a verification email with a Reset Password link and 6-digit OTP has been sent.`
       );
       setPreviewCode(res.preview_code || "");
       setResetStep("verify");
@@ -143,19 +193,28 @@ export default function AuthPage({
     }
     setLoading(true);
     try {
-      const res = await api.resetPassword({
-        email: email.trim(),
-        code: resetCode.trim(),
-        new_password: newPassword,
-        expected_role: role,
-      });
+      const payload = verifiedLinkToken
+        ? {
+            reset_token: verifiedLinkToken,
+            new_password: newPassword,
+          }
+        : {
+            email: email.trim(),
+            code: resetCode.trim(),
+            new_password: newPassword,
+            expected_role: role,
+          };
+      const res = await api.resetPassword(payload);
+      if (res.email) setEmail(res.email);
       setMode("login");
       setResetStep("request");
+      setVerifiedLinkToken("");
       setResetCode("");
       setNewPassword("");
       setConfirmPassword("");
       setPassword("");
       setPreviewCode("");
+      if (onResetTokenConsumed) onResetTokenConsumed();
       setStatusMessage(
         res.message ||
           "Password updated successfully. Sign in with your new password."
@@ -290,9 +349,13 @@ export default function AuthPage({
                   Forgot Password Recovery
                 </div>
                 <div className="text-[11px] text-[#647478]">
-                  {resetStep === "request"
-                    ? "Enter your account email to receive a 6-digit verification code"
-                    : `Enter the 6-digit code sent to ${email.trim()}`}
+                  {verifyingToken
+                    ? "Verifying your email reset link..."
+                    : verifiedLinkToken
+                    ? `Email link verified for ${email.trim() || "your account"}`
+                    : resetStep === "request"
+                    ? "Enter your account email to receive a Reset Link + 6-digit OTP"
+                    : `Click the Reset Link in your email or enter the 6-digit OTP sent to ${email.trim()}`}
                 </div>
               </div>
               <button
@@ -300,9 +363,11 @@ export default function AuthPage({
                 onClick={() => {
                   setMode("login");
                   setResetStep("request");
+                  setVerifiedLinkToken("");
                   setError("");
                   setStatusMessage("");
                   setPreviewCode("");
+                  if (onResetTokenConsumed) onResetTokenConsumed();
                 }}
                 className="text-[11px] font-bold text-[#28645b] hover:text-[#0d2429] inline-flex items-center gap-1 shrink-0"
               >
@@ -363,17 +428,18 @@ export default function AuthPage({
                   className="btn-pill btn-dark w-full py-3 text-sm disabled:opacity-50"
                 >
                   <span>
-                    {loading ? "Sending Reset Code..." : "Send 6-Digit Reset Code"}
+                    {loading ? "Sending Reset Email..." : "Send Reset Link & 6-Digit OTP"}
                   </span>
                   <ArrowUpRight className="w-4 h-4 text-[#d8f27b]" />
                 </button>
               </form>
             ) : (
               <form onSubmit={handleResetPasswordSubmit} className="space-y-3.5">
+                {!verifiedLinkToken && (
                 <div>
                   <div className="flex items-center justify-between mb-1.5">
                     <label className="block text-[10px] font-extrabold tracking-wider uppercase text-[#0d2429]">
-                      6-Digit Verification Code
+                      6-Digit OTP Verification Code
                     </label>
                     <button
                       type="button"
@@ -381,7 +447,7 @@ export default function AuthPage({
                       onClick={() => handleRequestResetCode()}
                       className="text-[11px] font-bold text-[#28645b] hover:text-[#0d2429] hover:underline disabled:opacity-40"
                     >
-                      Resend code
+                      Resend email
                     </button>
                   </div>
                   <input
@@ -391,10 +457,11 @@ export default function AuthPage({
                     maxLength={12}
                     value={resetCode}
                     onChange={(e) => setResetCode(e.target.value)}
-                    placeholder="Enter 6-digit code"
+                    placeholder="Enter 6-digit OTP code"
                     className="w-full rounded-xl border border-[#d6dcd3] bg-white px-3.5 py-2.5 text-sm font-mono tracking-[0.2em] text-center text-[#0d2429] placeholder:text-[#647478]/60 placeholder:tracking-normal focus:outline-none focus:border-[#28645b]"
                   />
                 </div>
+                )}
 
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                   <div>

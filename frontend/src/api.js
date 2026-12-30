@@ -80,6 +80,8 @@ export const api = {
       method: "POST",
       body: JSON.stringify(payload),
     }),
+  verifyResetToken: (token) =>
+    request(`/api/auth/reset-token/verify?token=${encodeURIComponent(token)}`),
   resetPassword: (payload) =>
     request("/api/auth/reset-password", {
       method: "POST",
@@ -96,6 +98,11 @@ export const api = {
       method: "POST",
       body: JSON.stringify(payload),
       ...options,
+    }),
+  reverseGeocode: (lat, lon, accuracy_m = null) =>
+    request("/api/location/reverse-geocode", {
+      method: "POST",
+      body: JSON.stringify({ lat, lon, accuracy_m }),
     }),
   verifyImage: (payload) =>
     request("/api/intake/verify-image", {
@@ -165,6 +172,11 @@ export const api = {
     }),
   confirmIncidentCluster: (incidentId, payload = {}) =>
     request(`/api/incidents/${encodeURIComponent(incidentId)}/confirm`, {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  updateIncidentClusterStatus: (incidentId, payload) =>
+    request(`/api/incidents/${encodeURIComponent(incidentId)}/status`, {
       method: "POST",
       body: JSON.stringify(payload),
     }),
@@ -252,4 +264,14 @@ export const api = {
     }),
   ticketTimeline: (ticketId) =>
     request(`/api/grievances/${encodeURIComponent(ticketId)}/timeline`),
+  grievanceHistory: (params = {}) => {
+    const search = new URLSearchParams();
+    Object.entries(params).forEach(([k, v]) => {
+      if (v !== undefined && v !== null && String(v).trim() !== "") {
+        search.set(k, String(v));
+      }
+    });
+    const qs = search.toString();
+    return request(`/api/grievances/history${qs ? `?${qs}` : ""}`);
+  },
 };

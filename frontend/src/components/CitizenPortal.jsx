@@ -11,8 +11,10 @@ import {
   History,
   Image as ImageIcon,
   Layers,
+  LocateFixed,
   Lock,
   Mail,
+  MapPin,
   Menu,
   Mic,
   PanelLeftClose,
@@ -720,6 +722,137 @@ export default function CitizenPortal({
   const [disputeReason, setDisputeReason] = useState("");
   const [disputing, setDisputing] = useState(false);
   const [confirmingResolution, setConfirmingResolution] = useState(false);
+
+  // Device GPS auto-capture state
+  const [gpsAutoEnabled, setGpsAutoEnabled] = useState(true);
+  const [deviceLocation, setDeviceLocation] = useState({
+    status: "idle", // "idle" | "locating" | "ready" | "denied" | "unavailable"
+    lat: null,
+    lon: null,
+    accuracy_m: null,
+    address: "",
+    landmark: "",
+    taluka: "",
+    display_name: "",
+    source: "",
+  });
+  const deviceLocationRef = useRef(deviceLocation);
+  deviceLocationRef.current = deviceLocation;
+
+  const captureDeviceLocation = useCallback(
+    async ({ timeoutMs = 4500 } = {}) => {
+      if (typeof navigator === "undefined" || !navigator.geolocation) {
+        const nextUnavailable = {
+          ...deviceLocationRef.current,
+          status: "unavailable",
+        };
+        setDeviceLocation(nextUnavailable);
+        deviceLocationRef.current = nextUnavailable;
+        return null;
+      }
+
+      setDeviceLocation((prev) => ({ ...prev, status: "locating" }));
+      return new Promise((resolve) => {
+        navigator.geolocation.getCurrentPosition(
+          async (pos) => {
+            const lat = pos?.coords?.latitude;
+            const lon = pos?.coords?.longitude;
+            const accuracy_m = pos?.coords?.accuracy ?? null;
+            if (typeof lat !== "number" || typeof lon !== "number") {
+              resolve(null);
+              return;
+            }
+            let geo = {
+              has_gps: true,
+              lat,
+              lon,
+              accuracy_m,
+              address: `Current GPS Spot (${lat.toFixed(4)}, ${lon.toFixed(4)})`,
+              landmark: `GPS Pin (${lat.toFixed(4)}, ${lon.toFixed(4)})`,
+              taluka: "",
+              display_name: `${lat.toFixed(4)}, ${lon.toFixed(4)}`,
+              source: "browser-coords",
+            };
+            try {
+              const res = await api.reverseGeocode(lat, lon, accuracy_m);
+              if (res && res.has_gps) {
+                geo = { ...geo, ...res };
+              }
+            } catch {
+              // Keep raw GPS coordinates if backend/network is temporarily unavailable
+            }
+            const nextReady = {
+              status: "ready",
+              lat: geo.lat ?? lat,
+              lon: geo.lon ?? lon,
+              accuracy_m: geo.accuracy_m ?? accuracy_m,
+              address: geo.address || "",
+              landmark: geo.landmark || "",
+              taluka: geo.taluka || "",
+              display_name: geo.display_name || geo.address || "",
+              source: geo.source || "gps",
+            };
+            setDeviceLocation(nextReady);
+            deviceLocationRef.current = nextReady;
+            setGpsAutoEnabled(true);
+            setDraft((prev) => {
+              if (!prev) return prev;
+              const next = { ...prev };
+              let changed = false;
+              if (!String(next.taluka || "").trim() && nextReady.taluka) {
+                next.taluka = nextReady.taluka;
+                changed = true;
+              }
+              if (!String(next.location || "").trim() && nextReady.address) {
+                next.location = nextReady.address;
+                changed = true;
+              }
+              if (!String(next.landmark || "").trim() && nextReady.landmark) {
+                next.landmark = nextReady.landmark;
+                changed = true;
+              }
+              return changed ? { ...next, gps_detected: true } : prev;
+            });
+            resolve(nextReady);
+          },
+          (geoErr) => {
+            const nextStatus = geoErr?.code === 1 ? "denied" : "idle";
+            const nextErr = {
+              ...deviceLocationRef.current,
+              status: nextStatus,
+            };
+            setDeviceLocation(nextErr);
+            deviceLocationRef.current = nextErr;
+            resolve(null);
+          },
+          {
+            enableHighAccuracy: true,
+            timeout: timeoutMs,
+            maximumAge: 60000,
+          }
+        );
+      });
+    },
+    []
+  );
+
+  useEffect(() => {
+    if (!gpsAutoEnabled || typeof navigator === "undefined" || !navigator.permissions?.query) {
+      return undefined;
+    }
+    let active = true;
+    navigator.permissions
+      .query({ name: "geolocation" })
+      .then((perm) => {
+        if (active && perm?.state === "granted") {
+          captureDeviceLocation({ timeoutMs: 4000 });
+        }
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+    };
+  }, [gpsAutoEnabled, captureDeviceLocation]);
 
   const loadSavedDrafts = useCallback(async () => {
     try {
@@ -1786,6 +1919,33 @@ export default function CitizenPortal({
       forceVoiceReply || voiceReplyEnabled || audioAttachment
     );
 
+    const isOfflineNow =
+      offlineSimulated ||
+      (typeof navigator !== "undefined" && navigator.onLine === false);
+
+    let activeGps = gpsAutoEnabled ? deviceLocationRef.current : null;
+    if (
+      gpsAutoEnabled &&
+      !isOfflineNow &&
+      activeGps?.status !== "ready" &&
+      activeGps?.status !== "denied" &&
+      activeGps?.status !== "unavailable"
+    ) {
+      activeGps = await captureDeviceLocation({ timeoutMs: 3200 });
+    }
+
+    const deviceLocationPayload =
+      gpsAutoEnabled && activeGps?.status === "ready" && activeGps.lat != null && activeGps.lon != null
+        ? {
+            lat: activeGps.lat,
+            lon: activeGps.lon,
+            accuracy_m: activeGps.accuracy_m,
+            address: activeGps.address || null,
+            landmark: activeGps.landmark || null,
+            taluka: activeGps.taluka || null,
+          }
+        : null;
+
     const currentDraftPayload = draft
       ? {
         category_id: draft.category_id,
@@ -1799,10 +1959,6 @@ export default function CitizenPortal({
         confidence: draft.confidence,
       }
       : null;
-
-    const isOfflineNow =
-      offlineSimulated ||
-      (typeof navigator !== "undefined" && navigator.onLine === false);
 
     const turnRecord = {
       id: turnId,
@@ -1837,6 +1993,7 @@ export default function CitizenPortal({
         attachments: attachmentMeta,
         conversation_history: historyForTurn,
         current_draft: currentDraftPayload,
+        device_location: deviceLocationPayload,
       },
     };
 
@@ -2437,6 +2594,7 @@ export default function CitizenPortal({
       answers_json: draftAnswers,
       idempotency_key: makeIdempotencyKey(),
       draft_id: activeDraftId || undefined,
+      draft_token: draft.draft_token || undefined,
     };
 
     if (offlineSimulated || (typeof navigator !== "undefined" && navigator.onLine === false)) {
@@ -2756,6 +2914,40 @@ export default function CitizenPortal({
         />
 
         <div className="flex items-center gap-1.5 shrink-0 pb-0.5">
+          {!selectedTicket?.ticket_id && (
+            <button
+              type="button"
+              onClick={() => {
+                setGpsAutoEnabled(true);
+                captureDeviceLocation({ timeoutMs: 5000 });
+              }}
+              title={
+                deviceLocation.status === "ready"
+                  ? `Device GPS ready (${deviceLocation.address || deviceLocation.taluka}). Click to refresh.`
+                  : deviceLocation.status === "denied"
+                  ? "Location permission denied — allow location in browser or click to retry"
+                  : "Auto-capture your device GPS address & landmark"
+              }
+              aria-label="Capture device GPS location"
+              className={`inline-flex items-center gap-1 rounded-full border px-2.5 py-1.5 font-mono text-[11px] transition max-w-[140px] ${
+                deviceLocation.status === "ready"
+                  ? "bg-[#edf6d4] border-[#b9d95e] text-[#15803d] font-bold"
+                  : deviceLocation.status === "locating"
+                  ? "bg-[#f7f6f1] border-[#28645b]/50 text-[#28645b] animate-pulse"
+                  : "bg-[#f7f6f1] border-[#dfe3dc] text-[#647478] hover:border-[#28645b] hover:text-[#0d2429]"
+              }`}
+            >
+              <LocateFixed className="w-3.5 h-3.5 shrink-0" />
+              <span className="truncate">
+                {deviceLocation.status === "locating"
+                  ? "GPS..."
+                  : deviceLocation.status === "ready"
+                  ? deviceLocation.taluka || "GPS ON"
+                  : "GPS"}
+              </span>
+            </button>
+          )}
+
           <select
             aria-label="Speech language"
             value={speechLang}
@@ -3734,6 +3926,35 @@ export default function CitizenPortal({
                             ))}
                           </select>
                         </div>
+                        <div className="sm:col-span-2 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[#dfe3dc] bg-[#f7f6f1] px-3.5 py-2 text-xs">
+                          <div className="flex items-center gap-2 min-w-0">
+                            <MapPin className="w-3.5 h-3.5 text-[#28645b] shrink-0" />
+                            <span className="font-mono text-[11px] text-[#0d2429] truncate">
+                              {deviceLocation.status === "ready"
+                                ? `Device GPS active: ${deviceLocation.address || deviceLocation.display_name}`
+                                : draft.gps_detected
+                                ? "Location auto-detected via device GPS"
+                                : deviceLocation.status === "denied"
+                                ? "Device GPS blocked in browser — enter address or allow location"
+                                : "Use device GPS to auto-fill address, taluka & landmark"}
+                            </span>
+                          </div>
+                          <button
+                            type="button"
+                            disabled={deviceLocation.status === "locating"}
+                            onClick={() => captureDeviceLocation({ timeoutMs: 5000 })}
+                            className="btn-pill btn-ghost px-2.5 py-1 text-[11px] font-mono shrink-0"
+                          >
+                            <LocateFixed className="w-3 h-3 text-[#28645b]" />
+                            <span>
+                              {deviceLocation.status === "locating"
+                                ? "Locating..."
+                                : deviceLocation.status === "ready"
+                                ? "Refresh GPS"
+                                : "Use My GPS"}
+                            </span>
+                          </button>
+                        </div>
                         <div className="space-y-1.5">
                           <label className="block font-mono text-[11px] leading-snug text-[#647478]">
                             {t.taluka} {!draft.taluka && <span className="text-[#0d2429]">*</span>}
@@ -4505,13 +4726,19 @@ function TicketSummaryCard({
               {(timelineData?.audit_timeline || []).map((ev) => (
                 <div
                   key={ev.id}
-                  className="p-2 bg-white border border-[#dfe3dc] space-y-0.5 font-mono"
+                  className="p-2 bg-white border border-[#dfe3dc] space-y-1 font-mono"
                 >
-                  <div className="flex items-center justify-between text-[10px]">
+                  <div className="flex flex-wrap items-center justify-between gap-1 text-[10px]">
                     <span className="font-bold text-[#28645b]">{ev.action_type}</span>
                     <span className="text-[#647478]">
-                      {ev.actor} • {String(ev.timestamp || "").slice(0, 19).replace("T", " ")}
+                      <strong className="text-[#0d2429]">{ev.actor}</strong>
+                      {" • "}
+                      {String(ev.timestamp || "").slice(0, 19).replace("T", " ")}
                     </span>
+                  </div>
+                  <div className="text-[10px] text-[#647478]">
+                    Model: {ev.model || "n/a"} • Conf:{" "}
+                    {ev.confidence != null ? `${Math.round(ev.confidence * 100)}%` : "n/a"}
                   </div>
                   <p className="text-[11px] text-[#0d2429]">{ev.reasoning}</p>
                 </div>

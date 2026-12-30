@@ -23,6 +23,15 @@ function getInitialPortalFromPath() {
   return null;
 }
 
+function getInitialResetTokenFromQuery() {
+  if (typeof window === "undefined") return "";
+  try {
+    return (new URLSearchParams(window.location.search).get("reset_token") || "").trim();
+  } catch {
+    return "";
+  }
+}
+
 export default function App() {
   const [auth, setAuth] = useState(() => {
     try {
@@ -39,10 +48,11 @@ export default function App() {
     }
   });
   const initialPortal = getInitialPortalFromPath();
+  const [resetToken, setResetToken] = useState(() => getInitialResetTokenFromQuery());
   const [screen, setScreen] = useState(() =>
-    auth ? "app" : initialPortal ? "auth" : "landing"
+    resetToken ? "auth" : auth ? "app" : initialPortal ? "auth" : "landing"
   ); // "landing" | "auth" | "app"
-  const [authMode, setAuthMode] = useState("login");
+  const [authMode, setAuthMode] = useState(() => (resetToken ? "forgot" : "login"));
   const [authRole, setAuthRole] = useState(() => initialPortal || "citizen");
 
   const [metadata, setMetadata] = useState(null);
@@ -55,7 +65,10 @@ export default function App() {
   const isOfficer = auth?.user?.role === "officer";
 
   const syncPath = (nextPath) => {
-    if (typeof window !== "undefined" && window.location.pathname !== nextPath) {
+    if (
+      typeof window !== "undefined" &&
+      (window.location.pathname !== nextPath || window.location.search)
+    ) {
       window.history.replaceState(null, "", nextPath);
     }
   };
@@ -87,6 +100,31 @@ export default function App() {
   useEffect(() => {
     refreshAll();
   }, [refreshAll]);
+
+  useEffect(() => {
+    if (!isOfficer || screen !== "app") return undefined;
+    let cancelled = false;
+    const runBackgroundScan = async () => {
+      try {
+        const res = await api.predictiveScan();
+        if (cancelled) return;
+        const newAlerts = res?.newly_escalated_tickets?.length || 0;
+        const newEsc = res?.escalation_tick?.escalations_fired?.length || 0;
+        if (newAlerts > 0 || newEsc > 0) {
+          setScanResult(res);
+          await refreshAll();
+        }
+      } catch {
+        // Ignore transient background scan failure; manual refresh handles retry
+      }
+    };
+    runBackgroundScan();
+    const timer = setInterval(runBackgroundScan, 60000);
+    return () => {
+      cancelled = true;
+      clearInterval(timer);
+    };
+  }, [isOfficer, screen, refreshAll]);
 
   useEffect(() => {
     if (!backendError) return undefined;
@@ -145,6 +183,12 @@ export default function App() {
       <AuthPage
         initialMode={authMode}
         initialRole={authRole}
+        initialResetToken={resetToken}
+        onResetTokenConsumed={() => {
+          setResetToken("");
+          setAuthMode("login");
+          syncPath(authRole === "officer" ? "/officer" : "/citizen");
+        }}
         talukas={metadata?.talukas || []}
         onAuthenticated={handleAuthenticated}
         onSwitchPortal={(nextRole) => {

@@ -13,7 +13,6 @@ from typing import Any
 
 from sqlalchemy.orm import Session
 
-from app.agents.predictive import evaluate_sla_risk
 from app.clock import get_effective_now
 from app.database import (
     DATA_DIR,
@@ -29,7 +28,15 @@ from app.database import (
 )
 
 POLICY_PACKS_DIR = DATA_DIR / "policy_packs"
-CLOSED_STATUSES = {"Resolved", "Closed", "AUTO_RESOLVED", "CLOSED"}
+CLOSED_STATUSES = {
+    "Resolved",
+    "Closed",
+    "Not Approved",
+    "Rejected",
+    "Declined",
+    "AUTO_RESOLVED",
+    "CLOSED",
+}
 VALID_FIELD_TYPES = {"text", "integer", "boolean", "enum"}
 VALID_EVIDENCE_MODES = {"", "before_after", "officer_note"}
 DEFAULT_ESCALATION_HOURS = "24|12"
@@ -610,7 +617,16 @@ def resolve_effective_policy(
     cid = (category_id or "").strip()
     tal = (taluka or "").strip()
 
-    cat = db.query(CategoryMaster).filter(CategoryMaster.category_id == cid).first() if cid else None
+    cat = (
+        db.query(CategoryMaster)
+        .filter(
+            CategoryMaster.category_id == cid,
+            CategoryMaster.active_in_version.isnot(False),
+        )
+        .first()
+        if cid
+        else None
+    )
     if cat is None:
         return {
             "version_id": ver,
@@ -689,6 +705,8 @@ def _to_utc_dt(dt: datetime | None) -> datetime:
 
 def re_evaluate_open_grievances(db: Session, *, version_id: str) -> dict[str, Any]:
     """Re-evaluate all open tickets under the newly activated policy version without losing history."""
+    from app.agents.predictive import evaluate_sla_risk
+
     now_eff = get_effective_now(db)
     field_defs = get_active_field_defs(db, version_id)
     field_map = {f["field_id"]: f for f in field_defs}
@@ -766,7 +784,7 @@ def re_evaluate_open_grievances(db: Session, *, version_id: str) -> dict[str, An
             db.add(
                 AuditLog(
                     ticket_id=ticket.ticket_id,
-                    actor="POLICY_ENGINE",
+                    actor="AI_SYSTEM",
                     model=f"policy-{version_id}",
                     confidence=1.0,
                     timestamp=now_eff,
