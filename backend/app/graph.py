@@ -241,6 +241,7 @@ def run_intake_agent(
     image_base64: str | None = None,
     image_mime_type: str | None = None,
     current_draft: dict[str, Any] | None = None,
+    device_location: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Execute Agent 01 (Conversational Intake) with Langfuse + SQLite tracing."""
     lf_trace_id, langfuse_url = _current_langfuse_info()
@@ -256,6 +257,7 @@ def run_intake_agent(
             image_base64=image_base64,
             image_mime_type=image_mime_type,
             current_draft=current_draft,
+            device_location=device_location,
         )
 
     _record_span(

@@ -40,6 +40,7 @@ from app.agents.intake import (  # noqa: E402
     TALUKA_LIST,
     category_requires_image,
     reply_to_ticket_followup,
+    reverse_geocode_device_location,
     synthesize_speech_base64,
     verify_grievance_image,
 )
@@ -152,6 +153,21 @@ class ChatTurn(BaseModel):
     text: str
 
 
+class DeviceLocationInput(BaseModel):
+    lat: float | None = None
+    lon: float | None = None
+    accuracy_m: float | None = None
+    address: str | None = None
+    landmark: str | None = None
+    taluka: str | None = None
+
+
+class ReverseGeocodeRequest(BaseModel):
+    lat: float = Field(..., ge=-90.0, le=90.0)
+    lon: float = Field(..., ge=-180.0, le=180.0)
+    accuracy_m: float | None = None
+
+
 class IntakeDraftRequest(BaseModel):
     raw_input: str = Field(default="")
     citizen_name: str | None = None
@@ -164,6 +180,7 @@ class IntakeDraftRequest(BaseModel):
     attachments: list[AttachmentMeta] = Field(default_factory=list)
     conversation_history: list[ChatTurn] = Field(default_factory=list)
     current_draft: dict[str, Any] | None = None
+    device_location: DeviceLocationInput | None = None
 
 
 class TTSRequest(BaseModel):
@@ -1292,6 +1309,16 @@ def _default_assistant_reply(draft: dict[str, Any]) -> str:
     return base + (" Please upload a real photo of the issue for verification." if needs_photo else "")
 
 
+@app.post("/api/location/reverse-geocode")
+def reverse_geocode_endpoint(payload: ReverseGeocodeRequest) -> dict[str, Any]:
+    """Resolve browser/device GPS coordinates into street address, landmark, and taluka."""
+    return reverse_geocode_device_location(
+        payload.lat,
+        payload.lon,
+        accuracy_m=payload.accuracy_m,
+    )
+
+
 @app.post("/api/intake/draft")
 def create_intake_draft(
     payload: IntakeDraftRequest, db: Session = Depends(get_db)
@@ -1312,6 +1339,7 @@ def create_intake_draft(
         image_base64=payload.image_base64,
         image_mime_type=payload.image_mime_type,
         current_draft=payload.current_draft,
+        device_location=payload.device_location.model_dump() if payload.device_location else None,
     )
     draft = intake_result["draft"]
     reply_text = _default_assistant_reply(draft)

@@ -20,6 +20,7 @@ os.environ["SMTP_PASS"] = ""
 os.environ["SMTP_PASSWORD"] = ""
 os.environ["LANGFUSE_PUBLIC_KEY"] = ""
 os.environ["LANGFUSE_SECRET_KEY"] = ""
+os.environ["SAAHAYAK_OFFLINE_GEOCODE"] = "1"
 
 BACKEND_DIR = Path(__file__).resolve().parent
 if str(BACKEND_DIR) not in sys.path:
@@ -1322,6 +1323,58 @@ def run_all_extension_tests() -> None:
             text_b="Pothole issue",
             strict_duplicate=True,
         )[0]
+
+        # Verify Device GPS reverse-geocoding & automatic intake completion without redundant prompts
+        rev_res = client.post(
+            "/api/location/reverse-geocode",
+            json={"lat": 19.1114, "lon": 77.2921, "accuracy_m": 15.0},
+        )
+        assert rev_res.status_code == 200, rev_res.text
+        rev_body = rev_res.json()
+        assert rev_body["has_gps"] is True and rev_body["taluka"] == "Nanded", rev_body
+        assert "Vishnupuri" in rev_body["address"], rev_body
+
+        # 1) Citizen complains with GPS active ("broken water pipe right here") -> AI skips address prompts!
+        gps_intake = client.post(
+            "/api/intake/draft",
+            json={
+                "raw_input": "There is a broken water pipe right here in front of me.",
+                "device_location": {"lat": 19.2470, "lon": 77.6740},
+            },
+        )
+        assert gps_intake.status_code == 200, gps_intake.text
+        gps_draft = gps_intake.json()["draft"]
+        assert gps_draft["taluka"] == "Bhokar", gps_draft
+        assert "Bhokar" in gps_draft["location"], gps_draft
+        assert gps_draft["landmark"], gps_draft
+        assert gps_draft["missing_details"] == [], gps_draft
+        assert gps_draft["gps_detected"] is True, gps_draft
+
+        # 2) Citizen mentions 'sggs clg' (even with raw GPS or colloquially) -> resolves cleanly without nagging
+        sggs_intake = client.post(
+            "/api/intake/draft",
+            json={
+                "raw_input": "i am having water pipeline leakage in sggs clg",
+                "device_location": {"lat": 19.1114, "lon": 77.2921},
+            },
+        )
+        assert sggs_intake.status_code == 200, sggs_intake.text
+        sggs_draft = sggs_intake.json()["draft"]
+        assert sggs_draft["taluka"] == "Nanded", sggs_draft
+        assert "SGGS" in sggs_draft["location"] and "Vishnupuri" in sggs_draft["location"], sggs_draft
+        assert "SGGS" in sggs_draft["landmark"], sggs_draft
+        assert sggs_draft["missing_details"] == [], sggs_draft
+
+        # 3) Without GPS or campus name, 'sggs clg' alone also resolves cleanly
+        sggs_text_only = client.post(
+            "/api/intake/draft",
+            json={"raw_input": "water pipeline leakage in sggs clg"},
+        )
+        assert sggs_text_only.status_code == 200, sggs_text_only.text
+        sggs_t_draft = sggs_text_only.json()["draft"]
+        assert sggs_t_draft["taluka"] == "Nanded", sggs_t_draft
+        assert "SGGS" in sggs_t_draft["location"], sggs_t_draft
+        assert sggs_t_draft["missing_details"] == [], sggs_t_draft
 
         print("[PASS] Department Officer Scoping + Address/Landmark Intake + AI vs Real Photo Forensics + Per-Ticket Chat")
         print("\nALL 7 HACKFUSION EXTENSIONS + DEPARTMENT SCOPING VERIFIED SUCCESSFULLY!")

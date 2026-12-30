@@ -99,6 +99,11 @@ export const api = {
       body: JSON.stringify(payload),
       ...options,
     }),
+  reverseGeocode: (lat, lon, accuracy_m = null) =>
+    request("/api/location/reverse-geocode", {
+      method: "POST",
+      body: JSON.stringify({ lat, lon, accuracy_m }),
+    }),
   verifyImage: (payload) =>
     request("/api/intake/verify-image", {
       method: "POST",
