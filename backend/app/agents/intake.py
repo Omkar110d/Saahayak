@@ -1474,13 +1474,29 @@ def _extract_landmark_from_text(text: str | None) -> str:
             return phrase
     for part in re.split(r"[,;\n|]+", src):
         seg = part.strip()
-        if seg and _LANDMARK_NOUN_RE.search(seg) and len(seg.split()) <= 10:
+        if not seg:
+            continue
+        _, alias_lnd, _ = _extract_known_campus_or_place(seg)
+        if alias_lnd:
+            return alias_lnd
+        if _COMPLAINT_CLAUSE_RE.search(seg):
+            near_match = re.search(
+                r"\b((?:near|opp(?:osite)?|behind|beside|next\s+to|in\s+front\s+of)\s+[A-Za-z0-9\u0900-\u097F .&-]{3,50})$",
+                seg,
+                re.IGNORECASE,
+            )
+            if near_match:
+                cand = near_match.group(1).strip()
+                if not _COMPLAINT_CLAUSE_RE.search(cand) and _LANDMARK_NOUN_RE.search(cand) and len(cand.split()) <= 10:
+                    return cand
+            continue
+        if _LANDMARK_NOUN_RE.search(seg) and len(seg.split()) <= 10:
             return seg
     return ""
 
 
 _COMPLAINT_CLAUSE_RE = re.compile(
-    r"\b(?:there\s+is|there\s+are|drinking\s+water|water\s+supply|garbage|pothole|streetlight|not\s+working|no\s+water|broken|leaking|overflowing|issue|problem|complaint|please\s+fix|damaged)\b",
+    r"\b(?:i\s+am\s+having|i\s+have|having|there\s+is|there\s+are|drinking\s+water|water\s+supply|pipeline|leakage|leak|water\s+pipe|burst|garbage|pothole|streetlight|not\s+working|no\s+water|broken|leaking|overflowing|issue|problem|complaint|please\s+fix|damaged)\b",
     re.IGNORECASE,
 )
 
@@ -1577,16 +1593,21 @@ def _enforce_address_and_landmark_prompts(
     )
     if campus_tal and not taluka:
         taluka = campus_tal
+    if loc and _COMPLAINT_CLAUSE_RE.search(loc):
+        cleaned_frag = _extract_address_fragment(loc, taluka)
+        loc = cleaned_frag or ""
+    if lnd and _COMPLAINT_CLAUSE_RE.search(lnd):
+        lnd = _extract_landmark_from_text(lnd)
     if campus_addr and (_is_vague_address(loc, taluka) or len(loc.split()) <= 2):
         loc = campus_addr
     if campus_lnd and not lnd:
         lnd = campus_lnd
 
     has_gps = bool(device_location and device_location.get("has_gps"))
+    gps_tal = str(device_location.get("taluka") or "").strip() if has_gps else ""
+    gps_addr = str(device_location.get("address") or "").strip() if has_gps else ""
+    gps_lnd = str(device_location.get("landmark") or "").strip() if has_gps else ""
     if has_gps:
-        gps_tal = str(device_location.get("taluka") or "").strip()
-        gps_addr = str(device_location.get("address") or "").strip()
-        gps_lnd = str(device_location.get("landmark") or "").strip()
         if not taluka and gps_tal:
             taluka = gps_tal
         if _is_vague_address(loc, taluka) and gps_addr:
@@ -1598,16 +1619,23 @@ def _enforce_address_and_landmark_prompts(
             lnd = gps_lnd
 
     if not lnd:
-        lnd = _extract_landmark_from_text(loc) or _extract_landmark_from_text(raw_source)
+        lnd = (
+            _extract_landmark_from_text(loc)
+            or _extract_landmark_from_text(raw_source)
+            or gps_lnd
+            or campus_lnd
+        )
     if loc and _COMPLAINT_CLAUSE_RE.search(loc):
         cleaned_frag = _extract_address_fragment(loc, taluka)
-        loc = cleaned_frag or (str(device_location.get("address") or "").strip() if has_gps else "")
+        loc = cleaned_frag or campus_addr or gps_addr
     if _is_vague_address(loc, taluka):
         extracted_addr = _extract_address_fragment(raw_source, taluka)
         if not _is_vague_address(extracted_addr, taluka):
             loc = extracted_addr
-        elif has_gps and str(device_location.get("address") or "").strip():
-            loc = str(device_location.get("address") or "").strip()
+        elif campus_addr and not _is_vague_address(campus_addr, taluka):
+            loc = campus_addr
+        elif gps_addr:
+            loc = gps_addr
         else:
             loc = ""
 
