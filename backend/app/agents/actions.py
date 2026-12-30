@@ -9,7 +9,9 @@ import os
 import re
 import smtplib
 import subprocess
+import threading
 import urllib.request
+import uuid
 from datetime import datetime, timezone
 from email.message import EmailMessage
 from email.utils import make_msgid
@@ -93,8 +95,34 @@ def _dispatch_nodemailer(
     subject: str,
     text: str,
     html: str | None = None,
+    *,
+    fire_and_forget: bool = False,
 ) -> dict[str, Any]:
     """Send or simulate an email via Node.js Nodemailer worker, falling back to Python smtplib."""
+    clean_to = (to or "").strip()
+    smtp_host = (os.getenv("SMTP_HOST") or "").strip()
+    smtp_user = (os.getenv("SMTP_USER") or "").strip()
+    smtp_pass = (os.getenv("SMTP_PASS") or "").strip()
+    smtp_from = (os.getenv("SMTP_FROM") or "").strip() or smtp_user or "saahayak-noreply@example.invalid"
+    has_live_smtp = bool(smtp_host and smtp_user and smtp_pass and clean_to and "@" in clean_to and ".invalid" not in clean_to.lower())
+
+    if fire_and_forget and has_live_smtp:
+        threading.Thread(
+            target=_dispatch_nodemailer,
+            kwargs={"to": clean_to, "subject": subject, "text": text, "html": html, "fire_and_forget": False},
+            daemon=True,
+        ).start()
+        return {
+            "ok": True,
+            "provider": "nodemailer",
+            "transport": "smtp-async",
+            "simulated": False,
+            "queued_async": True,
+            "messageId": f"<queued-{uuid.uuid4().hex[:10]}@saahayak.local>",
+            "accepted": [clean_to],
+            "envelope": {"from": smtp_from, "to": [clean_to]},
+        }
+
     if not MAILER_SCRIPT.exists():
         return _dispatch_smtp_python(to=to, subject=subject, text=text, html=html)
     try:
@@ -107,7 +135,7 @@ def _dispatch_nodemailer(
             cwd=str(BASE_DIR.parent),
             capture_output=True,
             text=True,
-            timeout=20,
+            timeout=12,
         )
         if proc.returncode == 0 and proc.stdout.strip():
             return json.loads(proc.stdout.strip().splitlines()[-1])
@@ -129,11 +157,22 @@ def _dispatch_nodemailer(
         return {"ok": False, "provider": "nodemailer", "simulated": True, "error": str(exc)}
 
 
-def _dispatch_webhook(payload: dict[str, Any]) -> dict[str, Any]:
+def _dispatch_webhook(
+    payload: dict[str, Any],
+    *,
+    fire_and_forget: bool = False,
+) -> dict[str, Any]:
     """Dispatch webhook to optional n8n/Zapier URL if configured, else remain simulated."""
     target_url = (os.getenv("WEBHOOK_TARGET_URL") or "").strip()
     if not target_url or target_url.startswith("your_") or ".invalid" in target_url:
         return {"simulated": True, "target": "mock_webhook_store", "status": "recorded"}
+    if fire_and_forget:
+        threading.Thread(
+            target=_dispatch_webhook,
+            kwargs={"payload": payload, "fire_and_forget": False},
+            daemon=True,
+        ).start()
+        return {"simulated": False, "target": target_url, "status": "queued_async"}
     try:
         req = urllib.request.Request(
             target_url,
@@ -179,7 +218,12 @@ def _build_sms_payload(to: str, message: str, sms_url: str) -> tuple[dict[str, A
     return {"to": to, "message": message}, fmt
 
 
-def _dispatch_sms(to: str, message: str) -> dict[str, Any]:
+def _dispatch_sms(
+    to: str,
+    message: str,
+    *,
+    fire_and_forget: bool = False,
+) -> dict[str, Any]:
     """Dispatch SMS via optional SMS_WEBHOOK_URL (Traccar / SMS Gate / custom), else simulate."""
     sms_url = (os.getenv("SMS_WEBHOOK_URL") or "").strip()
     default_cc = (os.getenv("SMS_DEFAULT_COUNTRY_CODE") or "+91").strip() or "+91"
@@ -189,6 +233,19 @@ def _dispatch_sms(to: str, message: str) -> dict[str, Any]:
         return {"ok": True, "provider": "mock-sms-gateway", "simulated": True, "to": normalized_to or to}
 
     payload, fmt = _build_sms_payload(normalized_to or to, message, sms_url)
+    if fire_and_forget:
+        threading.Thread(
+            target=_dispatch_sms,
+            kwargs={"to": to, "message": message, "fire_and_forget": False},
+            daemon=True,
+        ).start()
+        return {
+            "ok": True,
+            "provider": f"sms-webhook-{fmt}-async",
+            "simulated": False,
+            "queued_async": True,
+            "to": normalized_to or to,
+        }
     headers: dict[str, str] = {"Content-Type": "application/json"}
 
     token = (os.getenv("SMS_WEBHOOK_TOKEN") or "").strip()
@@ -401,6 +458,7 @@ def _dispatch_citizen_notifications(
             subject=citizen_subject,
             text=citizen_email_body,
             html=citizen_email_html,
+            fire_and_forget=True,
         )
     else:
         citizen_mail_res = {
@@ -442,7 +500,7 @@ def _dispatch_citizen_notifications(
         and ".invalid" not in resolved_phone.lower()
     )
     sms_res = (
-        _dispatch_sms(resolved_phone, citizen_sms_body)
+        _dispatch_sms(resolved_phone, citizen_sms_body, fire_and_forget=True)
         if can_sms
         else {
             "ok": True,
@@ -651,7 +709,7 @@ def execute_grievance_actions(
         "sla_deadline": grievance.sla_deadline,
         "escalation_alert_sent": grievance.escalation_alert_sent,
     }
-    webhook_dispatch = _dispatch_webhook(webhook_payload)
+    webhook_dispatch = _dispatch_webhook(webhook_payload, fire_and_forget=True)
     webhook_payload["simulated"] = webhook_dispatch.get("simulated", True)
     webhook_payload["dispatch"] = webhook_dispatch
     email_subject = f"[{grievance.urgency or 'MEDIUM'}] Grievance {grievance.ticket_id} - {status}"
@@ -666,7 +724,7 @@ def execute_grievance_actions(
         f"Policy Note: {policy_decision.reason}\n"
     )
     nodemailer_dept_res = _dispatch_nodemailer(
-        to=dept_email, subject=email_subject, text=email_text
+        to=dept_email, subject=email_subject, text=email_text, fire_and_forget=True
     )
 
     email_payload = {

@@ -1372,9 +1372,8 @@ def create_intake_draft(
     if not draft.get("assistant_reply"):
         draft["assistant_reply"] = reply_text
 
+    # Defer TTS generation so Confirmation Card renders immediately; frontend calls /api/intake/tts asynchronously when voice playback is enabled.
     tts: dict[str, Any] = {"audio_base64": None, "mime_type": None, "voice": None}
-    if payload.voice_reply or payload.audio_base64:
-        tts = synthesize_speech_base64(reply_text, draft.get("language", "en"))
 
     draft_summary = _mask_pii_in_text(
         str(draft.get("description") or payload.raw_input or "")[:160]
@@ -1405,6 +1404,7 @@ def create_intake_draft(
         "reply_audio_base64": tts.get("audio_base64"),
         "reply_audio_mime_type": tts.get("mime_type"),
         "tts_voice": tts.get("voice"),
+        "tts_deferred": bool(payload.voice_reply or payload.audio_base64),
     }
 
 
@@ -3394,11 +3394,7 @@ def post_ticket_chat_message(
     db.commit()
     db.refresh(grievance)
 
-    tts_res = (
-        synthesize_speech_base64(assistant_msg, lang)
-        if payload.voice_reply
-        else {"audio_base64": None, "mime_type": None}
-    )
+    tts_res = {"audio_base64": None, "mime_type": None}
 
     return {
         "ticket": _serialize_single_grievance(db, grievance, include_pii=True),
@@ -3409,6 +3405,7 @@ def post_ticket_chat_message(
         "messages": _load_ticket_chat_messages(db, ticket_id),
         "reply_audio_base64": tts_res.get("audio_base64"),
         "reply_audio_mime_type": tts_res.get("mime_type"),
+        "tts_deferred": bool(payload.voice_reply or payload.audio_base64),
     }
 
 

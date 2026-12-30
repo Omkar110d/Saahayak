@@ -1535,7 +1535,18 @@ export default function CitizenPortal({
     ) {
       try {
         stopAudioPlayback();
-        const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+        let stream;
+        try {
+          stream = await navigator.mediaDevices.getUserMedia({
+            audio: {
+              echoCancellation: true,
+              noiseSuppression: true,
+              channelCount: 1,
+            },
+          });
+        } catch {
+          stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+        }
         audioStreamRef.current = stream;
 
         const candidateMimes = [
@@ -1546,9 +1557,16 @@ export default function CitizenPortal({
         ];
         const mimeType =
           candidateMimes.find((m) => MediaRecorder.isTypeSupported(m)) || "";
-        const recorder = mimeType
-          ? new MediaRecorder(stream, { mimeType })
-          : new MediaRecorder(stream);
+        let recorder;
+        try {
+          recorder = mimeType
+            ? new MediaRecorder(stream, { mimeType, audioBitsPerSecond: 24000 })
+            : new MediaRecorder(stream, { audioBitsPerSecond: 24000 });
+        } catch {
+          recorder = mimeType
+            ? new MediaRecorder(stream, { mimeType })
+            : new MediaRecorder(stream);
+        }
 
         audioChunksRef.current = [];
         recorder.ondataavailable = (ev) => {
@@ -3811,7 +3829,9 @@ export default function CitizenPortal({
                       <Bot className="w-4 h-4 animate-pulse" />
                     </div>
                     <div className="card-paper px-4 py-3 font-mono text-xs text-[#647478] animate-pulse">
-                      Saahayak Intake Agent is analyzing language, category, location, and urgency...
+                      {pendingIntakeTurn?.hadAudioAttachment
+                        ? "Fast-transcribing voice recording & extracting structured grievance..."
+                        : "Saahayak Intake Agent is analyzing language, category, location, and urgency..."}
                     </div>
                   </div>
                 )}

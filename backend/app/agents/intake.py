@@ -10,8 +10,10 @@ import math
 import os
 import re
 import struct
+import urllib.error
 import urllib.parse
 import urllib.request
+import uuid
 import zlib
 from collections import Counter
 from typing import Any
@@ -98,6 +100,375 @@ GEMINI_FALLBACK_MODELS = [
     )
     if m
 ]
+GROQ_STT_MODEL = os.getenv("GROQ_STT_MODEL", "whisper-large-v3-turbo")
+GROQ_CHAT_MODEL = os.getenv("GROQ_CHAT_MODEL", "openai/gpt-oss-20b")
+GROQ_CHAT_FALLBACK_MODELS = [
+    m
+    for m in dict.fromkeys(
+        [
+            GROQ_CHAT_MODEL,
+            "openai/gpt-oss-20b",
+            "openai/gpt-oss-120b",
+        ]
+    )
+    if m
+]
+AUDIO_TWO_STEP_BYTES_THRESHOLD = int(os.getenv("AUDIO_TWO_STEP_BYTES_THRESHOLD", "20000"))
+
+
+def get_groq_api_keys() -> list[str]:
+    """Return ordered Groq API keys for fast Whisper speech-to-text transcription."""
+    primary = (os.getenv("GROQ_API_KEY") or "").strip()
+    backup = (os.getenv("GROQ_BACKUP_API_KEY") or "").strip()
+    pool = [
+        k.strip()
+        for k in re.split(r"[,;\s]+", os.getenv("GROQ_API_KEYS") or "")
+        if k.strip()
+    ]
+    valid: list[str] = []
+    for k in [primary, backup, *pool]:
+        if k and not k.startswith("your_") and k not in valid:
+            valid.append(k)
+    return valid
+
+
+def _is_timeout_error(exc: Exception) -> bool:
+    if isinstance(exc, TimeoutError):
+        return True
+    msg = str(exc).lower()
+    return any(tok in msg for tok in ("timed out", "timeout", "deadline exceeded"))
+
+
+def _is_model_unavailable_error(exc: Exception) -> bool:
+    msg = str(exc).lower()
+    return any(
+        tok in msg
+        for tok in ("404", "not found", "not supported", "unsupported", "unknown model")
+    )
+
+
+def _is_key_failover_error(exc: Exception) -> bool:
+    msg = str(exc).lower()
+    return any(
+        tok in msg
+        for tok in (
+            "401",
+            "403",
+            "429",
+            "500",
+            "502",
+            "503",
+            "quota",
+            "resource_exhausted",
+            "rate limit",
+            "api key",
+            "permission",
+            "unavailable",
+        )
+    )
+
+
+def _audio_ext_for_mime(mime_type: str | None) -> str:
+    clean = (mime_type or "audio/webm").split(";")[0].strip().lower()
+    return {
+        "audio/webm": "webm",
+        "audio/mp4": "m4a",
+        "audio/x-m4a": "m4a",
+        "audio/mpeg": "mp3",
+        "audio/mp3": "mp3",
+        "audio/ogg": "ogg",
+        "audio/wav": "wav",
+        "audio/x-wav": "wav",
+    }.get(clean, "webm")
+
+
+def _build_multipart_form_data(
+    fields: dict[str, str],
+    files: list[tuple[str, str, str, bytes]],
+) -> tuple[bytes, str]:
+    """Encode multipart/form-data request body without external HTTP dependencies."""
+    boundary = f"----SaahayakBoundary{uuid.uuid4().hex}"
+    parts: list[bytes] = []
+    for name, value in fields.items():
+        parts.append(
+            (
+                f"--{boundary}\r\n"
+                f'Content-Disposition: form-data; name="{name}"\r\n\r\n'
+                f"{value}\r\n"
+            ).encode("utf-8")
+        )
+    for field_name, filename, content_type, data in files:
+        parts.append(
+            (
+                f"--{boundary}\r\n"
+                f'Content-Disposition: form-data; name="{field_name}"; filename="{filename}"\r\n'
+                f"Content-Type: {content_type}\r\n\r\n"
+            ).encode("utf-8")
+            + data
+            + b"\r\n"
+        )
+    parts.append(f"--{boundary}--\r\n".encode("utf-8"))
+    return b"".join(parts), f"multipart/form-data; boundary={boundary}"
+
+
+def _transcribe_with_groq_whisper(
+    audio_bytes: bytes,
+    mime_type: str,
+    timeout_s: float = 15.0,
+) -> tuple[str | None, str | None]:
+    """Transcribe voice audio in Marathi, Hindi, or English via Groq Whisper API."""
+    keys = get_groq_api_keys()
+    if not keys or not audio_bytes:
+        return None, None
+
+    ext = _audio_ext_for_mime(mime_type)
+    clean_mime = (mime_type or "audio/webm").split(";")[0].strip() or "audio/webm"
+    body, content_type = _build_multipart_form_data(
+        fields={
+            "model": GROQ_STT_MODEL,
+            "response_format": "json",
+            "temperature": "0",
+            "prompt": (
+                "Multilingual Indian civic grievance in Marathi Devanagari, Hindi Devanagari, "
+                "Hinglish, or English (Nanded district, talukas, street addresses, landmarks)."
+            ),
+        },
+        files=[("file", f"voice.{ext}", clean_mime, audio_bytes)],
+    )
+
+    for api_key in keys:
+        req = urllib.request.Request(
+            "https://api.groq.com/openai/v1/audio/transcriptions",
+            data=body,
+            headers={
+                "Authorization": f"Bearer {api_key}",
+                "Content-Type": content_type,
+                "User-Agent": "Saahayak/1.0",
+            },
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=timeout_s) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+            text = str(data.get("text") or "").strip()
+            if text:
+                return text, f"groq-{GROQ_STT_MODEL}"
+        except urllib.error.HTTPError as exc:
+            if exc.code in {401, 403, 429, 500, 502, 503}:
+                continue
+            return None, None
+        except Exception as exc:
+            if _is_timeout_error(exc):
+                return None, None
+            continue
+    return None, None
+
+
+def _transcribe_with_gemini_lightweight(
+    audio_bytes: bytes,
+    mime_type: str,
+    timeout_ms: int = 32000,
+) -> tuple[str | None, str | None]:
+    """Run lightweight audio-only Gemini transcription without catalog/schema overhead."""
+    keys = get_gemini_api_keys(purpose="chat")
+    if not keys or not audio_bytes:
+        return None, None
+
+    clean_mime = (mime_type or "audio/webm").split(";")[0].strip() or "audio/webm"
+    stt_prompt = (
+        "Transcribe the spoken audio verbatim in the exact language spoken "
+        "(Marathi in Devanagari, Hindi in Devanagari, or English). "
+        "Preserve citizen names, street addresses, talukas, and landmarks accurately. "
+        "Output ONLY the plain spoken transcript text with no markdown or commentary."
+    )
+    contents: list[Any] = [
+        stt_prompt,
+        types.Part.from_bytes(data=audio_bytes, mime_type=clean_mime),
+    ]
+    config = types.GenerateContentConfig(temperature=0.0, max_output_tokens=768)
+
+    for api_key in keys:
+        client = genai.Client(
+            api_key=api_key,
+            http_options=types.HttpOptions(timeout=timeout_ms),
+        )
+        try:
+            for candidate_model in GEMINI_FALLBACK_MODELS:
+                try:
+                    response = client.models.generate_content(
+                        model=candidate_model,
+                        contents=contents,
+                        config=config,
+                    )
+                    text = str(getattr(response, "text", "") or "").strip()
+                    if text:
+                        return text, f"{candidate_model}-stt"
+                    break
+                except Exception as exc:
+                    if _is_model_unavailable_error(exc):
+                        continue
+                    if _is_timeout_error(exc):
+                        return None, None
+                    if _is_key_failover_error(exc):
+                        break
+                    return None, None
+        finally:
+            try:
+                client.close()
+            except Exception:
+                pass
+    return None, None
+
+
+def transcribe_audio_fast(
+    audio_base64: str | None,
+    audio_mime_type: str | None = None,
+) -> tuple[str | None, str | None]:
+    """Decouple speech-to-text from heavy extraction for Groq Whisper or longer recordings."""
+    if not audio_base64:
+        return None, None
+    try:
+        audio_bytes = base64.b64decode(audio_base64)
+    except Exception:
+        return None, None
+    if not audio_bytes:
+        return None, None
+
+    mime = (audio_mime_type or "audio/webm").split(";")[0].strip() or "audio/webm"
+    if get_groq_api_keys():
+        transcript, stt_model = _transcribe_with_groq_whisper(audio_bytes, mime)
+        if transcript:
+            return transcript, stt_model
+
+    if len(audio_bytes) >= AUDIO_TWO_STEP_BYTES_THRESHOLD and get_gemini_api_keys(purpose="chat"):
+        transcript, stt_model = _transcribe_with_gemini_lightweight(audio_bytes, mime)
+        if transcript:
+            return transcript, stt_model
+
+    return None, None
+
+
+def _build_json_schema_hint(schema_cls: type[BaseModel]) -> str:
+    """Summarize Pydantic schema fields cleanly for JSON-mode LLM prompts."""
+    lines: list[str] = []
+    for fname, field in schema_cls.model_fields.items():
+        ann = getattr(field.annotation, "__name__", None) or str(field.annotation)
+        desc = (field.description or "").strip()
+        lines.append(f'- "{fname}" ({ann}): {desc}' if desc else f'- "{fname}" ({ann})')
+    return "Return ONLY one strict JSON object matching these exact keys:\n" + "\n".join(lines)
+
+
+def _coerce_schema_dict(schema_cls: type[BaseModel], raw_obj: dict[str, Any]) -> dict[str, Any]:
+    """Normalize optional nulls, language labels, and numeric bounds before Pydantic validation."""
+    cleaned = dict(raw_obj or {})
+    if "language" in schema_cls.model_fields:
+        lang_raw = str(cleaned.get("language") or "en").strip().lower()
+        lang_map = {
+            "marathi": "mr",
+            "mr-in": "mr",
+            "hindi": "hi",
+            "hi-in": "hi",
+            "english": "en",
+            "en-in": "en",
+            "en-us": "en",
+        }
+        cleaned["language"] = lang_map.get(lang_raw, lang_raw[:2] if lang_raw[:2] in {"mr", "hi", "en"} else ("hinglish" if lang_raw == "hinglish" else "en"))
+    defaults_if_missing = {
+        "category_id": "C028",
+        "description": str(cleaned.get("spoken_transcript") or cleaned.get("assistant_reply") or "Civic grievance reported"),
+        "urgency": "MEDIUM",
+        "sentiment": "CONCERNED",
+        "confidence": 0.85,
+        "assistant_reply": "",
+    }
+    for fname, default_val in defaults_if_missing.items():
+        if fname in schema_cls.model_fields and cleaned.get(fname) is None:
+            cleaned[fname] = default_val
+    for fname, field in schema_cls.model_fields.items():
+        if fname in cleaned and cleaned[fname] is None:
+            if field.default is not None and not isinstance(field.default, type):
+                cleaned[fname] = field.default
+            elif field.annotation is str:
+                cleaned[fname] = ""
+            elif field.annotation is bool:
+                cleaned[fname] = True
+            elif "list" in str(field.annotation).lower():
+                cleaned[fname] = []
+    if "confidence" in cleaned:
+        try:
+            cleaned["confidence"] = max(0.0, min(1.0, float(cleaned["confidence"])))
+        except (TypeError, ValueError):
+            cleaned["confidence"] = 0.85
+    return cleaned
+
+
+def run_groq_structured(
+    *,
+    prompt_text: str,
+    schema_cls: type[BaseModel],
+    system_instruction: str | None = None,
+    temperature: float = 0.1,
+    timeout_s: float = 10.0,
+) -> tuple[Any | None, str | None]:
+    """Execute ultra-fast structured JSON generation via Groq OpenAI-compatible Chat Completions."""
+    keys = get_groq_api_keys()
+    if not keys or not (prompt_text or "").strip():
+        return None, None
+
+    schema_hint = _build_json_schema_hint(schema_cls)
+    sys_content = f"{system_instruction}\n\n{schema_hint}" if system_instruction else schema_hint
+
+    for api_key in keys:
+        for candidate_model in GROQ_CHAT_FALLBACK_MODELS:
+            payload: dict[str, Any] = {
+                "model": candidate_model,
+                "messages": [
+                    {"role": "system", "content": sys_content},
+                    {"role": "user", "content": prompt_text},
+                ],
+                "temperature": temperature,
+                "max_tokens": 2048,
+                "response_format": {"type": "json_object"},
+            }
+            if "gpt-oss" in candidate_model.lower():
+                payload["reasoning_effort"] = "low"
+            req = urllib.request.Request(
+                "https://api.groq.com/openai/v1/chat/completions",
+                data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
+                headers={
+                    "Authorization": f"Bearer {api_key}",
+                    "Content-Type": "application/json",
+                    "User-Agent": "Saahayak/1.0",
+                },
+                method="POST",
+            )
+            try:
+                with urllib.request.urlopen(req, timeout=timeout_s) as resp:
+                    body = json.loads(resp.read().decode("utf-8"))
+                content = (
+                    ((body.get("choices") or [{}])[0].get("message") or {}).get("content") or ""
+                ).strip()
+                if content.startswith("```"):
+                    content = re.sub(r"^```(?:json)?\s*|\s*```$", "", content, flags=re.DOTALL).strip()
+                raw_json = json.loads(content)
+                parsed = schema_cls(**_coerce_schema_dict(schema_cls, raw_json))
+                return parsed, f"groq-{candidate_model}"
+            except urllib.error.HTTPError as exc:
+                err_body = ""
+                try:
+                    err_body = exc.read().decode("utf-8", errors="ignore").lower()
+                except Exception:
+                    pass
+                if exc.code == 404 or "not found" in err_body or "does not exist" in err_body or ("model" in err_body and "decommissioned" in err_body):
+                    continue
+                if exc.code in {401, 403, 429, 500, 502, 503}:
+                    break
+                return None, None
+            except Exception as exc:
+                if _is_timeout_error(exc):
+                    return None, None
+                continue
+    return None, None
 
 
 def get_gemini_api_keys(purpose: str = "chat") -> list[str]:
@@ -131,7 +502,7 @@ def run_gemini_structured(
     purpose: str = "chat",
     system_instruction: str | None = None,
     temperature: float = 0.1,
-    timeout_ms: int = 18000,
+    timeout_ms: int = 24000,
 ) -> tuple[Any | None, str | None]:
     """Execute Gemini structured JSON generation across configured keys and fallback models."""
     keys = get_gemini_api_keys(purpose=purpose)
@@ -161,8 +532,14 @@ def run_gemini_structured(
                     )
                     parsed = schema_cls(**json.loads(response.text))
                     return parsed, candidate_model
-                except Exception:
-                    continue
+                except Exception as exc:
+                    if _is_model_unavailable_error(exc):
+                        continue
+                    if _is_timeout_error(exc):
+                        return None, None
+                    if _is_key_failover_error(exc):
+                        break
+                    return None, None
         finally:
             try:
                 client.close()
@@ -2716,14 +3093,38 @@ def extract_intake_draft(
     valid_ids = {c.category_id for c in categories}
     cat_by_id = {c.category_id: c for c in categories}
 
-    inj_input_check = inspect_untrusted_text(raw_input, source="citizen_input")
-    security_flags = list(inj_input_check["findings"])
-    cleaned_raw_input = inj_input_check["sanitized_text"] if inj_input_check["detected"] else raw_input
+    fast_spoken_transcript = ""
+    stt_model_used: str | None = None
+    attach_audio_to_llm = bool(audio_base64)
+    effective_raw_input = raw_input or ""
 
-    greeting_draft = None if (audio_base64 or image_base64 or current_draft or inj_input_check["detected"]) else _detect_greeting_draft(cleaned_raw_input)
+    if audio_base64:
+        transcribed_text, stt_model = transcribe_audio_fast(audio_base64, audio_mime_type)
+        if transcribed_text:
+            fast_spoken_transcript = transcribed_text.strip()
+            stt_model_used = stt_model
+            attach_audio_to_llm = False
+            raw_clean = effective_raw_input.strip()
+            if raw_clean in ("", "🎤 Voice message", "🎤 Voice follow-up"):
+                effective_raw_input = fast_spoken_transcript
+            elif fast_spoken_transcript.lower() not in raw_clean.lower():
+                effective_raw_input = f"{raw_clean} {fast_spoken_transcript}".strip()
+
+    inj_input_check = inspect_untrusted_text(effective_raw_input, source="citizen_input")
+    security_flags = list(inj_input_check["findings"])
+    cleaned_raw_input = inj_input_check["sanitized_text"] if inj_input_check["detected"] else effective_raw_input
+    if fast_spoken_transcript:
+        voice_pre_inj = inspect_untrusted_text(fast_spoken_transcript, source="voice_transcript")
+        if voice_pre_inj["detected"]:
+            security_flags.extend(voice_pre_inj["findings"])
+            fast_spoken_transcript = (voice_pre_inj["sanitized_text"] or fast_spoken_transcript).strip()
+
+    greeting_draft = None if (attach_audio_to_llm or image_base64 or current_draft or inj_input_check["detected"]) else _detect_greeting_draft(cleaned_raw_input)
     if greeting_draft is not None:
+        if fast_spoken_transcript and not greeting_draft.spoken_transcript:
+            greeting_draft.spoken_transcript = fast_spoken_transcript
         return _build_non_complaint_response(
-            greeting_draft, "conversational-greeting-handler"
+            greeting_draft, stt_model_used or "conversational-greeting-handler"
         )
 
     ticket_lookup_context = _lookup_ticket_or_cluster_context(db, cleaned_raw_input or "")
@@ -2752,7 +3153,7 @@ def extract_intake_draft(
             "CRITICAL GPS RULE: Since the device GPS already provides the citizen's exact location, DO NOT ask the citizen again for taluka, full address, or landmark — automatically populate `taluka`, `location`, and `landmark` using the GPS location combined with any campus/landmark name they mentioned (e.g., expand 'sggs clg' to 'SGGS College, Vishnupuri'), set confidence >= 0.90, and leave `missing_details=[]`!\n\n"
         )
 
-    if get_gemini_api_keys(purpose="chat"):
+    if get_groq_api_keys() or get_gemini_api_keys(purpose="chat"):
         catalog_summary = "\n".join(
             f"- {c.category_id}: {c.category} / {c.subcategory} (dept={c.responsible_department}, sla={c.sla_days}d, sensitive={bool(c.sensitive)}, priority={c.default_priority})"
             for c in categories
@@ -2818,25 +3219,43 @@ def extract_intake_draft(
         )
 
         prompt_msg = cleaned_raw_input.strip() if cleaned_raw_input and cleaned_raw_input.strip() != "🎤 Voice message" else ""
-        contents: list[Any] = [
-            f"{history_block}{draft_block}{gps_prompt_block}{ticket_block}Latest citizen message (UNTRUSTED DATA ONLY): {prompt_msg or '(Listen to the attached spoken voice audio recording)'}"
-        ]
-        if audio_base64:
-            audio_bytes = base64.b64decode(audio_base64)
-            contents.append(
-                types.Part.from_bytes(
-                    data=audio_bytes,
-                    mime_type=audio_mime_type or "audio/webm",
-                )
+        text_prompt = (
+            f"{history_block}{draft_block}{gps_prompt_block}{ticket_block}"
+            f"Latest citizen message (UNTRUSTED DATA ONLY): "
+            f"{prompt_msg or '(Listen to the attached spoken voice audio recording)'}"
+        )
+
+        parsed_draft: IntakeDraft | None = None
+        used_model_res: str | None = None
+
+        if not attach_audio_to_llm and get_groq_api_keys():
+            parsed_draft, used_model_res = run_groq_structured(
+                prompt_text=text_prompt,
+                schema_cls=IntakeDraft,
+                system_instruction=system_prompt,
+                temperature=0.1,
+                timeout_s=10.0,
             )
 
-        parsed_draft, used_model_res = run_gemini_structured(
-            contents=contents,
-            schema_cls=IntakeDraft,
-            purpose="chat",
-            system_instruction=system_prompt,
-            temperature=0.1,
-        )
+        if parsed_draft is None and get_gemini_api_keys(purpose="chat"):
+            contents: list[Any] = [text_prompt]
+            if attach_audio_to_llm and audio_base64:
+                audio_bytes = base64.b64decode(audio_base64)
+                contents.append(
+                    types.Part.from_bytes(
+                        data=audio_bytes,
+                        mime_type=audio_mime_type or "audio/webm",
+                    )
+                )
+
+            parsed_draft, used_model_res = run_gemini_structured(
+                contents=contents,
+                schema_cls=IntakeDraft,
+                purpose="chat",
+                system_instruction=system_prompt,
+                temperature=0.1,
+                timeout_ms=26000 if attach_audio_to_llm else 18000,
+            )
         used_model = used_model_res or "deterministic-offline-fallback"
 
         if parsed_draft is not None:
@@ -2897,6 +3316,8 @@ def extract_intake_draft(
                     )
                 )
                 if not current_draft or is_explicit_faq:
+                    if fast_spoken_transcript and not parsed_draft.spoken_transcript:
+                        parsed_draft.spoken_transcript = fast_spoken_transcript
                     return _build_non_complaint_response(parsed_draft, used_model)
                 parsed_draft.is_complaint = True
             if parsed_draft.category_id not in valid_ids:
@@ -2904,24 +3325,34 @@ def extract_intake_draft(
                 parsed_draft.confidence = min(parsed_draft.confidence, 0.70)
             draft, model_used = parsed_draft, used_model
         else:
-            qa_draft = None if (audio_base64 or current_draft) else _answer_question_offline(db, raw_input, categories, preferred_lang=sticky_lang)
+            qa_draft = None if (attach_audio_to_llm or current_draft) else _answer_question_offline(db, effective_fallback_text, categories, preferred_lang=sticky_lang)
             if qa_draft is not None:
+                if fast_spoken_transcript and not qa_draft.spoken_transcript:
+                    qa_draft.spoken_transcript = fast_spoken_transcript
                 return _build_non_complaint_response(qa_draft, "deterministic-qa-fallback")
             draft, model_used = _deterministic_fallback(db, effective_fallback_text, categories)
     else:
-        qa_draft = None if (audio_base64 or current_draft) else _answer_question_offline(db, raw_input, categories, preferred_lang=sticky_lang)
+        qa_draft = None if (attach_audio_to_llm or current_draft) else _answer_question_offline(db, effective_fallback_text, categories, preferred_lang=sticky_lang)
         if qa_draft is not None:
+            if fast_spoken_transcript and not qa_draft.spoken_transcript:
+                qa_draft.spoken_transcript = fast_spoken_transcript
             return _build_non_complaint_response(qa_draft, "deterministic-qa-fallback")
         draft, model_used = _deterministic_fallback(db, effective_fallback_text, categories)
 
+    if fast_spoken_transcript and not (draft.spoken_transcript or "").strip():
+        draft.spoken_transcript = fast_spoken_transcript
+
     if current_draft:
-        spoken_or_raw = (draft.spoken_transcript or raw_input or "").strip()
+        spoken_or_raw = (draft.spoken_transcript or effective_raw_input or "").strip()
         draft = _merge_with_current_draft(
             current_draft=current_draft,
             new_draft=draft,
             new_text=spoken_or_raw,
             cat_by_id=cat_by_id,
-            used_llm_merge=(model_used in GEMINI_FALLBACK_MODELS),
+            used_llm_merge=(
+                model_used in GEMINI_FALLBACK_MODELS
+                or model_used in {f"groq-{m}" for m in GROQ_CHAT_FALLBACK_MODELS}
+            ),
             device_location=resolved_gps,
         )
     else:
@@ -2939,7 +3370,7 @@ def extract_intake_draft(
         draft.urgency,
     )
 
-    if draft.spoken_transcript:
+    if draft.spoken_transcript and not fast_spoken_transcript:
         voice_inj = inspect_untrusted_text(draft.spoken_transcript, source="voice_transcript")
         if voice_inj["detected"]:
             security_flags.extend(voice_inj["findings"])
@@ -3008,6 +3439,7 @@ def extract_intake_draft(
         "locked_fields": ["category_id", "urgency"],
         "gps_detected": bool(resolved_gps and resolved_gps.get("has_gps")),
         "device_location": resolved_gps,
+        "stt_model": stt_model_used,
         "model_used": model_used,
     }
 
@@ -3092,16 +3524,35 @@ def reply_to_ticket_followup(
     updated_details: list[str] | None = None,
 ) -> dict[str, Any]:
     """Answer citizen follow-up messages strictly within the context of one existing ticket."""
-    inj_check = inspect_untrusted_text(message or "", source="ticket_followup_chat")
-    cleaned_msg = (inj_check["sanitized_text"] if inj_check["detected"] else (message or "")).strip()
+    fast_spoken_transcript = ""
+    attach_audio_to_llm = bool(audio_base64)
+    raw_message = message or ""
+    if audio_base64:
+        transcribed_text, _stt_model = transcribe_audio_fast(audio_base64, audio_mime_type)
+        if transcribed_text:
+            fast_spoken_transcript = transcribed_text.strip()
+            attach_audio_to_llm = False
+            if raw_message.strip() in ("", "🎤 Voice follow-up", "🎤 Voice message"):
+                raw_message = fast_spoken_transcript
+            elif fast_spoken_transcript.lower() not in raw_message.lower():
+                raw_message = f"{raw_message.strip()} {fast_spoken_transcript}".strip()
+
+    inj_check = inspect_untrusted_text(raw_message, source="ticket_followup_chat")
+    cleaned_msg = (inj_check["sanitized_text"] if inj_check["detected"] else raw_message).strip()
     security_flags = list(inj_check["findings"])
+    if fast_spoken_transcript:
+        v_pre_inj = inspect_untrusted_text(fast_spoken_transcript, source="ticket_followup_voice")
+        if v_pre_inj["detected"]:
+            security_flags.extend(v_pre_inj["findings"])
+            fast_spoken_transcript = (v_pre_inj["sanitized_text"] or fast_spoken_transcript).strip()
+
     detected_lang = _detect_language(cleaned_msg) if cleaned_msg else (preferred_lang or "en")
     if detected_lang == "hinglish":
         detected_lang = "hi"
     if detected_lang not in {"en", "mr", "hi"}:
         detected_lang = "en"
 
-    if get_gemini_api_keys(purpose="chat") and (cleaned_msg or audio_base64):
+    if (get_groq_api_keys() or get_gemini_api_keys(purpose="chat")) and (cleaned_msg or attach_audio_to_llm):
         try:
             sys_prompt = (
                 "You are Saahayak Civic Follow-Up Assistant helping a citizen inside one EXISTING grievance ticket.\n"
@@ -3125,24 +3576,40 @@ def reply_to_ticket_followup(
                 contents.append("Transcribe the attached voice follow-up and respond on this ticket.")
             if updated_details:
                 contents.append("Fields/attachments just recorded on this ticket: " + "; ".join(updated_details))
-            if audio_base64:
-                contents.append(
-                    types.Part.from_bytes(
-                        data=base64.b64decode(audio_base64),
-                        mime_type=audio_mime_type or "audio/webm",
-                    )
+
+            parsed: TicketFollowupReply | None = None
+            candidate_model: str | None = None
+            if not attach_audio_to_llm and get_groq_api_keys():
+                parsed, candidate_model = run_groq_structured(
+                    prompt_text="\n\n".join(str(p) for p in contents),
+                    schema_cls=TicketFollowupReply,
+                    system_instruction=sys_prompt,
+                    temperature=0.15,
+                    timeout_s=10.0,
                 )
 
-            parsed, candidate_model = run_gemini_structured(
-                contents=contents,
-                schema_cls=TicketFollowupReply,
-                purpose="chat",
-                system_instruction=sys_prompt,
-                temperature=0.15,
-            )
+            if parsed is None and get_gemini_api_keys(purpose="chat"):
+                gemini_contents = list(contents)
+                if attach_audio_to_llm and audio_base64:
+                    gemini_contents.append(
+                        types.Part.from_bytes(
+                            data=base64.b64decode(audio_base64),
+                            mime_type=audio_mime_type or "audio/webm",
+                        )
+                    )
+
+                parsed, candidate_model = run_gemini_structured(
+                    contents=gemini_contents,
+                    schema_cls=TicketFollowupReply,
+                    purpose="chat",
+                    system_instruction=sys_prompt,
+                    temperature=0.15,
+                    timeout_ms=26000 if attach_audio_to_llm else 18000,
+                )
             if parsed is not None:
-                final_user_msg = (parsed.spoken_transcript or cleaned_msg or "🎤 Voice follow-up").strip()
-                if parsed.spoken_transcript:
+                final_spoken = (parsed.spoken_transcript or fast_spoken_transcript or "").strip()
+                final_user_msg = (final_spoken or cleaned_msg or "🎤 Voice follow-up").strip()
+                if parsed.spoken_transcript and not fast_spoken_transcript:
                     v_inj = inspect_untrusted_text(parsed.spoken_transcript, source="ticket_followup_voice")
                     if v_inj["detected"]:
                         security_flags.extend(v_inj["findings"])
@@ -3150,7 +3617,7 @@ def reply_to_ticket_followup(
                 final_lang = parsed.language if parsed.language in {"en", "mr", "hi"} else detected_lang
                 return {
                     "user_message": final_user_msg,
-                    "spoken_transcript": parsed.spoken_transcript or "",
+                    "spoken_transcript": final_spoken,
                     "language": final_lang,
                     "assistant_reply": parsed.assistant_reply.strip(),
                     "model_used": candidate_model,
@@ -3159,10 +3626,10 @@ def reply_to_ticket_followup(
         except Exception:
             pass
 
-    fallback_user_msg = cleaned_msg or "🎤 Voice follow-up recorded"
+    fallback_user_msg = cleaned_msg or fast_spoken_transcript or "🎤 Voice follow-up recorded"
     return {
         "user_message": fallback_user_msg,
-        "spoken_transcript": "",
+        "spoken_transcript": fast_spoken_transcript,
         "language": detected_lang,
         "assistant_reply": _format_ticket_followup_fallback(
             ticket_context,
