@@ -14,7 +14,9 @@ from pathlib import Path
 _TMP_DIR = tempfile.TemporaryDirectory(prefix="saahayak_ext_test_", ignore_cleanup_errors=True)
 os.environ["DATABASE_URL"] = f"sqlite:///{Path(_TMP_DIR.name) / 'test_extensions.db'}"
 os.environ["GOOGLE_API_KEY"] = ""
+os.environ["SMTP_HOST"] = ""
 os.environ["SMTP_USER"] = ""
+os.environ["SMTP_PASS"] = ""
 os.environ["SMTP_PASSWORD"] = ""
 os.environ["LANGFUSE_PUBLIC_KEY"] = ""
 os.environ["LANGFUSE_SECRET_KEY"] = ""
@@ -1068,6 +1070,223 @@ def run_all_extension_tests() -> None:
         assert v4_msgs[0]["action_type"] == "OFFICER_CHAT_UPDATE", v4_msgs[0]
         assert "4 day(s)" in v4_msgs[0]["text"], v4_msgs[0]
         assert "Expedited road inspection timeline" in v4_msgs[0]["text"], v4_msgs[0]
+
+        # Verify Forgot Password + Reset Password OTP lifecycle
+        fp_signup = client.post(
+            "/api/auth/signup",
+            json={
+                "name": "Meera Deshmukh",
+                "email": "meera.reset@example.com",
+                "contact": "+91-9877711223",
+                "password": "oldpass123",
+                "role": "citizen",
+                "taluka": "Nanded",
+            },
+        )
+        assert fp_signup.status_code == 200, fp_signup.text
+
+        fp_req = client.post(
+            "/api/auth/forgot-password",
+            json={"email": "meera.reset@example.com", "expected_role": "citizen"},
+        )
+        assert fp_req.status_code == 200, fp_req.text
+        reset_code_val = fp_req.json().get("preview_code")
+        assert reset_code_val and len(reset_code_val) == 6, fp_req.json()
+
+        # Synthetic .invalid demo officers reject OTP cleanly
+        assert (
+            client.post(
+                "/api/auth/forgot-password",
+                json={"email": "demo-water@example.invalid", "expected_role": "officer"},
+            ).status_code
+            == 400
+        )
+
+        # Officer email requested via citizen role or officer role NEVER leaks preview_code
+        off_fp = client.post(
+            "/api/auth/forgot-password",
+            json={"email": MAIN_OFFICER_EMAIL, "expected_role": "officer"},
+        )
+        assert off_fp.status_code == 200, off_fp.text
+        assert "preview_code" not in off_fp.json(), off_fp.json()
+
+        # Wrong OTP fails, valid OTP resets password, old password stops working, new password signs in
+        assert (
+            client.post(
+                "/api/auth/reset-password",
+                json={
+                    "email": "meera.reset@example.com",
+                    "code": "000000" if reset_code_val != "000000" else "999999",
+                    "new_password": "newpass456",
+                    "expected_role": "citizen",
+                },
+            ).status_code
+            == 400
+        )
+        fp_reset_ok = client.post(
+            "/api/auth/reset-password",
+            json={
+                "email": "meera.reset@example.com",
+                "code": reset_code_val,
+                "new_password": "newpass456",
+                "expected_role": "citizen",
+            },
+        )
+        assert fp_reset_ok.status_code == 200, fp_reset_ok.text
+        # OTP cannot be reused
+        assert (
+            client.post(
+                "/api/auth/reset-password",
+                json={
+                    "email": "meera.reset@example.com",
+                    "code": reset_code_val,
+                    "new_password": "anotherpass",
+                    "expected_role": "citizen",
+                },
+            ).status_code
+            == 400
+        )
+        assert (
+            client.post(
+                "/api/auth/login",
+                json={"email": "meera.reset@example.com", "password": "oldpass123", "expected_role": "citizen"},
+            ).status_code
+            == 401
+        )
+        assert (
+            client.post(
+                "/api/auth/login",
+                json={"email": "meera.reset@example.com", "password": "newpass456", "expected_role": "citizen"},
+            ).status_code
+            == 200
+        )
+
+        # Verify Location-Scoped RAG & Duplicate Clustering (Vishnupuri vs Shivaji Nagar vs Bhokar)
+        shivaji_res = client.post(
+            "/api/grievances/confirm",
+            json={
+                "citizen_name": "Rohan Kulkarni",
+                "citizen_contact": "+91-9811122233",
+                "raw_input": "Water leakage on the road and non-functional street lights in Shivaji Nagar industrial area for 10 days.",
+                "language": "en",
+                "category_id": "C003",
+                "description": "Water leakage on the road and non-functional street lights in Shivaji Nagar industrial area.",
+                "location": "Shivaji Nagar Industrial Area",
+                "taluka": "Nanded",
+                "urgency": "HIGH",
+                "sentiment": "CONCERNED",
+                "confidence": 0.90,
+            },
+        )
+        assert shivaji_res.status_code == 200, shivaji_res.text
+        shivaji_data = shivaji_res.json()
+        # Shivaji Nagar RAG precedents must stay inside Shivaji Nagar / Nanded (no Bhokar/Himayatnagar)
+        for p in shivaji_data["similar_cases"]:
+            assert (p.get("broad_location_taluka") or "").lower() == "nanded", p
+            assert "shivaji" in (p.get("broad_location_locality") or "").lower(), p
+
+        vishnu_1 = client.post(
+            "/api/grievances/confirm",
+            json={
+                "citizen_name": "Omkar Test",
+                "citizen_contact": "+91-9811122244",
+                "raw_input": "Water pipeline leakage, non-functional streetlights, and fallen electric cables near SGS College, Vishnupuri.",
+                "language": "en",
+                "category_id": "C003",
+                "description": "Water pipeline leakage, non-functional streetlights, and fallen electric cables near SGS College, Vishnupuri.",
+                "location": "Near SGS College, Vishnupuri (Landmark: SGGS College Vishnupuri)",
+                "taluka": "Nanded",
+                "urgency": "CRITICAL",
+                "sentiment": "URGENT",
+                "confidence": 0.90,
+            },
+        )
+        assert vishnu_1.status_code == 200, vishnu_1.text
+        v1_data = vishnu_1.json()
+        # Vishnupuri must NEVER pull cross-locality precedents from Bhokar or Shivaji Nagar, nor cluster with Shivaji Nagar!
+        assert v1_data["similar_cases"] == [], v1_data["similar_cases"]
+        assert v1_data["ticket"]["incident_id"] != shivaji_data["ticket"]["incident_id"]
+        assert v1_data["cluster_info"]["is_duplicate"] is False
+
+        vishnu_2 = client.post(
+            "/api/grievances/confirm",
+            json={
+                "citizen_name": "Asha Test",
+                "citizen_contact": "+91-9811122255",
+                "raw_input": "Water leakage problem in Vishnupuri area along with non-functional streetlights and fallen cables.",
+                "language": "en",
+                "category_id": "C003",
+                "description": "Water leakage problem in Vishnupuri area along with non-functional streetlights and fallen electricity cables.",
+                "location": "gali no.4 (Landmark: latur fata)",
+                "taluka": "Nanded",
+                "urgency": "CRITICAL",
+                "sentiment": "URGENT",
+                "confidence": 0.90,
+            },
+        )
+        assert vishnu_2.status_code == 200, vishnu_2.text
+        v2_data = vishnu_2.json()
+        assert v2_data["ticket"]["incident_id"] == v1_data["ticket"]["incident_id"], v2_data
+        assert v2_data["ticket"]["incident_id"] != shivaji_data["ticket"]["incident_id"]
+
+        # Verify universal location guard across other categories, vague locations, numbered wards & Marathi
+        from app.agents.location_utils import are_locations_compatible
+
+        # 1) Vague 'Local street' must NOT merge with 'Near Bus Stand, Hudco New Nanded'
+        assert not are_locations_compatible(
+            taluka_a="Nanded",
+            location_a="Local street",
+            text_a="Pothole on local street",
+            taluka_b="Nanded",
+            location_b="Near Bus Stand, Hudco New Nanded",
+            text_b="Potholes near Hudco New Nanded",
+            strict_duplicate=True,
+        )[0]
+        # 2) Different wards/sectors in same area must NOT merge
+        assert not are_locations_compatible(
+            taluka_a="Nanded",
+            location_a="Ward 4, CIDCO",
+            taluka_b="Nanded",
+            location_b="Ward 9, CIDCO",
+            strict_duplicate=True,
+        )[0]
+        # 3) Different garbage/ration categories & villages in Bhokar / Kinwat stay separated
+        assert not are_locations_compatible(
+            taluka_a="Kinwat",
+            location_a="Open dumping near Kinhi",
+            text_a="Open dumping near Kinhi",
+            taluka_b="Kinwat",
+            location_b="Open dumping near Islapur",
+            text_b="Open dumping near Islapur",
+            strict_duplicate=True,
+        )[0]
+        # 4) Marathi/Devanagari locations compare properly without collapsing
+        assert not are_locations_compatible(
+            taluka_a="Nanded",
+            location_a="विष्णुपुरी",
+            text_a="विष्णुपुरी येथे कचरा समस्या",
+            taluka_b="Nanded",
+            location_b="शिवाजी नगर",
+            text_b="शिवाजी नगर येथे कचरा समस्या",
+            strict_duplicate=True,
+        )[0]
+        assert are_locations_compatible(
+            taluka_a="Nanded",
+            location_a="विष्णुपुरी",
+            taluka_b="Nanded",
+            location_b="Vishnupuri",
+            strict_duplicate=True,
+        )[0]
+        # 5) Empty taluka & empty location never auto-merge blindly
+        assert not are_locations_compatible(
+            taluka_a="",
+            location_a="",
+            text_a="Pothole issue",
+            taluka_b="",
+            location_b="",
+            text_b="Pothole issue",
+            strict_duplicate=True,
+        )[0]
 
         print("[PASS] Department Officer Scoping + Address/Landmark Intake + AI vs Real Photo Forensics + Per-Ticket Chat")
         print("\nALL 7 HACKFUSION EXTENSIONS + DEPARTMENT SCOPING VERIFIED SUCCESSFULLY!")

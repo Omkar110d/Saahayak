@@ -942,6 +942,51 @@ def record_status_transition(
     return grievance
 
 
+def send_password_reset_email(
+    *,
+    to_email: str,
+    recipient_name: str,
+    code: str,
+    role: str,
+    expires_minutes: int = 15,
+) -> dict[str, Any]:
+    """Send a 6-digit password reset verification email via Nodemailer/SMTP (or offline simulation)."""
+    esc = html_lib.escape
+    clean_name = (recipient_name or "").strip() or "User"
+    portal_label = "Officer Command Console" if role == "officer" else "Citizen Portal"
+    subject = f"Saahayak Password Reset Code: {code}"
+    text_body = (
+        f"Hello {clean_name},\n\n"
+        f"We received a request to reset your password for the Saahayak {portal_label}.\n\n"
+        f"Your 6-digit verification code is: {code}\n"
+        f"This code expires in {expires_minutes} minutes.\n\n"
+        "If you did not request a password reset, you can safely ignore this email — your password will remain unchanged.\n\n"
+        "Saahayak Citizen Grievance Redressal Team"
+    )
+    html_body = (
+        '<!DOCTYPE html><html><body style="margin:0;padding:24px;background:#f4f5f7;'
+        'font-family:Segoe UI,Roboto,Helvetica,Arial,sans-serif;color:#0d2429;">'
+        '<div style="max-width:520px;margin:0 auto;background:#ffffff;border:1px solid #dfe3dc;'
+        'border-radius:16px;padding:28px;">'
+        '<div style="font-size:12px;font-weight:700;letter-spacing:0.1em;text-transform:uppercase;color:#28645b;">'
+        "Saahayak Account Recovery</div>"
+        f'<h2 style="margin:8px 0 12px;font-size:20px;color:#0d2429;">Reset Your Password</h2>'
+        f'<p style="margin:0 0 16px;font-size:14px;line-height:1.5;color:#334155;">'
+        f"Hello {esc(clean_name)}, use the verification code below to reset your password for the "
+        f"<strong>{esc(portal_label)}</strong>:</p>"
+        '<div style="margin:18px 0;padding:16px;background:#f7f6f1;border:1px solid #dfe3dc;'
+        'border-radius:12px;text-align:center;">'
+        f'<span style="font-family:Consolas,Menlo,monospace;font-size:28px;font-weight:800;'
+        f'letter-spacing:6px;color:#0d2429;">{esc(code)}</span></div>'
+        f'<p style="margin:0 0 12px;font-size:13px;color:#475569;">'
+        f"This code expires in <strong>{expires_minutes} minutes</strong>. Never share it with anyone.</p>"
+        '<p style="margin:0;font-size:12px;color:#647478;">'
+        "If you did not request this reset, please ignore this email.</p>"
+        "</div></body></html>"
+    )
+    return _dispatch_nodemailer(to=to_email, subject=subject, text=text_body, html=html_body)
+
+
 class ActionExecutorAgent(BaseAgent):
     """Agent 06: Autonomous Backend Execution & Channel Notifications."""
 

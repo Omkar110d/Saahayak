@@ -7,6 +7,7 @@ import hmac
 import json
 import os
 import re
+import secrets
 import sys
 import uuid
 from contextlib import asynccontextmanager
@@ -31,6 +32,7 @@ from app.agents.actions import (  # noqa: E402
     _dispatch_webhook,
     notify_citizen_status_update,
     record_status_transition,
+    send_password_reset_email,
 )
 from app.agents.intake import (  # noqa: E402
     IMAGE_REQUIRED_CATEGORIES,
@@ -59,6 +61,7 @@ from app.database import (  # noqa: E402
     IncidentCluster,
     IntakeDraftSession,
     LocalRule,
+    PasswordResetCode,
     PolicyVersion,
     PolicyVersionLog,
     SessionLocal,
@@ -301,6 +304,18 @@ class SignupRequest(BaseModel):
 class LoginRequest(BaseModel):
     email: str = Field(..., min_length=4)
     password: str = Field(..., min_length=4)
+    expected_role: str | None = None
+
+
+class ForgotPasswordRequest(BaseModel):
+    email: str = Field(..., min_length=4)
+    expected_role: str | None = None
+
+
+class ResetPasswordRequest(BaseModel):
+    email: str = Field(..., min_length=4)
+    code: str = Field(..., min_length=4, max_length=12)
+    new_password: str = Field(..., min_length=4)
     expected_role: str | None = None
 
 
@@ -849,6 +864,132 @@ def login_user(payload: LoginRequest, db: Session = Depends(get_db)) -> dict[str
             detail=f"This account is registered as '{user.role}'. Please sign in through the {target_portal}.",
         )
     return {"user": _serialize_user(user, db), "token": create_auth_token(user, db=db)}
+
+
+@app.post("/api/auth/forgot-password")
+def forgot_password(
+    payload: ForgotPasswordRequest,
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    """Issue a 6-digit password reset code and email it to the registered user."""
+    email = payload.email.strip().lower()
+    expected_role = str(payload.expected_role or "").strip().lower()
+
+    if email.endswith(".invalid") or email == "demo-officer@saahayak.local":
+        raise HTTPException(
+            status_code=400,
+            detail="Synthetic demo department accounts (@example.invalid) do not receive email codes — use password 'demo1234' or the 1-click officer list.",
+        )
+
+    generic_resp: dict[str, Any] = {
+        "ok": True,
+        "message": f"If an account exists for {email}, a 6-digit reset code has been sent to your email.",
+        "expires_in_minutes": 15,
+    }
+
+    user = db.query(User).filter(User.email == email).first()
+    if user is None:
+        return generic_resp
+    if expected_role in {"citizen", "officer"} and user.role != expected_role:
+        return generic_resp
+
+    code = f"{secrets.randbelow(1_000_000):06d}"
+    now_utc = datetime.now(timezone.utc)
+
+    # Invalidate prior active reset codes for this user
+    db.query(PasswordResetCode).filter(
+        PasswordResetCode.user_id == user.id,
+        PasswordResetCode.used.is_(False),
+    ).update({"used": True})
+
+    reset_entry = PasswordResetCode(
+        user_id=user.id,
+        email=email,
+        role=user.role,
+        code_hash=_hash_password(code),
+        attempts=0,
+        used=False,
+        expires_at=now_utc + timedelta(minutes=15),
+        created_at=now_utc,
+    )
+    db.add(reset_entry)
+    db.commit()
+
+    mail_res = send_password_reset_email(
+        to_email=email,
+        recipient_name=user.name or "User",
+        code=code,
+        role=user.role,
+        expires_minutes=15,
+    )
+    smtp_configured = bool(
+        (os.getenv("SMTP_HOST") or "").strip()
+        and (os.getenv("SMTP_USER") or "").strip()
+        and (os.getenv("SMTP_PASS") or "").strip()
+    )
+    if mail_res.get("simulated") and not smtp_configured and user.role == "citizen":
+        generic_resp["simulated"] = True
+        generic_resp["preview_code"] = code
+    return generic_resp
+
+
+@app.post("/api/auth/reset-password")
+def reset_password(
+    payload: ResetPasswordRequest,
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    """Verify a 6-digit password reset code and update the user's password hash."""
+    email = payload.email.strip().lower()
+    clean_code = payload.code.strip()
+    expected_role = str(payload.expected_role or "").strip().lower()
+
+    if email.endswith(".invalid") or email == "demo-officer@saahayak.local":
+        raise HTTPException(
+            status_code=400,
+            detail="Synthetic demo department accounts cannot be reset via OTP.",
+        )
+
+    user = db.query(User).filter(User.email == email).first()
+    if user is None or (expected_role in {"citizen", "officer"} and user.role != expected_role):
+        raise HTTPException(status_code=400, detail="Invalid or expired verification code.")
+
+    reset_row = (
+        db.query(PasswordResetCode)
+        .filter(
+            PasswordResetCode.user_id == user.id,
+            PasswordResetCode.used.is_(False),
+        )
+        .order_by(PasswordResetCode.id.desc())
+        .first()
+    )
+    if reset_row is None:
+        raise HTTPException(status_code=400, detail="Invalid or expired verification code.")
+
+    now_utc = datetime.now(timezone.utc)
+    exp_utc = (
+        reset_row.expires_at.replace(tzinfo=timezone.utc)
+        if reset_row.expires_at and reset_row.expires_at.tzinfo is None
+        else reset_row.expires_at
+    )
+    if exp_utc is None or now_utc > exp_utc or int(reset_row.attempts or 0) >= 5:
+        reset_row.used = True
+        db.commit()
+        raise HTTPException(status_code=400, detail="Verification code expired or too many invalid attempts. Request a new code.")
+
+    if not _verify_password(clean_code, reset_row.code_hash):
+        reset_row.attempts = int(reset_row.attempts or 0) + 1
+        if reset_row.attempts >= 5:
+            reset_row.used = True
+        db.commit()
+        raise HTTPException(status_code=400, detail="Invalid or expired verification code.")
+
+    user.password_hash = _hash_password(payload.new_password)
+    reset_row.used = True
+    db.commit()
+    return {
+        "ok": True,
+        "message": "Password updated successfully. You can now sign in with your new password.",
+    }
 
 
 @app.get("/api/auth/demo-officers")

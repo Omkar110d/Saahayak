@@ -251,6 +251,22 @@ class User(Base):
     created_at = Column(DateTime, default=_utcnow)
 
 
+class PasswordResetCode(Base):
+    """Short-lived password reset OTP codes for Sign In account recovery."""
+
+    __tablename__ = "password_reset_codes"
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    user_id = Column(Integer, ForeignKey("users.id"), nullable=False, index=True)
+    email = Column(String, nullable=False, index=True)
+    role = Column(String, nullable=False)
+    code_hash = Column(String, nullable=False)
+    attempts = Column(Integer, default=0)
+    used = Column(Boolean, default=False)
+    expires_at = Column(DateTime, nullable=False)
+    created_at = Column(DateTime, default=_utcnow)
+
+
 class AuditLog(Base):
     """Immutable audit trail for AI and human grievance decisions."""
 

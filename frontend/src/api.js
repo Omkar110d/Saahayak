@@ -75,6 +75,16 @@ export const api = {
       method: "POST",
       body: JSON.stringify(payload),
     }),
+  forgotPassword: (payload) =>
+    request("/api/auth/forgot-password", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  resetPassword: (payload) =>
+    request("/api/auth/reset-password", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
   demoOfficers: () => request("/api/auth/demo-officers"),
   demoLogin: (role, departmentId = null) =>
     request("/api/auth/demo", {
