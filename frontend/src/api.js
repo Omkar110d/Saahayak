@@ -62,8 +62,6 @@ async function request(path, options = {}) {
 }
 
 export const api = {
-  health: () => request("/api/health"),
-  agents: () => request("/api/agents"),
   metadata: () => request("/api/metadata"),
   signup: (payload) =>
     request("/api/auth/signup", {
@@ -190,7 +188,6 @@ export const api = {
         ticketId ? `?ticket_id=${encodeURIComponent(ticketId)}` : ""
       }`
     ),
-  memoryStats: () => request("/api/memory/stats"),
   rebuildMemory: () =>
     request("/api/memory/rebuild", {
       method: "POST",

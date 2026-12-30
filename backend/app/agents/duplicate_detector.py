@@ -98,11 +98,6 @@ def _normalize_vec(raw: Any) -> np.ndarray:
     return arr
 
 
-def serialize_embedding_vec(vec: np.ndarray | list[float]) -> str:
-    normed = _normalize_vec(vec)
-    return json.dumps([round(float(x), 6) for x in normed.tolist()])
-
-
 def cache_text_embedding(text: str, vec: np.ndarray | list[float]) -> str:
     """Cache normalized vector in memory and return JSON string for persistence."""
     normed = _normalize_vec(vec)

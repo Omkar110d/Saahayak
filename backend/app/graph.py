@@ -31,7 +31,7 @@ from app.agents.memory_rag import (
     synthesize_case_evidence,
 )
 from app.clock import get_effective_now
-from app.database import BASE_DIR, AgentTrace, AuditLog, CategoryMaster, Department, Grievance
+from app.database import BASE_DIR, AgentTrace, CategoryMaster, Department, Grievance
 from app.policy_manager import (
     get_active_field_defs,
     resolve_effective_policy,

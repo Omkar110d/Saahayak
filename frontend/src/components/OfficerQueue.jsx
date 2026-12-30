@@ -15,7 +15,6 @@ import {
   Layers,
   Lock,
   Play,
-  RotateCcw,
   Search,
   Settings,
   ShieldAlert,

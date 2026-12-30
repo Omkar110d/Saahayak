@@ -542,20 +542,6 @@ def build_location_profile(
     )
 
 
-def extract_locality_tokens(
-    location: str | None,
-    taluka: str | None = None,
-    fallback_text: str | None = None,
-) -> set[str]:
-    """Return distinctive locality tokens (with facility fallback only when no named place exists)."""
-    prof = build_location_profile(location, taluka=taluka, fallback_text=fallback_text)
-    if prof.specific:
-        return set(prof.specific)
-    if prof.zones:
-        return {f"{k}_{v}" for k, v in prof.zones.items()}
-    return set(prof.facility)
-
-
 def _token_similar(a: str, b: str) -> bool:
     if a == b:
         return True

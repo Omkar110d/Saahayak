@@ -435,24 +435,6 @@ def retrieve_similar_cases_with_fallback(
     return strict_cases, fb_cases
 
 
-def retrieve_similar_cases(
-    query_text: str,
-    category_id: str | None = None,
-    k: int = 3,
-    taluka: str | None = None,
-    location: str | None = None,
-) -> list[dict[str, Any]]:
-    """Query history.index and return location-scoped top-k historical cases with cosine similarity."""
-    strict_cases, _ = retrieve_similar_cases_with_fallback(
-        query_text=query_text,
-        category_id=category_id,
-        k=k,
-        taluka=taluka,
-        location=location,
-    )
-    return strict_cases
-
-
 def _summarize_precedent_set(cases: list[dict[str, Any]]) -> str:
     """Build deterministic multi-case synthesis covering resolutions, duration, and feedback."""
     total = len(cases)
@@ -850,7 +832,3 @@ class CaseMemoryRAGAgent(BaseAgent):
 
 
 case_memory_agent = CaseMemoryRAGAgent()
-
-
-# Backward-compatible re-export for existing callers importing from memory_rag
-from app.agents.duplicate_detector import cluster_duplicate  # noqa: E402, F401

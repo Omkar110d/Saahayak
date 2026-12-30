@@ -5,7 +5,6 @@ import {
   LogOut,
   MessageSquarePlus,
   RefreshCw,
-  ShieldCheck,
 } from "lucide-react";
 import { API_BASE, api } from "./api";
 import AuthPage from "./components/AuthPage";

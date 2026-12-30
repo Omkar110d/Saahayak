@@ -2,14 +2,10 @@
 
 from __future__ import annotations
 
-import json
 import sys
 from pathlib import Path
 
-import faiss
-import numpy as np
 import pandas as pd
-from sentence_transformers import SentenceTransformer
 
 BACKEND_DIR = Path(__file__).resolve().parent.parent
 if str(BACKEND_DIR) not in sys.path:
@@ -23,8 +19,6 @@ from app.database import (  # noqa: E402
     SessionLocal,
     init_db,
 )
-
-EMBEDDING_MODEL_NAME = "paraphrase-multilingual-MiniLM-L12-v2"
 
 
 def _parse_bool(value: object) -> bool:
