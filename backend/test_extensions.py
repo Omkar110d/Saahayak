@@ -1007,6 +1007,68 @@ def run_all_extension_tests() -> None:
         assert same_chat.status_code == 200
         assert len(same_chat.json()["messages"]) == 2
 
+        # Verify resolved/closed/not-approved tickets clear and suppress SLA breach alerts
+        with SessionLocal() as db:
+            resolved_row = db.query(Grievance).filter(Grievance.ticket_id == single_w_tid).first()
+            assert resolved_row is not None
+            resolved_row.status = "Resolved"
+            resolved_row.escalation_alert_sent = True
+            db.commit()
+
+        listed_res = client.get("/api/grievances")
+        assert listed_res.status_code == 200, listed_res.text
+        fetched_resolved = next(
+            t for t in listed_res.json()["grievances"] if t["ticket_id"] == single_w_tid
+        )
+        assert fetched_resolved["escalation_alert_sent"] is False, fetched_resolved
+        scan_after = client.post("/api/predictive/scan")
+        assert scan_after.status_code == 200, scan_after.text
+        with SessionLocal() as db:
+            refreshed = db.query(Grievance).filter(Grievance.ticket_id == single_w_tid).first()
+            assert refreshed is not None and refreshed.escalation_alert_sent is False
+
+        # Verify department-scoped SLA days change (5 -> 4 days) notifies citizen via Email + Chat
+        assert (
+            client.patch(
+                f"/api/grievances/{v4_multi_tid}/sla-days",
+                json={"sla_days": 4, "reason": "Unauthorized dept check"},
+                headers=san_headers,
+            ).status_code
+            == 403
+        )
+        # Attach a citizen email on v4_multi_tid so Email receipt explicitly targets citizen
+        with SessionLocal() as db:
+            v4_row = db.query(Grievance).filter(Grievance.ticket_id == v4_multi_tid).first()
+            assert v4_row is not None
+            v4_row.citizen_contact = "kiran.jadhav@example.com | +91-9844455577"
+            db.commit()
+
+        sla_patch_res = client.patch(
+            f"/api/grievances/{v4_multi_tid}/sla-days",
+            json={
+                "sla_days": 4,
+                "reason": "Expedited road inspection timeline from 5 days to 4 days.",
+            },
+            headers=road_insp_headers,
+        )
+        assert sla_patch_res.status_code == 200, sla_patch_res.text
+        sla_body = sla_patch_res.json()
+        assert sla_body["new_sla_days"] == 4, sla_body
+        assert sla_body["ticket"]["sla_days"] == 4, sla_body["ticket"]
+        assert sla_body["ticket"]["sla_days_override"] == 4, sla_body["ticket"]
+        assert sla_body["ticket"]["sla_deadline"] == sla_body["ticket"]["level_deadline_at"]
+        assert sla_body["notifications"]["email"]["to"] == "kiran.jadhav@example.com"
+        assert "4d" in sla_body["notifications"]["email"]["subject"], sla_body["notifications"]["email"]
+
+        # Verify citizen complaint chat thread immediately shows the department's SLA update
+        v4_chat = client.get(f"/api/grievances/{v4_multi_tid}/chat")
+        assert v4_chat.status_code == 200, v4_chat.text
+        v4_msgs = v4_chat.json()["messages"]
+        assert len(v4_msgs) == 1, v4_msgs
+        assert v4_msgs[0]["action_type"] == "OFFICER_CHAT_UPDATE", v4_msgs[0]
+        assert "4 day(s)" in v4_msgs[0]["text"], v4_msgs[0]
+        assert "Expedited road inspection timeline" in v4_msgs[0]["text"], v4_msgs[0]
+
         print("[PASS] Department Officer Scoping + Address/Landmark Intake + AI vs Real Photo Forensics + Per-Ticket Chat")
         print("\nALL 7 HACKFUSION EXTENSIONS + DEPARTMENT SCOPING VERIFIED SUCCESSFULLY!")
 

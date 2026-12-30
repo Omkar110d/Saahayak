@@ -10,7 +10,7 @@ import re
 import sys
 import uuid
 from contextlib import asynccontextmanager
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
@@ -338,6 +338,12 @@ class ReassignRequest(BaseModel):
     notes: str = "Reassigned via Officer Command Centre."
 
 
+class UpdateSlaDaysRequest(BaseModel):
+    sla_days: int = Field(..., ge=1, le=90)
+    reason: str = ""
+    officer_name: str = "Department Duty Officer"
+
+
 class WorkOrderRequest(BaseModel):
     ticket_id: str = Field(..., min_length=3)
     department_id: str | None = None
@@ -400,6 +406,21 @@ def _sanitize_trace_value(value: Any) -> Any:
                 cleaned[k] = _sanitize_trace_value(v)
         return cleaned
     return value
+
+
+_TERMINAL_NO_ALERT_STATUSES = {
+    "resolved",
+    "closed",
+    "not approved",
+    "rejected",
+    "declined",
+    "auto_resolved",
+}
+
+
+def _is_terminal_no_alert_status(status: str | None) -> bool:
+    """Return True for finished or declined statuses that must never display active SLA alerts."""
+    return str(status or "").strip().lower() in _TERMINAL_NO_ALERT_STATUSES
 
 
 def _derive_approval_state(g: Grievance) -> tuple[str, str]:
@@ -493,7 +514,8 @@ def _serialize_grievance(
         "approval_label": _derive_approval_state(g)[1],
         "sensitive": sensitive,
         "identity_hiding": identity_hiding,
-        "sla_days": cat.sla_days if cat else None,
+        "sla_days": g.sla_days_override if g.sla_days_override is not None else (cat.sla_days if cat else None),
+        "sla_days_override": g.sla_days_override,
         "policy_version": g.policy_version or "V1",
         "answers": _safe_load_json(g.answers_json, {}),
         "missing_fields": _safe_load_json(g.missing_fields_json, []),
@@ -513,7 +535,7 @@ def _serialize_grievance(
         "retrieved_precedents": precedents,
         "sla_deadline": g.sla_deadline,
         "predicted_breach_risk": g.predicted_breach_risk,
-        "escalation_alert_sent": g.escalation_alert_sent,
+        "escalation_alert_sent": False if _is_terminal_no_alert_status(g.status) else g.escalation_alert_sent,
         "resolution_text": g.resolution_text,
         "attachments": attachments,
         "is_owner": is_owner,
@@ -1603,6 +1625,193 @@ def reassign_grievance(
     return {"ticket": _serialize_single_grievance(db, grievance, include_pii=True)}
 
 
+def _format_sla_update_chat_message(
+    *,
+    lang: str,
+    dept_name: str,
+    officer_name: str,
+    prev_sla_days: int,
+    new_sla_days: int,
+    deadline_date: str,
+    reason: str,
+) -> str:
+    """Build localized complaint-chat update message when a department changes SLA days."""
+    clean_reason = reason.strip()
+    if lang == "mr":
+        base = (
+            f"विभाग SLA कालमर्यादा अद्यतन ({dept_name} — {officer_name}): "
+            f"या तक्रारीचा निवारण कालावधी {prev_sla_days} दिवसांवरून {new_sla_days} दिवसांपर्यंत बदलला आहे "
+            f"(नवीन अंतिम मुदत: {deadline_date})."
+        )
+        return f"{base} कारण: {clean_reason}" if clean_reason else base
+    if lang == "hi":
+        base = (
+            f"विभाग SLA समयसीमा अपडेट ({dept_name} — {officer_name}): "
+            f"इस शिकायत की समाधान अवधि {prev_sla_days} दिन से बदलकर {new_sla_days} दिन कर दी गई है "
+            f"(नई अंतिम तिथि: {deadline_date})।"
+        )
+        return f"{base} कारण: {clean_reason}" if clean_reason else base
+    base = (
+        f"Department SLA Update ({dept_name} — {officer_name}): "
+        f"Resolution timeline changed from {prev_sla_days} day(s) to {new_sla_days} day(s) "
+        f"(new target deadline: {deadline_date})."
+    )
+    return f"{base} Reason: {clean_reason}" if clean_reason else base
+
+
+@app.patch("/api/grievances/{ticket_id}/sla-days")
+def update_grievance_sla_days(
+    ticket_id: str,
+    payload: UpdateSlaDaysRequest,
+    claims: dict[str, Any] | None = Depends(_get_auth_claims),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    """Allow an authorized department officer to change SLA days on a grievance and notify citizen via Email + Chat."""
+    _require_officer_claims(claims, db, action_label="update-sla-days", ticket_id=ticket_id)
+    grievance = db.query(Grievance).filter(Grievance.ticket_id == ticket_id).first()
+    if grievance is None:
+        raise HTTPException(status_code=404, detail=f"Ticket {ticket_id} not found")
+    _require_ticket_dept_scope(claims, db, grievance)
+
+    eff = resolve_effective_policy(
+        db,
+        category_id=grievance.category_id,
+        taluka=grievance.taluka,
+        version_id=grievance.policy_version,
+    )
+    prev_sla_days = int(
+        grievance.sla_days_override
+        if grievance.sla_days_override is not None
+        else (eff.get("sla_days") or 5)
+    )
+    new_sla_days = int(payload.sla_days)
+
+    orig_created = grievance.created_at or get_effective_now(db)
+    if orig_created.tzinfo is None:
+        orig_created = orig_created.replace(tzinfo=timezone.utc)
+    else:
+        orig_created = orig_created.astimezone(timezone.utc)
+
+    now_eff = get_effective_now(db)
+    new_deadline_dt = orig_created + timedelta(days=new_sla_days)
+    new_deadline_iso = new_deadline_dt.isoformat()
+    deadline_date = new_deadline_dt.date().isoformat()
+    is_closed = _is_terminal_no_alert_status(grievance.status)
+    is_overdue = (not is_closed) and (now_eff >= new_deadline_dt)
+
+    sla_info = evaluate_sla_risk(
+        db=db,
+        category_id=grievance.category_id,
+        taluka=grievance.taluka,
+        sla_days=new_sla_days,
+        created_at=orig_created,
+        is_resolved=is_closed,
+    )
+
+    grievance.sla_days_override = new_sla_days
+    grievance.sla_deadline = new_deadline_iso
+    if int(grievance.escalation_level or 1) <= 1:
+        grievance.level_deadline_at = new_deadline_iso
+    grievance.predicted_breach_risk = sla_info["predicted_breach_risk"]
+    grievance.escalation_alert_sent = False if is_closed else bool(is_overdue or sla_info["escalation_alert_sent"])
+
+    dept = (
+        db.query(Department)
+        .filter(Department.department_id == grievance.department_id)
+        .first()
+        if grievance.department_id
+        else None
+    )
+    dept_name = dept.department_name if dept else (eff.get("department_name") or grievance.department_id or "Assigned Department")
+    officer_name = (
+        (payload.officer_name or "").strip()
+        or (claims.get("name") if isinstance(claims, dict) else None)
+        or "Department Duty Officer"
+    )
+    reason_note = (payload.reason or "").strip() or (
+        f"Department adjusted SLA timeline from {prev_sla_days} day(s) to {new_sla_days} day(s)."
+    )
+
+    lang = str(grievance.language or "en").strip().lower()[:2]
+    if lang not in {"en", "mr", "hi"}:
+        lang = "en"
+    chat_update_text = _format_sla_update_chat_message(
+        lang=lang,
+        dept_name=dept_name,
+        officer_name=officer_name,
+        prev_sla_days=prev_sla_days,
+        new_sla_days=new_sla_days,
+        deadline_date=deadline_date,
+        reason=reason_note,
+    )
+
+    db.add(
+        AuditLog(
+            ticket_id=grievance.ticket_id,
+            actor="HUMAN_OFFICER",
+            model="human-officer-console",
+            confidence=1.0,
+            timestamp=now_eff,
+            reasoning=(
+                f"{officer_name} ({dept_name}) updated SLA days from {prev_sla_days}d to {new_sla_days}d "
+                f"(deadline from {orig_created.date().isoformat()}: {deadline_date}). Reason: {reason_note}"
+            ),
+            action_type="OFFICER_SLA_DAYS_UPDATED",
+        )
+    )
+    db.add(
+        AuditLog(
+            ticket_id=grievance.ticket_id,
+            actor=f"OFFICER ({dept_name})",
+            model=f"officer-sla-update|{lang}",
+            confidence=1.0,
+            timestamp=now_eff,
+            reasoning=chat_update_text,
+            action_type="OFFICER_CHAT_UPDATE",
+        )
+    )
+
+    notifications = notify_citizen_status_update(
+        db=db,
+        grievance=grievance,
+        officer_name=officer_name,
+        notes=reason_note,
+        custom_subject=f"Saahayak SLA Update: {grievance.ticket_id} Timeline Changed ({prev_sla_days}d -> {new_sla_days}d)",
+        custom_header_title="Complaint SLA Timeline Updated",
+        custom_intro_text=(
+            f"{officer_name} ({dept_name}) updated the target SLA resolution window for your grievance "
+            f"({grievance.ticket_id}) from {prev_sla_days} day(s) to {new_sla_days} day(s). "
+            f"Your updated target deadline (counted from original submission) is {deadline_date}."
+        ),
+        custom_sms_body=(
+            f"Saahayak SLA Update ({grievance.ticket_id}): {dept_name} updated resolution window "
+            f"from {prev_sla_days}d to {new_sla_days}d (Due {deadline_date})."
+        ),
+    )
+    webhook_res = _record_department_webhook_event(
+        db=db,
+        grievance=grievance,
+        event_name="OFFICER_SLA_DAYS_UPDATED",
+        extra_payload={
+            "officer_name": officer_name,
+            "previous_sla_days": prev_sla_days,
+            "new_sla_days": new_sla_days,
+            "new_deadline": new_deadline_iso,
+            "reason": reason_note,
+        },
+    )
+    db.commit()
+    db.refresh(grievance)
+    return {
+        "ticket": _serialize_single_grievance(db, grievance, include_pii=True),
+        "previous_sla_days": prev_sla_days,
+        "new_sla_days": new_sla_days,
+        "chat_message": chat_update_text,
+        "notifications": notifications,
+        "webhook": webhook_res,
+    }
+
+
 @app.post("/api/work-orders")
 def dispatch_work_order(
     payload: WorkOrderRequest,
@@ -1674,11 +1883,15 @@ def dispatch_work_order(
 @app.post("/api/predictive/scan")
 def run_predictive_sla_scan(db: Session = Depends(get_db)) -> dict[str, Any]:
     """Run proactive SLA breach detection, deadline escalations, silence reminders, and root-cause analysis."""
-    active_tickets = (
-        db.query(Grievance)
-        .filter(~Grievance.status.in_(CLOSED_STATUSES))
-        .all()
-    )
+    all_tickets = db.query(Grievance).all()
+    active_tickets: list[Grievance] = []
+    for t in all_tickets:
+        if _is_terminal_no_alert_status(t.status):
+            if t.escalation_alert_sent:
+                t.escalation_alert_sent = False
+            continue
+        if t.status not in CLOSED_STATUSES:
+            active_tickets.append(t)
     active_ver = get_active_policy_version(db)
     alerts: list[dict[str, Any]] = []
     newly_escalated: list[str] = []
@@ -1688,7 +1901,11 @@ def run_predictive_sla_scan(db: Session = Depends(get_db)) -> dict[str, Any]:
         eff = resolve_effective_policy(
             db, category_id=ticket.category_id, taluka=ticket.taluka, version_id=active_ver
         )
-        sla_days = int(eff["sla_days"])
+        sla_days = int(
+            ticket.sla_days_override
+            if ticket.sla_days_override is not None
+            else eff["sla_days"]
+        )
         sla_info = evaluate_sla_risk(
             db=db,
             category_id=ticket.category_id,
@@ -1855,6 +2072,20 @@ def get_observability_traces(
             .limit(limit)
             .all()
         )
+    cluster_ids = [c.incident_id for c in clusters if c.incident_id]
+    cluster_ticket_ids: dict[str, list[str]] = {cid: [] for cid in cluster_ids}
+    if cluster_ids:
+        inc_rows = (
+            db.query(Grievance.incident_id, Grievance.ticket_id)
+            .filter(Grievance.incident_id.in_(cluster_ids))
+            .order_by(Grievance.created_at.desc())
+            .all()
+        )
+        for inc_id, t_id in inc_rows:
+            if visible_ticket_ids is not None and t_id not in visible_ticket_ids:
+                continue
+            if inc_id in cluster_ticket_ids:
+                cluster_ticket_ids[inc_id].append(t_id)
 
     def _safe_json(raw: str | None) -> Any:
         if not raw:
@@ -1937,6 +2168,7 @@ def get_observability_traces(
                 "ticket_count": c.ticket_count,
                 "holistic_priority_score": c.holistic_priority_score,
                 "status": c.status,
+                "ticket_ids": cluster_ticket_ids.get(c.incident_id, []),
             }
             for c in clusters
         ],
@@ -2340,7 +2572,9 @@ def _load_ticket_chat_messages(db: Session, ticket_id: str) -> list[dict[str, An
         db.query(AuditLog)
         .filter(
             AuditLog.ticket_id == ticket_id,
-            AuditLog.action_type.in_(["CITIZEN_CHAT_FOLLOWUP", "CITIZEN_CHAT_REPLY"]),
+            AuditLog.action_type.in_(
+                ["CITIZEN_CHAT_FOLLOWUP", "CITIZEN_CHAT_REPLY", "OFFICER_CHAT_UPDATE"]
+            ),
         )
         .order_by(AuditLog.timestamp.asc(), AuditLog.id.asc())
         .all()
@@ -2356,6 +2590,8 @@ def _load_ticket_chat_messages(db: Session, ticket_id: str) -> list[dict[str, An
             {
                 "id": r.id,
                 "role": role,
+                "actor": r.actor,
+                "action_type": r.action_type,
                 "text": r.reasoning or "",
                 "language": lang,
                 "timestamp": r.timestamp.isoformat() if r.timestamp else None,

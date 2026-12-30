@@ -802,6 +802,12 @@ def notify_citizen_status_update(
     grievance: Grievance,
     officer_name: str,
     notes: str,
+    *,
+    custom_subject: str | None = None,
+    custom_header_title: str | None = None,
+    custom_intro_text: str | None = None,
+    custom_footer_banner: str | None = None,
+    custom_sms_body: str | None = None,
 ) -> dict[str, Any]:
     """Notify the citizen via Email and SMS when an officer updates or resolves a grievance."""
     cat = (
@@ -835,18 +841,20 @@ def notify_citizen_status_update(
     status = grievance.status or "In Progress"
     is_resolved = status.lower() == "resolved"
 
-    header_title = "Complaint Resolved Notice" if is_resolved else "Complaint Status Update"
-    intro_text = (
+    header_title = custom_header_title or (
+        "Complaint Resolved Notice" if is_resolved else "Complaint Status Update"
+    )
+    intro_text = custom_intro_text or (
         f"Your grievance ({grievance.ticket_id}) has been marked Resolved by {officer_name}."
         if is_resolved
         else f"An update has been recorded on your grievance ({grievance.ticket_id}) by {officer_name}."
     )
-    footer_banner = (
+    footer_banner = custom_footer_banner or (
         "If the issue remains unresolved, you may reopen or dispute this ticket anytime from the Citizen Portal."
         if is_resolved
         else "Our team continues to track your grievance against target service levels."
     )
-    subject = (
+    subject = custom_subject or (
         f"Saahayak Update: Ticket {grievance.ticket_id} Marked {status}"
     )
     email_body = (
@@ -855,6 +863,7 @@ def notify_citizen_status_update(
         f"Ticket Reference ID: {grievance.ticket_id}\n"
         f"Category: {cat_label}\n"
         f"Assigned Department: {dept_label}\n"
+        f"Target SLA Deadline: {sla_str}\n"
         f"Current Status: {status}\n"
         f"Officer Notes: {notes}\n"
         + (f"Official Resolution: {grievance.resolution_text}\n" if grievance.resolution_text else "")
@@ -877,7 +886,7 @@ def notify_citizen_status_update(
         officer_update_note=f"{officer_name}: {notes}" if notes else officer_name,
         resolution_text=grievance.resolution_text,
     )
-    sms_body = (
+    sms_body = custom_sms_body or (
         f"Saahayak Update ({grievance.ticket_id}): Status changed to {status} by {dept_label}."
         + (f" Note: {notes[:80]}" if notes else "")
     )

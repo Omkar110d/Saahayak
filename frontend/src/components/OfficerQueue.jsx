@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   Activity,
   AlertCircle,
@@ -57,6 +57,15 @@ function deriveApprovalInfo(g) {
   return { code: "APPROVED", label: s === "in progress" ? "Approved (In Progress)" : "Approved", dot: "#15803d", textClass: "text-[#15803d]", bgClass: "bg-[#edf6d4] border-[#b9d95e]" };
 }
 
+function isTerminalTicket(g) {
+  const s = String(g?.status || "").trim().toLowerCase();
+  return ["resolved", "closed", "not approved", "rejected", "declined", "auto_resolved"].includes(s);
+}
+
+function hasActiveSlaAlert(g) {
+  return Boolean(g?.escalation_alert_sent) && !isTerminalTicket(g);
+}
+
 function ApprovalBadge({ grievance }) {
   const info = deriveApprovalInfo(grievance);
   return (
@@ -99,15 +108,20 @@ export default function OfficerQueue({
   const [scopeMode, setScopeMode] = useState("ALL"); // "ALL" | "DIRECT" | "MULTI"
   const [talukaFilter, setTalukaFilter] = useState("ALL");
   const [clusterFilter, setClusterFilter] = useState("");
+  const [groupByIncident, setGroupByIncident] = useState(false);
   const [searchQuery, setSearchQuery] = useState("");
   const [sensitiveOnly, setSensitiveOnly] = useState(false);
   const [slaAlertsOnly, setSlaAlertsOnly] = useState(false);
+  const triageTableRef = useRef(null);
 
   const [selectedTicket, setSelectedTicket] = useState(null);
   const [resolutionNote, setResolutionNote] = useState("");
   const [humanSignedOff, setHumanSignedOff] = useState(false);
   const [reassignDeptId, setReassignDeptId] = useState("");
   const [reassignAssignee, setReassignAssignee] = useState("");
+  const [slaDaysInput, setSlaDaysInput] = useState("5");
+  const [slaDaysReason, setSlaDaysReason] = useState("");
+  const [updatingSlaDays, setUpdatingSlaDays] = useState(false);
   const [workOrderPriority, setWorkOrderPriority] = useState("HIGH");
   const [workOrderInstructions, setWorkOrderInstructions] = useState("");
 
@@ -118,8 +132,10 @@ export default function OfficerQueue({
   const [drawerError, setDrawerError] = useState("");
   const [confirmingClusterId, setConfirmingClusterId] = useState(null);
 
+  // Officer Console top-level aligned section tabs
+  const [activeSectionTab, setActiveSectionTab] = useState("triage"); // "triage" | "sla" | "duplicates" | "hotspots" | "governance"
+
   // Governance Workbench: Extensions 01 & 07 (Policy Packs + Simulated Clock)
-  const [showWorkbench, setShowWorkbench] = useState(false);
   const [workbenchTab, setWorkbenchTab] = useState("policy"); // "policy" | "clock"
   const [policyState, setPolicyState] = useState(null);
   const [clockState, setClockState] = useState(null);
@@ -203,6 +219,8 @@ export default function OfficerQueue({
     setSelectedTicket(ticket);
     setReassignDeptId(ticket.department_id || "");
     setReassignAssignee(ticket.assignee || "");
+    setSlaDaysInput(String(ticket.sla_days || 5));
+    setSlaDaysReason("");
     setWorkOrderPriority(ticket.urgency === "CRITICAL" ? "CRITICAL" : "HIGH");
     setWorkOrderInstructions("");
     setResolutionNote("");
@@ -218,20 +236,32 @@ export default function OfficerQueue({
 
   const kpis = useMemo(() => {
     const total = grievances.length;
-    const autoResolved = grievances.filter(
-      (g) => g.status === "Resolved" || g.status === "Closed"
-    ).length;
+    const autoResolved = grievances.filter((g) => {
+      const s = String(g.status || "").trim().toLowerCase();
+      return s === "resolved" || s === "closed" || s === "auto_resolved";
+    }).length;
     const approvedCount = grievances.filter(
       (g) => deriveApprovalInfo(g).code === "APPROVED"
     ).length;
+    const approvedInProgress = Math.max(0, approvedCount - autoResolved);
     const notApprovedCount = grievances.filter(
       (g) => deriveApprovalInfo(g).code === "NOT_APPROVED"
     ).length;
     const humanReview = grievances.filter(
       (g) => deriveApprovalInfo(g).code === "PENDING_APPROVAL"
     ).length;
-    const slaAlerts = grievances.filter((g) => g.escalation_alert_sent).length;
-    return { total, autoResolved, approvedCount, notApprovedCount, humanReview, slaAlerts };
+    const openCasesCount = grievances.filter((g) => !isTerminalTicket(g)).length;
+    const slaAlerts = grievances.filter((g) => hasActiveSlaAlert(g)).length;
+    return {
+      total,
+      autoResolved,
+      approvedCount,
+      approvedInProgress,
+      notApprovedCount,
+      humanReview,
+      openCasesCount,
+      slaAlerts,
+    };
   }, [grievances]);
 
   const departmentOptions = useMemo(() => {
@@ -298,7 +328,7 @@ export default function OfficerQueue({
       if (talukaFilter !== "ALL" && g.taluka !== talukaFilter) return false;
       if (clusterFilter && g.incident_id !== clusterFilter) return false;
       if (sensitiveOnly && !g.sensitive) return false;
-      if (slaAlertsOnly && !g.escalation_alert_sent) return false;
+      if (slaAlertsOnly && !hasActiveSlaAlert(g)) return false;
       if (q) {
         const haystack = [
           g.ticket_id,
@@ -333,10 +363,114 @@ export default function OfficerQueue({
   ]);
 
   const duplicateGroups = useMemo(() => {
-    return (observability?.incident_clusters || []).filter(
-      (c) => (c.ticket_count || 1) > 1
+    const ticketsByIncident = new Map();
+    grievances.forEach((g) => {
+      if (!g.incident_id) return;
+      if (!ticketsByIncident.has(g.incident_id)) {
+        ticketsByIncident.set(g.incident_id, []);
+      }
+      ticketsByIncident.get(g.incident_id).push(g);
+    });
+
+    const seen = new Set();
+    const groups = [];
+    (observability?.incident_clusters || []).forEach((c) => {
+      const linked = ticketsByIncident.get(c.incident_id) || [];
+      const totalCount = Math.max(
+        c.ticket_count || 0,
+        linked.length,
+        Array.isArray(c.ticket_ids) ? c.ticket_ids.length : 0
+      );
+      if (totalCount > 1) {
+        seen.add(c.incident_id);
+        groups.push({
+          ...c,
+          ticket_count: totalCount,
+          tickets: linked,
+          ticket_ids:
+            linked.length > 0
+              ? linked.map((t) => t.ticket_id)
+              : Array.isArray(c.ticket_ids)
+                ? c.ticket_ids
+                : [],
+        });
+      }
+    });
+
+    ticketsByIncident.forEach((linked, incId) => {
+      if (!seen.has(incId) && linked.length > 1) {
+        const first = linked[0];
+        groups.push({
+          incident_id: incId,
+          root_summary: first.description || first.raw_input || "Clustered civic incident",
+          taluka: first.taluka || "Nanded",
+          category_id: first.category_id,
+          ticket_count: linked.length,
+          holistic_priority_score: first.holistic_priority_score || 0,
+          status: "OPEN",
+          tickets: linked,
+          ticket_ids: linked.map((t) => t.ticket_id),
+        });
+      }
+    });
+
+    return groups.sort(
+      (a, b) =>
+        (b.holistic_priority_score || 0) - (a.holistic_priority_score || 0) ||
+        (b.ticket_count || 0) - (a.ticket_count || 0)
     );
-  }, [observability]);
+  }, [observability, grievances]);
+
+  const selectedDuplicateGroup = useMemo(
+    () => duplicateGroups.find((g) => g.incident_id === clusterFilter) || null,
+    [duplicateGroups, clusterFilter]
+  );
+
+  const clusterMetaByIncident = useMemo(() => {
+    const mp = new Map();
+    (observability?.incident_clusters || []).forEach((c) => {
+      if (c.incident_id) mp.set(c.incident_id, c);
+    });
+    duplicateGroups.forEach((g) => {
+      if (g.incident_id) mp.set(g.incident_id, g);
+    });
+    return mp;
+  }, [observability, duplicateGroups]);
+
+  const groupedFilteredSections = useMemo(() => {
+    if (!groupByIncident && !clusterFilter) return [];
+    const bucketMap = new Map();
+    filteredGrievances.forEach((g) => {
+      const key = g.incident_id || `SOLO-${g.ticket_id}`;
+      if (!bucketMap.has(key)) {
+        bucketMap.set(key, {
+          key,
+          incidentId: g.incident_id || null,
+          meta: g.incident_id ? clusterMetaByIncident.get(g.incident_id) || null : null,
+          tickets: [],
+        });
+      }
+      bucketMap.get(key).tickets.push(g);
+    });
+    return Array.from(bucketMap.values()).sort((a, b) => {
+      const aCount = a.tickets.length;
+      const bCount = b.tickets.length;
+      if (bCount !== aCount) return bCount - aCount;
+      const aPrio = a.meta?.holistic_priority_score ?? a.tickets[0]?.holistic_priority_score ?? 0;
+      const bPrio = b.meta?.holistic_priority_score ?? b.tickets[0]?.holistic_priority_score ?? 0;
+      return bPrio - aPrio;
+    });
+  }, [filteredGrievances, groupByIncident, clusterFilter, clusterMetaByIncident]);
+
+  const handleToggleDuplicateGroup = useCallback((incidentId) => {
+    setClusterFilter((prev) => {
+      const next = prev === incidentId ? "" : incidentId;
+      if (next) {
+        setGroupByIncident(true);
+      }
+      return next;
+    });
+  }, []);
 
   const slaAlertItems = useMemo(() => {
     const escalationAuditMap = new Map();
@@ -350,7 +484,7 @@ export default function OfficerQueue({
       }
     });
     return grievances
-      .filter((g) => g.escalation_alert_sent)
+      .filter((g) => hasActiveSlaAlert(g))
       .map((g) => ({
         ticket: g,
         alertText:
@@ -717,6 +851,44 @@ export default function OfficerQueue({
     }
   };
 
+  const handleUpdateSlaDays = async (e) => {
+    e.preventDefault();
+    if (!selectedTicket || updatingSlaDays) return;
+    const parsedDays = parseInt(slaDaysInput, 10);
+    if (!Number.isFinite(parsedDays) || parsedDays < 1 || parsedDays > 90) {
+      setDrawerError("SLA resolution days must be a whole number between 1 and 90.");
+      return;
+    }
+    setUpdatingSlaDays(true);
+    setDrawerError("");
+    try {
+      const res = await api.updateGrievanceSlaDays(selectedTicket.ticket_id, {
+        sla_days: parsedDays,
+        reason: slaDaysReason.trim(),
+        officer_name: user?.name || "Department Duty Officer",
+      });
+      setSelectedTicket(res.ticket);
+      setSlaDaysInput(String(res.ticket.sla_days || parsedDays));
+      setSlaDaysReason("");
+      const emailInfo = res.notifications?.email;
+      const smsInfo = res.notifications?.sms;
+      setActionFeedback({
+        title: `SLA timeline updated: ${res.previous_sla_days}d -> ${res.new_sla_days}d (Email & complaint chat updated)`,
+        detail: [
+          emailInfo ? `Email (${emailInfo.channel}): ${emailInfo.to}` : null,
+          smsInfo ? `SMS (${smsInfo.channel}): ${smsInfo.to}` : null,
+        ]
+          .filter(Boolean)
+          .join(" • "),
+      });
+      await Promise.all([loadDrawerDetails(selectedTicket.ticket_id), onDataChanged()]);
+    } catch (err) {
+      setDrawerError(err.message || "Failed to update complaint SLA days.");
+    } finally {
+      setUpdatingSlaDays(false);
+    }
+  };
+
   const handleDispatchWorkOrder = async (e) => {
     e.preventDefault();
     if (
@@ -748,8 +920,201 @@ export default function OfficerQueue({
     }
   };
 
+  const renderTriageRow = (g) => {
+    const sent = getSentimentStyle(g.sentiment);
+    return (
+      <tr
+        key={g.ticket_id}
+        onClick={() => openTicketDrawer(g)}
+        className="hover:bg-[#edf0e9] cursor-pointer transition"
+      >
+        <td className="px-4 py-3.5 align-top">
+          <div className="font-mono text-xs text-[#28645b]">{g.ticket_id}</div>
+          <div className="mt-1 flex items-center gap-1.5 font-mono text-xs">
+            {g.identity_hiding ? (
+              <span className="v-chip">
+                <span className="w-1.5 h-1.5 rounded-full bg-[#b91c1c]" />
+                <Lock className="w-3 h-3 text-[#b91c1c]" />
+                <span className="text-[#991b1b]">{g.citizen_name}</span>
+              </span>
+            ) : (
+              <span className="text-[#0d2429]">{g.citizen_name || "Anonymous"}</span>
+            )}
+          </div>
+          {g.sensitive && (
+            <span className="mt-1.5 v-chip">
+              <span className="w-1.5 h-1.5 rounded-full bg-[#b91c1c]" />
+              <span className="text-[#991b1b]">SENSITIVE</span>
+            </span>
+          )}
+        </td>
+
+        <td className="px-4 py-3.5 align-top max-w-xs">
+          <div className="font-mono text-[#0d2429] text-xs">
+            {g.category_id} • {g.category || "Unmapped"}
+          </div>
+          <div className="text-xs text-[#647478] truncate mt-0.5">
+            {g.description || g.raw_input}
+          </div>
+          <div className="font-mono text-[11px] text-[#647478] mt-0.5">
+            {g.department_name} ({g.taluka || "N/A"})
+          </div>
+          {g.is_multi_department && (
+            <div className="mt-1 inline-flex flex-wrap items-center gap-1 px-2 py-0.5 rounded-full bg-[#ddd9f4] border border-[#c4bee8] text-[#0d2429] font-mono text-[10px] font-bold">
+              <span>MULTI-DEPT:</span>
+              <span>
+                {(g.involved_departments || []).map((d) => d.department_id).join(" · ")}
+              </span>
+            </div>
+          )}
+        </td>
+
+        <td className="px-4 py-3.5 align-top max-w-[230px]">
+          <div className="flex flex-wrap items-center gap-1.5">
+            <span className="v-chip">
+              <span className={`w-1.5 h-1.5 rounded-full ${sent.dot}`} />
+              <span className={sent.text}>{g.sentiment || "NEUTRAL"}</span>
+            </span>
+            <span className="font-mono text-[11px] text-[#0d2429]">
+              {Math.round((g.confidence || 0) * 100)}%
+            </span>
+          </div>
+          <p
+            title={g.policy_gate_reason || ""}
+            className="font-mono text-[11px] text-[#647478] truncate mt-1.5"
+          >
+            {g.policy_gate_reason || "Standard policy routing"}
+          </p>
+        </td>
+
+        <td className="px-4 py-3.5 align-top">
+          <div className="font-mono text-xs text-[#0d2429]">{g.incident_id || "—"}</div>
+          <span className="v-chip mt-1">
+            <span
+              className={`w-1.5 h-1.5 rounded-full ${
+                (g.incident_ticket_count || 1) > 1 ? "bg-[#28645b]" : "bg-[#b9c6db]"
+              }`}
+            />
+            <span>{g.incident_ticket_count || 1} LINKED</span>
+          </span>
+        </td>
+
+        <td className="px-4 py-3.5 align-top font-mono">
+          <div className="text-sm font-semibold text-[#0d2429]">
+            {g.holistic_priority_score ?? "—"}
+          </div>
+          <span className="text-[11px] text-[#647478]">URG: {g.urgency}</span>
+        </td>
+
+        <td className="px-4 py-3.5 align-top font-mono">
+          <div className="flex items-center gap-2">
+            <div className="w-16 h-1.5 bg-[#dfe3dc] rounded-sm overflow-hidden">
+              <div
+                className={`h-full rounded-sm ${
+                  hasActiveSlaAlert(g) ? "bg-[#b45309]" : "bg-[#15803d]"
+                }`}
+                style={{
+                  width: `${Math.min(100, Math.round((g.predicted_breach_risk || 0) * 100))}%`,
+                }}
+              />
+            </div>
+            <span className="text-xs text-[#0d2429]">
+              {Math.round((g.predicted_breach_risk || 0) * 100)}%
+            </span>
+          </div>
+          {hasActiveSlaAlert(g) && (
+            <span className="mt-1.5 v-chip">
+              <span className="w-1.5 h-1.5 rounded-full bg-[#b45309]" />
+              <span className="text-[#b45309]">BREACH ALERT</span>
+            </span>
+          )}
+        </td>
+
+        <td className="px-4 py-3.5 align-top space-y-1.5">
+          <div>
+            <ApprovalBadge grievance={g} />
+          </div>
+          <StatusPill status={g.status} />
+          <div className="font-mono text-[10px] text-[#647478]">
+            L{g.escalation_level || 1} • {g.policy_version || "V1"}
+          </div>
+          {g.human_intervention_required && (
+            <div className="v-chip">
+              <span className="w-1.5 h-1.5 rounded-full bg-[#b91c1c]" />
+              <span className="text-[#991b1b]">INTERVENTION REQ</span>
+            </div>
+          )}
+        </td>
+      </tr>
+    );
+  };
+
+  const activePolicyVersion =
+    policyState?.active_version || observability?.active_policy_version || "V1";
+  const hotspotBadgeCount =
+    recurringHotspots.length +
+    bottlenecks.length +
+    (hotspotAnalysis.recurring_root_causes?.length || 0);
+  const sectionTabs = [
+    {
+      id: "triage",
+      label: "Triage Queue",
+      badge: `${filteredGrievances.length}`,
+      desc: "Inspect complaints, approve/decline & run task actions",
+      icon: ClipboardList,
+    },
+    {
+      id: "sla",
+      label: "SLA Breach Alerts",
+      badge: `${slaAlertItems.length}`,
+      desc: "Early p75/p80 warnings before SLA deadline expires",
+      icon: AlertOctagon,
+    },
+    {
+      id: "duplicates",
+      label: "Duplicate Groups",
+      badge: `${duplicateGroups.length}`,
+      desc: "Group related reports while preserving each citizen ID",
+      icon: Layers,
+    },
+    {
+      id: "hotspots",
+      label: "Hotspots & Backlogs",
+      badge: `${hotspotBadgeCount}`,
+      desc: "Recurring root causes, dept bottlenecks & inspections",
+      icon: Flame,
+    },
+    {
+      id: "governance",
+      label: "Policy & Clock Lab",
+      badge: activePolicyVersion,
+      desc: "Live V1–V4 policy hot-swap, rollback & simulated clock",
+      icon: Settings,
+    },
+  ];
+  const hasActiveQueueFilters = Boolean(
+    searchQuery.trim() ||
+      sensitiveOnly ||
+      slaAlertsOnly ||
+      groupByIncident ||
+      clusterFilter ||
+      talukaFilter !== "ALL" ||
+      departmentFilter !== "ALL" ||
+      statusFilter !== "ALL"
+  );
+  const resetQueueFilters = () => {
+    setSearchQuery("");
+    setSensitiveOnly(false);
+    setSlaAlertsOnly(false);
+    setGroupByIncident(false);
+    setClusterFilter("");
+    setTalukaFilter("ALL");
+    setDepartmentFilter("ALL");
+    setStatusFilter("ALL");
+  };
+
   return (
-    <div className="space-y-6">
+    <div className="space-y-5">
       {/* Department Portal Scope Banner */}
       <div className="card-paper p-4 sm:p-5 flex flex-wrap items-center justify-between gap-3 bg-white">
         <div className="space-y-1">
@@ -762,11 +1127,27 @@ export default function OfficerQueue({
                 ? `${officerDeptName} Queue`
                 : "Cross-Department Oversight Workbench"}
             </h2>
+            <span className="v-chip">
+              <span className="w-1.5 h-1.5 rounded-full bg-[#15803d]" />
+              <span className="text-[#0d2429]">POLICY {activePolicyVersion}</span>
+            </span>
+            <span className="v-chip">
+              <span
+                className={`w-1.5 h-1.5 rounded-full ${
+                  clockState?.is_simulated ? "bg-[#28645b]" : "bg-[#15803d]"
+                }`}
+              />
+              <span>
+                {clockState?.is_simulated
+                  ? `SIM CLOCK ${String(clockState?.effective_now || "").slice(0, 10)}`
+                  : "LIVE CLOCK"}
+              </span>
+            </span>
           </div>
           <p className="text-xs text-[#647478]">
             {officerDeptId
               ? `Showing grievances routed to ${officerDeptId} (${scopeSummary.directCount} direct) plus coordinated multi-department complaints involving ${officerDeptId} subtasks (${scopeSummary.multiCount} multi-dept).`
-              : "Full district visibility across all departments, multi-department task DAGs, and policy packs."}
+              : "Full district visibility across all departments, multi-department task DAGs, and live policy packs."}
           </p>
         </div>
 
@@ -802,14 +1183,22 @@ export default function OfficerQueue({
           value={kpis.total}
           unit="cases"
           icon={<Layers className="w-4 h-4 text-[#28645b]" />}
-          sub="Active telemetry window"
+          sub={`${kpis.openCasesCount} open • ${kpis.autoResolved} closed • ${kpis.notApprovedCount} declined`}
+          onClick={() => {
+            resetQueueFilters();
+            setActiveSectionTab("triage");
+          }}
         />
         <KpiCard
           title="Approved / Resolved"
           value={kpis.approvedCount}
           unit="approved"
           icon={<CheckCircle2 className="w-4 h-4 text-[#15803d]" />}
-          sub={`${kpis.autoResolved} closed • ${kpis.notApprovedCount} not approved`}
+          sub={`${kpis.autoResolved} resolved/closed • ${kpis.approvedInProgress} in progress`}
+          onClick={() => {
+            setStatusFilter("APPROVAL:APPROVED");
+            setActiveSectionTab("triage");
+          }}
         />
         <KpiCard
           title="Pending Officer Approval"
@@ -817,17 +1206,842 @@ export default function OfficerQueue({
           unit="held"
           icon={<ShieldAlert className="w-4 h-4 text-[#b91c1c]" />}
           sub="Needs human approval decision"
+          onClick={() => {
+            setStatusFilter("APPROVAL:PENDING_APPROVAL");
+            setActiveSectionTab("triage");
+          }}
         />
         <KpiCard
-          title="Proactive SLA Alerts"
+          title="Open-Case SLA Alerts"
           value={kpis.slaAlerts}
           unit="alerts"
           icon={<AlertOctagon className="w-4 h-4 text-[#b45309]" />}
-          sub="p75 early escalation window"
+          sub={`Of ${kpis.openCasesCount} open cases (cleared on close)`}
+          onClick={() => setActiveSectionTab("sla")}
         />
       </div>
 
-      {/* Extensions 01 & 07: Live Policy Packs, Atomic Rollback & Simulated Clock Bar */}
+      {/* Aligned Feature Navigation Tabs */}
+      <div
+        role="tablist"
+        aria-label="Officer Console Sections"
+        className="card-paper p-2.5 grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-2.5 bg-white"
+      >
+        {sectionTabs.map((tab) => {
+          const IconComp = tab.icon;
+          const isActive = activeSectionTab === tab.id;
+          return (
+            <button
+              key={tab.id}
+              type="button"
+              role="tab"
+              aria-selected={isActive}
+              onClick={() => setActiveSectionTab(tab.id)}
+              className={`flex flex-col justify-between text-left p-3.5 rounded-2xl border transition h-full ${
+                isActive
+                  ? "bg-[#0d2429] text-white border-[#0d2429] shadow-sm"
+                  : "bg-[#f7f6f1] text-[#0d2429] border-[#dfe3dc] hover:bg-[#edf0e9] hover:border-[#28645b]/50"
+              }`}
+            >
+              <div className="flex items-center justify-between gap-2 w-full">
+                <span className="inline-flex items-center gap-1.5 text-xs font-extrabold tracking-tight">
+                  <IconComp
+                    className={`w-4 h-4 shrink-0 ${
+                      isActive ? "text-[#d8f27b]" : "text-[#28645b]"
+                    }`}
+                  />
+                  <span>{tab.label}</span>
+                </span>
+                <span
+                  className={`px-2 py-0.5 rounded-full font-mono text-[10.5px] font-bold shrink-0 ${
+                    isActive
+                      ? "bg-[#d8f27b] text-[#0d2429]"
+                      : "bg-white border border-[#dfe3dc] text-[#0d2429]"
+                  }`}
+                >
+                  {tab.badge}
+                </span>
+              </div>
+              <p
+                className={`mt-1.5 text-[11px] leading-snug ${
+                  isActive ? "text-white/80" : "text-[#647478]"
+                }`}
+              >
+                {tab.desc}
+              </p>
+            </button>
+          );
+        })}
+      </div>
+
+      {/* TAB 1: Officer Triage Queue */}
+      {activeSectionTab === "triage" && (
+      <div ref={triageTableRef} className="card-paper overflow-hidden">
+        <div className="px-5 py-4 border-b border-[#dfe3dc] flex flex-col gap-3">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <h2 className="text-base font-medium text-[#0d2429] tracking-tight">
+                Officer Triage Queue <span className="font-mono text-[#28645b]">({filteredGrievances.length})</span>
+              </h2>
+              <p className="font-mono text-xs text-[#647478]">
+                Click any row to inspect Policy Gate reasoning, photo evidence, RAG precedents &amp; approve/decline cases
+              </p>
+            </div>
+            <div className="flex flex-wrap items-center gap-2">
+              {clusterFilter && (
+                <span className="v-chip">
+                  <span className="w-1.5 h-1.5 rounded-full bg-[#28645b]" />
+                  <span className="text-[#0d2429]">CLUSTER: {clusterFilter}</span>
+                  <button
+                    type="button"
+                    onClick={() => setClusterFilter("")}
+                    className="text-[#647478] hover:text-[#0d2429] ml-1"
+                    aria-label="Clear cluster filter"
+                  >
+                    <X className="w-3 h-3" />
+                  </button>
+                </span>
+              )}
+              {hasActiveQueueFilters && (
+                <button
+                  type="button"
+                  onClick={resetQueueFilters}
+                  className="btn-pill btn-ghost px-3 py-1 font-mono text-[11px]"
+                >
+                  <X className="w-3 h-3" />
+                  <span>Clear Filters</span>
+                </button>
+              )}
+            </div>
+          </div>
+
+          <div className="grid grid-cols-1 md:grid-cols-12 gap-2.5 items-center">
+            <div className="relative md:col-span-5">
+              <Search className="w-3.5 h-3.5 text-[#647478] absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+              <input
+                type="text"
+                value={searchQuery}
+                onChange={(e) => setSearchQuery(e.target.value)}
+                placeholder="Search ticket ID, summary, category, citizen..."
+                aria-label="Search grievances"
+                className="w-full h-9 pl-8 pr-3 rounded-xl text-xs font-mono border border-[#dfe3dc] bg-[#f7f6f1] text-[#0d2429] placeholder-[#647478]/60 focus:outline-none focus:border-[#28645b]"
+              />
+            </div>
+            <select
+              aria-label="Filter by Taluka"
+              value={talukaFilter}
+              onChange={(e) => setTalukaFilter(e.target.value)}
+              className="md:col-span-2 h-9 rounded-xl text-xs font-mono border border-[#dfe3dc] px-2.5 bg-[#f7f6f1] text-[#0d2429] focus:outline-none focus:border-[#28645b]"
+            >
+              <option value="ALL">All Talukas</option>
+              {talukaOptions.map((t) => (
+                <option key={t} value={t}>
+                  {t}
+                </option>
+              ))}
+            </select>
+            <select
+              aria-label="Filter by Department"
+              value={departmentFilter}
+              onChange={(e) => setDepartmentFilter(e.target.value)}
+              className="md:col-span-3 h-9 rounded-xl text-xs font-mono border border-[#dfe3dc] px-2.5 bg-[#f7f6f1] text-[#0d2429] focus:outline-none focus:border-[#28645b]"
+            >
+              <option value="ALL">All Departments ({grievances.length})</option>
+              {departmentOptions.map((d) => {
+                const count = grievances.filter(
+                  (g) => g.department_id === d.department_id
+                ).length;
+                return (
+                  <option key={d.department_id} value={d.department_id}>
+                    {d.department_id} • {d.department_name} ({count})
+                  </option>
+                );
+              })}
+            </select>
+            <select
+              aria-label="Filter by Status"
+              value={statusFilter}
+              onChange={(e) => setStatusFilter(e.target.value)}
+              className="md:col-span-2 h-9 rounded-xl text-xs font-mono border border-[#dfe3dc] px-2.5 bg-[#f7f6f1] text-[#0d2429] focus:outline-none focus:border-[#28645b]"
+            >
+              <option value="ALL">All Statuses</option>
+              <option value="APPROVAL:PENDING_APPROVAL">Pending Approval (Held)</option>
+              <option value="APPROVAL:APPROVED">Approved Complaints</option>
+              <option value="APPROVAL:NOT_APPROVED">Not Approved / Declined</option>
+              <option value="Approved">Approved (Open)</option>
+              <option value="Not Approved">Not Approved</option>
+              <option value="Human Review Required">Human Review Required</option>
+              <option value="DISPUTED_REOPENED">DISPUTED_REOPENED</option>
+              <option value="In Progress">In Progress</option>
+              <option value="Resolved">Resolved</option>
+              <option value="Closed">Closed</option>
+            </select>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              onClick={() => setSensitiveOnly((v) => !v)}
+              className={`rounded-full px-3 py-1 font-mono text-[11px] border transition ${
+                sensitiveOnly
+                  ? "bg-[#0d2429] text-white border-[#0d2429]"
+                  : "bg-[#f7f6f1] text-[#0d2429] border-[#dfe3dc] hover:border-[#28645b]"
+              }`}
+            >
+              {sensitiveOnly ? "✓ Sensitive Only" : "Sensitive Only"}
+            </button>
+            <button
+              type="button"
+              onClick={() => setSlaAlertsOnly((v) => !v)}
+              className={`rounded-full px-3 py-1 font-mono text-[11px] border transition ${
+                slaAlertsOnly
+                  ? "bg-[#0d2429] text-white border-[#0d2429]"
+                  : "bg-[#f7f6f1] text-[#0d2429] border-[#dfe3dc] hover:border-[#28645b]"
+              }`}
+            >
+              {slaAlertsOnly ? "✓ SLA Alerts Only" : "SLA Alerts Only"}
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                const next = !(groupByIncident || Boolean(clusterFilter));
+                setGroupByIncident(next);
+                if (!next && clusterFilter) setClusterFilter("");
+              }}
+              className={`rounded-full px-3 py-1 font-mono text-[11px] border transition ${
+                groupByIncident || Boolean(clusterFilter)
+                  ? "bg-[#0d2429] text-[#d8f27b] border-[#0d2429]"
+                  : "bg-[#f7f6f1] text-[#0d2429] border-[#dfe3dc] hover:border-[#28645b]"
+              }`}
+            >
+              {groupByIncident || Boolean(clusterFilter)
+                ? "✓ Grouped by Incident"
+                : "Group by Incident"}
+            </button>
+          </div>
+        </div>
+
+        <div className="overflow-x-auto">
+          <table className="min-w-full divide-y divide-[#dfe3dc] text-sm">
+            <thead className="bg-[#f7f6f1] font-mono text-[11px] uppercase tracking-wider text-[#647478]">
+              <tr>
+                <th className="px-4 py-3 text-left font-normal">Ticket &amp; Citizen</th>
+                <th className="px-4 py-3 text-left font-normal">Category &amp; Dept</th>
+                <th className="px-4 py-3 text-left font-normal">Sentiment &amp; Policy Gate</th>
+                <th className="px-4 py-3 text-left font-normal">Incident Cluster</th>
+                <th className="px-4 py-3 text-left font-normal">Priority</th>
+                <th className="px-4 py-3 text-left font-normal">SLA Risk</th>
+                <th className="px-4 py-3 text-left font-normal">Approval &amp; Status</th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-[#dfe3dc] bg-white">
+              {filteredGrievances.length === 0 ? (
+                <tr>
+                  <td
+                    colSpan={7}
+                    className="px-4 py-10 text-center font-mono text-[#647478] text-xs"
+                  >
+                    No grievances match the current filters.
+                  </td>
+                </tr>
+              ) : (groupByIncident || clusterFilter) ? (
+                groupedFilteredSections.map((section) => {
+                  const firstTicket = section.tickets[0];
+                  const secHeader = (
+                    <tr
+                      key={`grp-${section.key}`}
+                      className="bg-[#edf0e9]/85 border-t border-b border-[#dfe3dc]"
+                    >
+                      <td colSpan={7} className="px-4 py-2.5">
+                        <div className="flex flex-wrap items-center justify-between gap-2 text-xs font-mono">
+                          <div className="flex flex-wrap items-center gap-2">
+                            <Layers className="w-3.5 h-3.5 text-[#28645b]" />
+                            <span className="font-bold text-[#28645b]">
+                              {section.incidentId || "UNCLUSTERED"}
+                            </span>
+                            <span className="v-chip">
+                              <span className="w-1.5 h-1.5 rounded-full bg-[#28645b]" />
+                              <span>{section.tickets.length} TICKET{section.tickets.length === 1 ? "" : "S"} IN GROUP</span>
+                            </span>
+                            <span className="text-[#0d2429] font-sans font-medium truncate max-w-md">
+                              {section.meta?.root_summary || firstTicket?.description || ""}
+                            </span>
+                          </div>
+                          <div className="flex items-center gap-2">
+                            <span className="text-[#647478]">
+                              {section.meta?.taluka || firstTicket?.taluka || "N/A"} •{" "}
+                              {section.meta?.category_id || firstTicket?.category_id} • Priority{" "}
+                              <strong className="text-[#0d2429]">
+                                {section.meta?.holistic_priority_score ?? firstTicket?.holistic_priority_score ?? "—"}
+                              </strong>
+                            </span>
+                            {section.meta?.status === "CONFIRMED" ? (
+                              <span className="v-chip">
+                                <span className="w-1.5 h-1.5 rounded-full bg-[#15803d]" />
+                                <span className="text-[#15803d]">CONFIRMED</span>
+                              </span>
+                            ) : (
+                              section.incidentId &&
+                              section.tickets.length > 1 && (
+                                <button
+                                  type="button"
+                                  disabled={confirmingClusterId === section.incidentId}
+                                  onClick={() => handleConfirmCluster(section.incidentId)}
+                                  className="btn-pill btn-dark px-2.5 py-0.5 text-[10.5px] disabled:opacity-40"
+                                >
+                                  {confirmingClusterId === section.incidentId
+                                    ? "CONFIRMING..."
+                                    : "CONFIRM GROUP"}
+                                </button>
+                              )
+                            )}
+                          </div>
+                        </div>
+                      </td>
+                    </tr>
+                  );
+                  const secRows = section.tickets.map(renderTriageRow);
+                  return [secHeader, ...secRows];
+                })
+              ) : (
+                filteredGrievances.map(renderTriageRow)
+              )}
+            </tbody>
+          </table>
+        </div>
+        <div className="px-5 py-2.5 border-t border-[#dfe3dc] bg-[#f7f6f1] font-mono text-[11px] text-[#647478]">
+          Note: SLA deadlines, risk scores, AI summaries, RAG precedents, and photo assessments are synthetic hackathon demo values &amp; advisory recommendations.
+        </div>
+      </div>
+      )}
+
+      {/* TAB 2: Generated SLA Breach & Escalation Alerts */}
+      {activeSectionTab === "sla" && (
+        <div className="card-paper p-5 space-y-4">
+          <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[#dfe3dc] pb-3">
+            <div>
+              <div className="flex items-center gap-2 font-mono text-xs uppercase tracking-wider text-[#0d2429]">
+                <AlertOctagon className="w-4 h-4 text-[#b45309]" />
+                Generated SLA Breach &amp; Escalation Alerts ({slaAlertItems.length})
+              </div>
+              <p className="text-xs text-[#647478] mt-0.5">
+                Active open cases projected to exceed 75% of department SLA based on 80th-percentile historical resolution durations (cleared on resolution/closure). Click an alert to inspect.
+              </p>
+            </div>
+            {slaAlertItems.length > 0 && (
+              <button
+                type="button"
+                onClick={() => {
+                  setSlaAlertsOnly(true);
+                  setActiveSectionTab("triage");
+                }}
+                className="btn-pill btn-dark text-[11px] font-mono px-3 py-1.5"
+              >
+                Open in Triage Queue
+              </button>
+            )}
+          </div>
+          {slaAlertItems.length === 0 ? (
+            <p className="font-mono text-xs text-[#647478] py-4">
+              No active pre-emptive SLA breach alerts right now.
+            </p>
+          ) : (
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5">
+              {slaAlertItems.map(({ ticket, alertText }) => (
+                <button
+                  key={ticket.ticket_id}
+                  type="button"
+                  onClick={() => openTicketDrawer(ticket)}
+                  className="text-left bg-[#f7f6f1] border border-[#dfe3dc] hover:border-[#28645b] p-3.5 text-xs space-y-1.5 transition"
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="font-mono text-[#28645b] font-semibold">
+                      {ticket.ticket_id} • {ticket.department_name || ticket.department_id}
+                    </span>
+                    <span className="v-chip">
+                      <span className="w-1.5 h-1.5 rounded-full bg-[#b45309]" />
+                      <span className="text-[#b45309]">
+                        {Math.round((ticket.predicted_breach_risk || 0) * 100)}% RISK
+                      </span>
+                    </span>
+                  </div>
+                  <p className="font-mono text-[11px] text-[#0d2429]">{alertText}</p>
+                </button>
+              ))}
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* TAB 3: Duplicate Incident Groups */}
+      {activeSectionTab === "duplicates" && (
+        <div className="card-paper p-5 space-y-4">
+          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#dfe3dc] pb-3">
+            <div>
+              <div className="flex items-center gap-2 font-mono text-xs uppercase tracking-wider text-[#0d2429]">
+                <Layers className="w-4 h-4 text-[#28645b]" />
+                AI-Suggested Duplicate Incident Groups ({duplicateGroups.length})
+              </div>
+              <p className="text-xs text-[#647478] mt-0.5">
+                Clusters similar open tickets in the same taluka &amp; category within 72h while preserving every citizen&apos;s individual Ticket ID. Click any group to view them grouped together.
+              </p>
+            </div>
+          </div>
+          {duplicateGroups.length === 0 ? (
+            <p className="font-mono text-xs text-[#647478] py-4">
+              No duplicate incident clusters detected yet. Multiple citizen reports for the same issue within 72 hours will automatically appear here.
+            </p>
+          ) : (
+            <>
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                {duplicateGroups.map((grp) => {
+                  const isSelectedGroup = clusterFilter === grp.incident_id;
+                  return (
+                    <div
+                      key={grp.incident_id}
+                      role="button"
+                      tabIndex={0}
+                      onClick={() => handleToggleDuplicateGroup(grp.incident_id)}
+                      onKeyDown={(e) => {
+                        if (e.key === "Enter" || e.key === " ") {
+                          e.preventDefault();
+                          handleToggleDuplicateGroup(grp.incident_id);
+                        }
+                      }}
+                      className={`text-left p-3.5 text-xs space-y-2.5 border transition cursor-pointer ${
+                        isSelectedGroup
+                          ? "bg-[#edf0e9] border-[#28645b] ring-1 ring-[#28645b]/30"
+                          : "bg-[#f7f6f1] border-[#dfe3dc] hover:border-[#28645b]/60"
+                      }`}
+                    >
+                      <div className="flex items-start justify-between gap-3">
+                        <div className="min-w-0">
+                          <span className="font-mono text-[#28645b] font-semibold">
+                            {grp.incident_id}
+                          </span>
+                          <p className="text-[#0d2429] font-medium mt-0.5">
+                            {grp.root_summary}
+                          </p>
+                          <p className="font-mono text-[11px] text-[#647478] mt-0.5">
+                            {grp.taluka} • {grp.category_id}
+                          </p>
+                        </div>
+                        <div
+                          className="text-right shrink-0 space-y-1.5"
+                          onClick={(e) => e.stopPropagation()}
+                        >
+                          <span className="v-chip">
+                            <span className="w-1.5 h-1.5 rounded-full bg-[#28645b]" />
+                            <span className="text-[#0d2429]">{grp.ticket_count} TICKETS</span>
+                          </span>
+                          <div className="font-mono text-[11px] text-[#647478]">
+                            PRIORITY:{" "}
+                            <strong className="text-[#0d2429]">
+                              {grp.holistic_priority_score}
+                            </strong>
+                          </div>
+                          {grp.status === "CONFIRMED" ? (
+                            <span className="v-chip">
+                              <span className="w-1.5 h-1.5 rounded-full bg-[#15803d]" />
+                              <span className="text-[#15803d]">CONFIRMED</span>
+                            </span>
+                          ) : (
+                            <button
+                              type="button"
+                              disabled={confirmingClusterId === grp.incident_id}
+                              onClick={() => handleConfirmCluster(grp.incident_id)}
+                              className="block ml-auto btn-pill btn-dark px-2.5 py-1 font-mono text-[11px] disabled:opacity-40"
+                            >
+                              {confirmingClusterId === grp.incident_id
+                                ? "CONFIRMING..."
+                                : "CONFIRM GROUP"}
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            onClick={() => handleToggleDuplicateGroup(grp.incident_id)}
+                            className={`block ml-auto rounded-full px-3 py-1 border font-bold text-[11px] ${
+                              isSelectedGroup
+                                ? "bg-[#28645b] text-white border-[#28645b]"
+                                : "bg-white text-[#0d2429] border-[#dfe3dc] hover:border-[#28645b]"
+                            }`}
+                          >
+                            {isSelectedGroup ? "GROUPED (SHOWING)" : "GROUP TICKETS"}
+                          </button>
+                        </div>
+                      </div>
+
+                      {/* Related Ticket IDs inside this group */}
+                      <div
+                        className="pt-2 border-t border-[#dfe3dc] space-y-1.5"
+                        onClick={(e) => e.stopPropagation()}
+                      >
+                        <div className="font-mono text-[10px] uppercase tracking-wider text-[#647478]">
+                          Tickets in Related Group ({grp.tickets?.length || grp.ticket_ids?.length || 0}):
+                        </div>
+                        <div className="flex flex-wrap gap-1.5">
+                          {grp.tickets && grp.tickets.length > 0
+                            ? grp.tickets.map((t) => (
+                                <button
+                                  key={t.ticket_id}
+                                  type="button"
+                                  onClick={() => openTicketDrawer(t)}
+                                  className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-white border border-[#dfe3dc] hover:border-[#28645b] font-mono text-[10.5px] text-[#0d2429] transition"
+                                  title={`${t.ticket_id}: ${t.description || t.raw_input || ""}`}
+                                >
+                                  <span className="text-[#28645b] font-semibold">
+                                    {t.ticket_id}
+                                  </span>
+                                  <span className="text-[#647478]">• {t.status}</span>
+                                </button>
+                              ))
+                            : (grp.ticket_ids || []).map((tid) => (
+                                <span
+                                  key={tid}
+                                  className="inline-flex items-center px-2.5 py-1 rounded-full bg-white border border-[#dfe3dc] font-mono text-[10.5px] text-[#28645b]"
+                                >
+                                  {tid}
+                                </span>
+                              ))}
+                        </div>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+
+              {/* Expanded Grouped View when clicking any duplicate incident group */}
+              {selectedDuplicateGroup && (
+                <div className="border border-[#28645b]/50 bg-white p-4 space-y-3">
+                  <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#dfe3dc] pb-2.5">
+                    <div className="space-y-0.5">
+                      <div className="font-mono text-xs font-bold text-[#28645b] flex items-center gap-2">
+                        <Layers className="w-4 h-4" />
+                        <span>
+                          GROUPED CLUSTER: {selectedDuplicateGroup.incident_id} (
+                          {selectedDuplicateGroup.tickets.length} Related Tickets)
+                        </span>
+                      </div>
+                      <p className="text-xs text-[#0d2429]">
+                        {selectedDuplicateGroup.root_summary} • {selectedDuplicateGroup.taluka} •{" "}
+                        {selectedDuplicateGroup.category_id} • Priority{" "}
+                        <strong>{selectedDuplicateGroup.holistic_priority_score}</strong>
+                      </p>
+                    </div>
+                    <div className="flex flex-wrap items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={() => setActiveSectionTab("triage")}
+                        className="btn-pill btn-dark px-3 py-1 font-mono text-[11px]"
+                      >
+                        Open in Triage Queue
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setClusterFilter("")}
+                        className="btn-pill btn-ghost px-3 py-1 font-mono text-[11px]"
+                      >
+                        <X className="w-3.5 h-3.5" />
+                        <span>Ungroup / Show All</span>
+                      </button>
+                    </div>
+                  </div>
+
+                  {selectedDuplicateGroup.tickets.length === 0 ? (
+                    <p className="font-mono text-xs text-[#647478]">
+                      No tickets visible under current scope for this group.
+                    </p>
+                  ) : (
+                    <div className="divide-y divide-[#dfe3dc] border border-[#dfe3dc] bg-[#f7f6f1]">
+                      {selectedDuplicateGroup.tickets.map((t) => (
+                        <button
+                          key={t.ticket_id}
+                          type="button"
+                          onClick={() => openTicketDrawer(t)}
+                          className="w-full text-left p-3 hover:bg-[#edf0e9] transition flex flex-wrap items-center justify-between gap-3 text-xs"
+                        >
+                          <div className="min-w-0 flex-1 space-y-1">
+                            <div className="flex flex-wrap items-center gap-2 font-mono">
+                              <span className="text-[#28645b] font-bold">
+                                {t.ticket_id}
+                              </span>
+                              <span className="text-[#647478]">•</span>
+                              <span className="text-[#0d2429]">
+                                {t.identity_hiding ? t.citizen_name : t.citizen_name || "Anonymous"}
+                              </span>
+                              <span className="text-[#647478]">
+                                • {String(t.created_at || "").slice(0, 10) || "Recent"}
+                              </span>
+                            </div>
+                            <p className="text-[#0d2429] truncate">
+                              {t.description || t.raw_input}
+                            </p>
+                            <div className="font-mono text-[11px] text-[#647478] truncate">
+                              {t.location || t.taluka || "N/A"} • {t.department_name || t.department_id}
+                            </div>
+                          </div>
+                          <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+                            <ApprovalBadge grievance={t} />
+                            <StatusPill status={t.status} />
+                            <span className="v-chip">
+                              <span className="w-1.5 h-1.5 rounded-full bg-[#b45309]" />
+                              <span>{Math.round((t.predicted_breach_risk || 0) * 100)}% SLA</span>
+                            </span>
+                          </div>
+                        </button>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              )}
+            </>
+          )}
+        </div>
+      )}
+
+      {/* TAB 4: Hotspots, Root Causes & Department Bottlenecks */}
+      {activeSectionTab === "hotspots" && (
+        <div className="space-y-4">
+          {recurringHotspots.length === 0 &&
+          bottlenecks.length === 0 &&
+          !(hotspotAnalysis.single_event_bursts?.length > 0) &&
+          !(hotspotAnalysis.recurring_root_causes?.length > 0) ? (
+            <div className="card-paper p-5">
+              <p className="font-mono text-xs text-[#647478]">
+                No systemic hotspots, bottlenecks, or recurring root-cause patterns detected yet.
+              </p>
+            </div>
+          ) : (
+            <>
+              {(recurringHotspots.length > 0 || bottlenecks.length > 0) && (
+                <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+                  {recurringHotspots.length > 0 && (
+                    <div className="card-paper p-5 space-y-3">
+                      <div className="flex items-center justify-between">
+                        <h3 className="font-mono text-xs uppercase tracking-wider text-[#0d2429] flex items-center gap-1.5">
+                          <Flame className="w-4 h-4 text-[#0d2429]" />
+                          Recurring Systemic Hotspots ({recurringHotspots.length})
+                        </h3>
+                        <span className="font-mono text-[11px] text-[#647478]">
+                          Agent 05 Predictive Scan
+                        </span>
+                      </div>
+                      <div className="space-y-2 max-h-64 overflow-y-auto pr-1">
+                        {recurringHotspots.map((hs) => (
+                          <div
+                            key={hs.incident_id}
+                            className="p-2.5 border border-[#dfe3dc] bg-[#f7f6f1] text-xs flex items-start justify-between gap-2"
+                          >
+                            <div className="min-w-0">
+                              <div className="font-mono text-[#28645b]">
+                                {hs.incident_id} • {hs.taluka}
+                              </div>
+                              <p className="text-[#0d2429] font-medium truncate">
+                                {hs.root_summary}
+                              </p>
+                              <p className="font-mono text-[11px] text-[#647478] mt-0.5">
+                                {hs.alert}
+                              </p>
+                            </div>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setClusterFilter(hs.incident_id);
+                                setGroupByIncident(true);
+                                setActiveSectionTab("triage");
+                              }}
+                              className="shrink-0 btn-pill btn-ghost px-2.5 py-1 font-mono text-[11px]"
+                            >
+                              INSPECT IN QUEUE
+                            </button>
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+
+                  {bottlenecks.length > 0 && (
+                    <div className="card-paper p-5 space-y-3">
+                      <div className="flex items-center justify-between">
+                        <h3 className="font-mono text-xs uppercase tracking-wider text-[#0d2429] flex items-center gap-1.5">
+                          <Briefcase className="w-4 h-4 text-[#28645b]" />
+                          Department Workload &amp; Bottlenecks
+                        </h3>
+                        <span className="font-mono text-[11px] text-[#647478]">
+                          Click dept to open filtered queue
+                        </span>
+                      </div>
+                      <div className="space-y-2 max-h-64 overflow-y-auto pr-1">
+                        {bottlenecks.map((b) => (
+                          <button
+                            key={b.department_id}
+                            type="button"
+                            onClick={() => {
+                              setDepartmentFilter(b.department_id);
+                              setActiveSectionTab("triage");
+                            }}
+                            className={`w-full text-left p-2.5 border text-xs flex items-center justify-between gap-3 transition ${
+                              departmentFilter === b.department_id
+                                ? "border-[#28645b] bg-[#edf0e9]"
+                                : "border-[#dfe3dc] bg-[#f7f6f1] hover:bg-[#edf0e9]"
+                            }`}
+                          >
+                            <div className="min-w-0">
+                              <div className="font-medium text-[#0d2429] truncate">
+                                <span className="font-mono text-[#28645b]">{b.department_id}</span> • {b.department_name}
+                              </div>
+                              <div className="font-mono text-[11px] text-[#647478]">
+                                ACTIVE: {b.active_tickets} • REVIEW BACKLOG: {b.human_review_backlog}
+                              </div>
+                            </div>
+                            <span className="v-chip shrink-0">
+                              <span
+                                className={`w-1.5 h-1.5 rounded-full ${
+                                  b.at_risk_tickets > 0 ? "bg-[#b45309]" : "bg-[#15803d]"
+                                }`}
+                              />
+                              <span className={b.at_risk_tickets > 0 ? "text-[#0d2429]" : "text-[#15803d]"}>
+                                {b.at_risk_tickets} AT RISK
+                              </span>
+                            </span>
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {(hotspotAnalysis.single_event_bursts?.length > 0 ||
+                hotspotAnalysis.recurring_root_causes?.length > 0) && (
+                <div className="space-y-3">
+                  {inspectionFeedback && (
+                    <div className="p-3 bg-white border border-[#15803d]/40 font-mono text-xs text-[#15803d] flex items-center justify-between gap-2">
+                      <span>{inspectionFeedback}</span>
+                      <button
+                        type="button"
+                        onClick={() => setInspectionFeedback(null)}
+                        className="text-[#647478] hover:text-[#0d2429] underline"
+                      >
+                        DISMISS
+                      </button>
+                    </div>
+                  )}
+                  <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+                    <div className="card-paper p-5 space-y-3">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <h3 className="font-mono text-xs uppercase tracking-wider text-[#0d2429] flex items-center gap-1.5">
+                          <Activity className="w-4 h-4 text-[#28645b]" />
+                          Single-Event Report Bursts ({hotspotAnalysis.single_event_bursts?.length || 0})
+                        </h3>
+                        <span className="v-chip">
+                          <span className="w-1.5 h-1.5 rounded-full bg-[#b9c6db]" />
+                          <span>CLUSTERED ACTIVE EVENT</span>
+                        </span>
+                      </div>
+                      {hotspotAnalysis.single_event_bursts?.length > 0 ? (
+                        <div className="space-y-2 max-h-64 overflow-y-auto pr-1">
+                          {hotspotAnalysis.single_event_bursts.map((b) => (
+                            <div
+                              key={b.incident_id}
+                              className="p-2.5 border border-[#dfe3dc] bg-[#f7f6f1] text-xs space-y-1.5"
+                            >
+                              <div className="flex items-center justify-between gap-2">
+                                <span className="font-mono text-[#28645b]">
+                                  {b.incident_id} • {b.taluka} ({b.report_count} reports in {b.span_hours}h)
+                                </span>
+                                <span className="v-chip">
+                                  <span className="w-1.5 h-1.5 rounded-full bg-[#28645b]" />
+                                  <span className="text-[#0d2429]">PRIORITY {b.holistic_priority_score}</span>
+                                </span>
+                              </div>
+                              <p className="text-[#0d2429]">{b.interpretation}</p>
+                              <div className="text-[10px] font-mono text-[#647478]">
+                                CITED IDS: {(b.cited_case_ids || []).join(", ")}
+                              </div>
+                            </div>
+                          ))}
+                        </div>
+                      ) : (
+                        <p className="font-mono text-xs text-[#647478]">No active 72h report bursts right now.</p>
+                      )}
+                    </div>
+
+                    <div className="card-paper p-5 space-y-3">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <h3 className="font-mono text-xs uppercase tracking-wider text-[#0d2429] flex items-center gap-1.5">
+                          <Flame className="w-4 h-4 text-[#b45309]" />
+                          Recurring Area Root-Cause Proposals ({hotspotAnalysis.recurring_root_causes?.length || 0})
+                        </h3>
+                        <span className="v-chip">
+                          <span className="w-1.5 h-1.5 rounded-full bg-[#b45309]" />
+                          <span>MULTI-MONTH AFTER REPAIR</span>
+                        </span>
+                      </div>
+                      {hotspotAnalysis.recurring_root_causes?.length > 0 ? (
+                        <div className="space-y-2.5 max-h-64 overflow-y-auto pr-1">
+                          {hotspotAnalysis.recurring_root_causes.map((rc) => {
+                            const inspKey = `${rc.taluka}-${rc.locality}-${rc.domain_key}`;
+                            return (
+                              <div
+                                key={inspKey}
+                                className="p-3 border border-[#dfe3dc] bg-[#f7f6f1] text-xs space-y-2"
+                              >
+                                <div className="flex items-start justify-between gap-2">
+                                  <div>
+                                    <div className="font-medium text-[#0d2429]">
+                                      {rc.locality}, {rc.taluka} — {rc.domain_label}
+                                    </div>
+                                    <div className="font-mono text-[11px] text-[#647478]">
+                                      {rc.total_incidents} INCIDENTS ACROSS {rc.distinct_months} MONTHS ({rc.earliest_date} TO {rc.latest_date}) • {rc.prior_repaired_count} PRIOR REPAIR(S)
+                                    </div>
+                                  </div>
+                                  <button
+                                    type="button"
+                                    disabled={approvingInspectionKey === inspKey}
+                                    onClick={() => handleApproveInspection(rc)}
+                                    className="shrink-0 btn-pill btn-dark px-2.5 py-1.5 font-mono text-[11px] disabled:opacity-40"
+                                  >
+                                    {approvingInspectionKey === inspKey ? "APPROVING..." : "APPROVE INSPECTION"}
+                                  </button>
+                                </div>
+                                <p className="text-[#0d2429]">
+                                  <strong className="text-[#0d2429]">Possible Root Cause:</strong> {rc.possible_root_cause}
+                                </p>
+                                <p className="font-mono text-[11px] text-[#647478] bg-white border border-[#dfe3dc] px-2.5 py-1.5">
+                                  {rc.uncertainty_note}
+                                </p>
+                                <div className="flex flex-wrap gap-1.5">
+                                  {(rc.cited_cases || []).slice(0, 5).map((c) => {
+                                    const cid = c.case_id || c.ticket_id;
+                                    return (
+                                      <span
+                                        key={cid}
+                                        className="px-2 py-0.5 bg-white border border-[#dfe3dc] font-mono text-[10px] text-[#0d2429]"
+                                      >
+                                        {cid} ({c.submitted_date}, {c.status})
+                                      </span>
+                                    );
+                                  })}
+                                </div>
+                              </div>
+                            );
+                          })}
+                        </div>
+                      ) : (
+                        <p className="font-mono text-xs text-[#647478]">No multi-month recurring area patterns detected yet.</p>
+                      )}
+                    </div>
+                  </div>
+                </div>
+              )}
+            </>
+          )}
+        </div>
+      )}
+
+      {/* TAB 5: Policy & Simulation Workbench (Extensions 01 & 07) */}
+      {activeSectionTab === "governance" && (
       <div className="card-paper overflow-hidden">
         <div className="px-4 py-3 flex flex-wrap items-center justify-between gap-3 bg-[#f7f6f1] border-b border-[#dfe3dc]">
           <div className="flex flex-wrap items-center gap-2.5 text-xs">
@@ -838,7 +2052,7 @@ export default function OfficerQueue({
             <span className="v-chip">
               <span className="w-1.5 h-1.5 rounded-full bg-[#15803d]" />
               <span className="text-[#0d2429]">
-                POLICY {policyState?.active_version || observability?.active_policy_version || "V1"}
+                POLICY {activePolicyVersion}
               </span>
             </span>
             <span className="v-chip">
@@ -866,17 +2080,10 @@ export default function OfficerQueue({
               type="button"
               disabled={clockBusy}
               onClick={handleManualSchedulerTick}
-              className="btn-pill btn-ghost px-2.5 py-1.5 font-mono text-[11px] text-[#28645b] border-[#28645b]/40 disabled:opacity-40"
+              className="btn-pill btn-dark px-3 py-1.5 font-mono text-[11px] disabled:opacity-40"
             >
-              <Play className="w-3 h-3" />
+              <Play className="w-3 h-3 text-[#d8f27b]" />
               Run Escalation &amp; Silence Tick
-            </button>
-            <button
-              type="button"
-              onClick={() => setShowWorkbench((v) => !v)}
-              className="btn-pill btn-dark px-3 py-1.5 font-mono text-[11px]"
-            >
-              {showWorkbench ? "Hide Policy & Clock Lab" : "Open Policy & Clock Lab"}
             </button>
           </div>
         </div>
@@ -903,7 +2110,6 @@ export default function OfficerQueue({
           </div>
         )}
 
-        {showWorkbench && (
           <div className="p-4 space-y-4 text-xs">
             <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#dfe3dc] pb-3">
               <div className="flex items-center gap-2">
@@ -1219,636 +2425,8 @@ export default function OfficerQueue({
               </div>
             )}
           </div>
-        )}
       </div>
-
-      {/* Generated SLA Breach & Escalation Alerts Strip */}
-      {slaAlertItems.length > 0 && (
-        <div className="card-paper p-5 space-y-3">
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <div className="flex items-center gap-2 font-mono text-xs uppercase tracking-wider text-[#0d2429]">
-              <AlertOctagon className="w-4 h-4 text-[#0d2429]" />
-              Generated SLA Breach &amp; Escalation Alerts ({slaAlertItems.length})
-            </div>
-            <button
-              type="button"
-              onClick={() => setSlaAlertsOnly((v) => !v)}
-              className="btn-pill btn-ghost text-[11px] font-mono px-2.5 py-1"
-            >
-              {slaAlertsOnly ? "Show All Tickets" : "Filter Queue to SLA Alerts"}
-            </button>
-          </div>
-          <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5">
-            {slaAlertItems.map(({ ticket, alertText }) => (
-              <button
-                key={ticket.ticket_id}
-                type="button"
-                onClick={() => openTicketDrawer(ticket)}
-                className="text-left bg-[#f7f6f1] border border-[#dfe3dc] hover:border-[#28645b] p-3 text-xs space-y-1.5 transition"
-              >
-                <div className="flex items-center justify-between gap-2">
-                  <span className="font-mono text-[#28645b]">
-                    {ticket.ticket_id} • {ticket.department_name || ticket.department_id}
-                  </span>
-                  <span className="v-chip">
-                    <span className="w-1.5 h-1.5 rounded-full bg-[#b45309]" />
-                    <span className="text-[#b45309]">
-                      {Math.round((ticket.predicted_breach_risk || 0) * 100)}% RISK
-                    </span>
-                  </span>
-                </div>
-                <p className="font-mono text-[11px] text-[#0d2429]">{alertText}</p>
-              </button>
-            ))}
-          </div>
-        </div>
       )}
-
-      {/* Duplicate Incident Groups & Alerts Strip */}
-      {duplicateGroups.length > 0 && (
-        <div className="card-paper p-5 space-y-3">
-          <div className="flex items-center justify-between gap-2">
-            <div className="flex items-center gap-2 font-mono text-xs uppercase tracking-wider text-[#0d2429]">
-              <Layers className="w-4 h-4 text-[#28645b]" />
-              AI-Suggested Duplicate Incident Groups ({duplicateGroups.length})
-            </div>
-            <span className="font-mono text-[11px] text-[#647478]">
-              Individual ticket IDs preserved • Confirm groups below
-            </span>
-          </div>
-          <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5">
-            {duplicateGroups.map((grp) => (
-              <div
-                key={grp.incident_id}
-                className="bg-[#f7f6f1] border border-[#dfe3dc] p-3 text-xs flex items-start justify-between gap-3"
-              >
-                <div>
-                  <span className="font-mono text-[#28645b]">
-                    {grp.incident_id}
-                  </span>
-                  <p className="text-[#0d2429] font-medium mt-0.5">
-                    {grp.root_summary}
-                  </p>
-                  <p className="font-mono text-[11px] text-[#647478] mt-0.5">
-                    {grp.taluka} • {grp.category_id}
-                  </p>
-                </div>
-                <div className="text-right shrink-0 space-y-1.5">
-                  <span className="v-chip">
-                    <span className="w-1.5 h-1.5 rounded-full bg-[#28645b]" />
-                    <span className="text-[#0d2429]">{grp.ticket_count} TICKETS</span>
-                  </span>
-                  <div className="font-mono text-[11px] text-[#647478]">
-                    PRIORITY: <strong className="text-[#0d2429]">{grp.holistic_priority_score}</strong>
-                  </div>
-                  {grp.status === "CONFIRMED" ? (
-                    <span className="v-chip">
-                      <span className="w-1.5 h-1.5 rounded-full bg-[#15803d]" />
-                      <span className="text-[#15803d]">CONFIRMED</span>
-                    </span>
-                  ) : (
-                    <button
-                      type="button"
-                      disabled={confirmingClusterId === grp.incident_id}
-                      onClick={() => handleConfirmCluster(grp.incident_id)}
-                      className="block ml-auto btn-pill btn-dark px-2.5 py-1 font-mono text-[11px] disabled:opacity-40"
-                    >
-                      {confirmingClusterId === grp.incident_id
-                        ? "CONFIRMING..."
-                        : "CONFIRM GROUP"}
-                    </button>
-                  )}
-                  <button
-                    type="button"
-                    onClick={() =>
-                      setClusterFilter((prev) =>
-                        prev === grp.incident_id ? "" : grp.incident_id
-                      )
-                    }
-                    className={`block ml-auto rounded-full px-3 py-1 border font-bold text-[11px] ${
-                      clusterFilter === grp.incident_id
-                        ? "bg-[#28645b] text-white border-[#28645b]"
-                        : "bg-white text-[#0d2429] border-[#dfe3dc] hover:border-[#28645b]"
-                    }`}
-                  >
-                    {clusterFilter === grp.incident_id
-                      ? "SHOWING GROUP"
-                      : "FILTER QUEUE"}
-                  </button>
-                </div>
-              </div>
-            ))}
-          </div>
-        </div>
-      )}
-
-      {/* Agent 05 Supervisor Insights: Recurring Hotspots & Department Bottlenecks */}
-      {(recurringHotspots.length > 0 || bottlenecks.length > 0) && (
-        <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
-          {recurringHotspots.length > 0 && (
-            <div className="card-paper p-5 space-y-3">
-              <div className="flex items-center justify-between">
-                <h3 className="font-mono text-xs uppercase tracking-wider text-[#0d2429] flex items-center gap-1.5">
-                  <Flame className="w-4 h-4 text-[#0d2429]" />
-                  Recurring Systemic Hotspots ({recurringHotspots.length})
-                </h3>
-                <span className="font-mono text-[11px] text-[#647478]">
-                  Agent 05 Predictive Scan
-                </span>
-              </div>
-              <div className="space-y-2 max-h-56 overflow-y-auto pr-1">
-                {recurringHotspots.map((hs) => (
-                  <div
-                    key={hs.incident_id}
-                    className="p-2.5 border border-[#dfe3dc] bg-[#f7f6f1] text-xs flex items-start justify-between gap-2"
-                  >
-                    <div className="min-w-0">
-                      <div className="font-mono text-[#28645b]">
-                        {hs.incident_id} • {hs.taluka}
-                      </div>
-                      <p className="text-[#0d2429] font-medium truncate">
-                        {hs.root_summary}
-                      </p>
-                      <p className="font-mono text-[11px] text-[#647478] mt-0.5">
-                        {hs.alert}
-                      </p>
-                    </div>
-                    <button
-                      type="button"
-                      onClick={() =>
-                        setClusterFilter((prev) =>
-                          prev === hs.incident_id ? "" : hs.incident_id
-                        )
-                      }
-                      className="shrink-0 btn-pill btn-ghost px-2.5 py-1 font-mono text-[11px]"
-                    >
-                      {clusterFilter === hs.incident_id ? "CLEAR" : "INSPECT"}
-                    </button>
-                  </div>
-                ))}
-              </div>
-            </div>
-          )}
-
-          {bottlenecks.length > 0 && (
-            <div className="card-paper p-5 space-y-3">
-              <div className="flex items-center justify-between">
-                <h3 className="font-mono text-xs uppercase tracking-wider text-[#0d2429] flex items-center gap-1.5">
-                  <Briefcase className="w-4 h-4 text-[#28645b]" />
-                  Department Workload &amp; Bottlenecks
-                </h3>
-                <span className="font-mono text-[11px] text-[#647478]">
-                  Click dept to filter queue
-                </span>
-              </div>
-              <div className="space-y-2 max-h-56 overflow-y-auto pr-1">
-                {bottlenecks.map((b) => (
-                  <button
-                    key={b.department_id}
-                    type="button"
-                    onClick={() =>
-                      setDepartmentFilter((prev) =>
-                        prev === b.department_id ? "ALL" : b.department_id
-                      )
-                    }
-                    className={`w-full text-left p-2.5 border text-xs flex items-center justify-between gap-3 transition ${
-                      departmentFilter === b.department_id
-                        ? "border-[#28645b] bg-[#edf0e9]"
-                        : "border-[#dfe3dc] bg-[#f7f6f1] hover:bg-[#edf0e9]"
-                    }`}
-                  >
-                    <div className="min-w-0">
-                      <div className="font-medium text-[#0d2429] truncate">
-                        <span className="font-mono text-[#28645b]">{b.department_id}</span> • {b.department_name}
-                      </div>
-                      <div className="font-mono text-[11px] text-[#647478]">
-                        ACTIVE: {b.active_tickets} • REVIEW BACKLOG: {b.human_review_backlog}
-                      </div>
-                    </div>
-                    <span className="v-chip shrink-0">
-                      <span
-                        className={`w-1.5 h-1.5 rounded-full ${
-                          b.at_risk_tickets > 0 ? "bg-[#b45309]" : "bg-[#15803d]"
-                        }`}
-                      />
-                      <span className={b.at_risk_tickets > 0 ? "text-[#0d2429]" : "text-[#15803d]"}>
-                        {b.at_risk_tickets} AT RISK
-                      </span>
-                    </span>
-                  </button>
-                ))}
-              </div>
-            </div>
-          )}
-        </div>
-      )}
-
-      {/* Extension 06: Single-Event Bursts vs Recurring Area Root Causes */}
-      {(hotspotAnalysis.single_event_bursts?.length > 0 || hotspotAnalysis.recurring_root_causes?.length > 0) && (
-        <div className="space-y-3">
-          {inspectionFeedback && (
-            <div className="p-3 bg-white border border-[#15803d]/40 font-mono text-xs text-[#15803d] flex items-center justify-between gap-2">
-              <span>{inspectionFeedback}</span>
-              <button
-                type="button"
-                onClick={() => setInspectionFeedback(null)}
-                className="text-[#647478] hover:text-[#0d2429] underline"
-              >
-                DISMISS
-              </button>
-            </div>
-          )}
-          <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
-            <div className="card-paper p-5 space-y-3">
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <h3 className="font-mono text-xs uppercase tracking-wider text-[#0d2429] flex items-center gap-1.5">
-                  <Activity className="w-4 h-4 text-[#28645b]" />
-                  Single-Event Report Bursts ({hotspotAnalysis.single_event_bursts?.length || 0})
-                </h3>
-                <span className="v-chip">
-                  <span className="w-1.5 h-1.5 rounded-full bg-[#b9c6db]" />
-                  <span>CLUSTERED ACTIVE EVENT</span>
-                </span>
-              </div>
-              {hotspotAnalysis.single_event_bursts?.length > 0 ? (
-                <div className="space-y-2 max-h-60 overflow-y-auto pr-1">
-                  {hotspotAnalysis.single_event_bursts.map((b) => (
-                    <div
-                      key={b.incident_id}
-                      className="p-2.5 border border-[#dfe3dc] bg-[#f7f6f1] text-xs space-y-1.5"
-                    >
-                      <div className="flex items-center justify-between gap-2">
-                        <span className="font-mono text-[#28645b]">
-                          {b.incident_id} • {b.taluka} ({b.report_count} reports in {b.span_hours}h)
-                        </span>
-                        <span className="v-chip">
-                          <span className="w-1.5 h-1.5 rounded-full bg-[#28645b]" />
-                          <span className="text-[#0d2429]">PRIORITY {b.holistic_priority_score}</span>
-                        </span>
-                      </div>
-                      <p className="text-[#0d2429]">{b.interpretation}</p>
-                      <div className="text-[10px] font-mono text-[#647478]">
-                        CITED IDS: {(b.cited_case_ids || []).join(", ")}
-                      </div>
-                    </div>
-                  ))}
-                </div>
-              ) : (
-                <p className="font-mono text-xs text-[#647478]">No active 72h report bursts right now.</p>
-              )}
-            </div>
-
-            <div className="card-paper p-5 space-y-3">
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <h3 className="font-mono text-xs uppercase tracking-wider text-[#0d2429] flex items-center gap-1.5">
-                  <Flame className="w-4 h-4 text-[#b45309]" />
-                  Recurring Area Root-Cause Proposals ({hotspotAnalysis.recurring_root_causes?.length || 0})
-                </h3>
-                <span className="v-chip">
-                  <span className="w-1.5 h-1.5 rounded-full bg-[#b45309]" />
-                  <span>MULTI-MONTH AFTER REPAIR</span>
-                </span>
-              </div>
-              {hotspotAnalysis.recurring_root_causes?.length > 0 ? (
-                <div className="space-y-2.5 max-h-60 overflow-y-auto pr-1">
-                  {hotspotAnalysis.recurring_root_causes.map((rc) => {
-                    const inspKey = `${rc.taluka}-${rc.locality}-${rc.domain_key}`;
-                    return (
-                      <div
-                        key={inspKey}
-                        className="p-3 border border-[#dfe3dc] bg-[#f7f6f1] text-xs space-y-2"
-                      >
-                        <div className="flex items-start justify-between gap-2">
-                          <div>
-                            <div className="font-medium text-[#0d2429]">
-                              {rc.locality}, {rc.taluka} — {rc.domain_label}
-                            </div>
-                            <div className="font-mono text-[11px] text-[#647478]">
-                              {rc.total_incidents} INCIDENTS ACROSS {rc.distinct_months} MONTHS ({rc.earliest_date} TO {rc.latest_date}) • {rc.prior_repaired_count} PRIOR REPAIR(S)
-                            </div>
-                          </div>
-                          <button
-                            type="button"
-                            disabled={approvingInspectionKey === inspKey}
-                            onClick={() => handleApproveInspection(rc)}
-                            className="shrink-0 btn-pill btn-dark px-2.5 py-1.5 font-mono text-[11px] disabled:opacity-40"
-                          >
-                            {approvingInspectionKey === inspKey ? "APPROVING..." : "APPROVE INSPECTION"}
-                          </button>
-                        </div>
-                        <p className="text-[#0d2429]">
-                          <strong className="text-[#0d2429]">Possible Root Cause:</strong> {rc.possible_root_cause}
-                        </p>
-                        <p className="font-mono text-[11px] text-[#647478] bg-white border border-[#dfe3dc] px-2.5 py-1.5">
-                          {rc.uncertainty_note}
-                        </p>
-                        <div className="flex flex-wrap gap-1.5">
-                          {(rc.cited_cases || []).slice(0, 5).map((c) => {
-                            const cid = c.case_id || c.ticket_id;
-                            return (
-                              <span
-                                key={cid}
-                                className="px-2 py-0.5 bg-white border border-[#dfe3dc] font-mono text-[10px] text-[#0d2429]"
-                              >
-                                {cid} ({c.submitted_date}, {c.status})
-                              </span>
-                            );
-                          })}
-                        </div>
-                      </div>
-                    );
-                  })}
-                </div>
-              ) : (
-                <p className="font-mono text-xs text-[#647478]">No multi-month recurring area patterns detected yet.</p>
-              )}
-            </div>
-          </div>
-        </div>
-      )}
-
-      {/* Triage Table */}
-      <div className="card-paper overflow-hidden">
-        <div className="px-5 py-4 border-b border-[#dfe3dc] flex flex-col gap-3">
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <div>
-              <h2 className="text-base font-medium text-[#0d2429] tracking-tight">
-                Officer Triage Queue <span className="font-mono text-[#28645b]">({filteredGrievances.length})</span>
-              </h2>
-              <p className="font-mono text-xs text-[#647478]">
-                Click any grievance row to inspect Policy Gate reasoning, past precedents, and take action
-              </p>
-            </div>
-            {clusterFilter && (
-              <span className="v-chip">
-                <span className="w-1.5 h-1.5 rounded-full bg-[#28645b]" />
-                <span className="text-[#0d2429]">CLUSTER: {clusterFilter}</span>
-                <button
-                  type="button"
-                  onClick={() => setClusterFilter("")}
-                  className="text-[#647478] hover:text-[#0d2429] ml-1"
-                  aria-label="Clear cluster filter"
-                >
-                  <X className="w-3 h-3" />
-                </button>
-              </span>
-            )}
-          </div>
-          <div className="flex flex-wrap items-center gap-2.5">
-            <div className="relative flex-1 min-w-[200px]">
-              <Search className="w-3.5 h-3.5 text-[#647478] absolute left-2.5 top-1/2 -translate-y-1/2" />
-              <input
-                type="text"
-                value={searchQuery}
-                onChange={(e) => setSearchQuery(e.target.value)}
-                placeholder="Search ticket ID, summary, category, citizen, policy reason..."
-                aria-label="Search grievances"
-                className="w-full pl-8 pr-3 py-1.5 text-xs font-mono border border-[#dfe3dc] bg-[#f7f6f1] text-[#0d2429] placeholder-[#647478]/60 focus:outline-none focus:border-[#28645b]"
-              />
-            </div>
-            <label className="inline-flex items-center gap-1.5 font-mono text-xs text-[#0d2429] cursor-pointer">
-              <input
-                type="checkbox"
-                checked={sensitiveOnly}
-                onChange={(e) => setSensitiveOnly(e.target.checked)}
-                className="accent-[#28645b]"
-              />
-              SENSITIVE ONLY
-            </label>
-            <label className="inline-flex items-center gap-1.5 font-mono text-xs text-[#0d2429] cursor-pointer">
-              <input
-                type="checkbox"
-                checked={slaAlertsOnly}
-                onChange={(e) => setSlaAlertsOnly(e.target.checked)}
-                className="accent-[#28645b]"
-              />
-              SLA ALERTS ONLY
-            </label>
-            <select
-              aria-label="Filter by Taluka"
-              value={talukaFilter}
-              onChange={(e) => setTalukaFilter(e.target.value)}
-              className="text-xs font-mono border border-[#dfe3dc] px-2.5 py-1.5 bg-[#f7f6f1] text-[#0d2429] focus:outline-none focus:border-[#28645b]"
-            >
-              <option value="ALL">All Talukas</option>
-              {talukaOptions.map((t) => (
-                <option key={t} value={t}>
-                  {t}
-                </option>
-              ))}
-            </select>
-            <select
-              aria-label="Filter by Department"
-              value={departmentFilter}
-              onChange={(e) => setDepartmentFilter(e.target.value)}
-              className="text-xs font-mono border border-[#dfe3dc] px-2.5 py-1.5 bg-[#f7f6f1] text-[#0d2429] max-w-[210px] focus:outline-none focus:border-[#28645b]"
-            >
-              <option value="ALL">All Departments ({grievances.length})</option>
-              {departmentOptions.map((d) => {
-                const count = grievances.filter(
-                  (g) => g.department_id === d.department_id
-                ).length;
-                return (
-                  <option key={d.department_id} value={d.department_id}>
-                    {d.department_id} • {d.department_name} ({count})
-                  </option>
-                );
-              })}
-            </select>
-            <select
-              aria-label="Filter by Status"
-              value={statusFilter}
-              onChange={(e) => setStatusFilter(e.target.value)}
-              className="text-xs font-mono border border-[#dfe3dc] px-2.5 py-1.5 bg-[#f7f6f1] text-[#0d2429] focus:outline-none focus:border-[#28645b]"
-            >
-              <option value="ALL">All Statuses</option>
-              <option value="APPROVAL:PENDING_APPROVAL">Pending Approval (Held)</option>
-              <option value="APPROVAL:APPROVED">Approved Complaints</option>
-              <option value="APPROVAL:NOT_APPROVED">Not Approved / Declined</option>
-              <option value="Approved">Approved (Open for Action)</option>
-              <option value="Not Approved">Not Approved</option>
-              <option value="Human Review Required">Human Review Required</option>
-              <option value="DISPUTED_REOPENED">DISPUTED_REOPENED</option>
-              <option value="In Progress">In Progress</option>
-              <option value="Resolved">Resolved</option>
-              <option value="Closed">Closed</option>
-            </select>
-          </div>
-        </div>
-
-        <div className="overflow-x-auto">
-          <table className="min-w-full divide-y divide-[#dfe3dc] text-sm">
-            <thead className="bg-[#f7f6f1] font-mono text-[11px] uppercase tracking-wider text-[#647478]">
-              <tr>
-                <th className="px-4 py-3 text-left font-normal">Ticket &amp; Citizen</th>
-                <th className="px-4 py-3 text-left font-normal">Category &amp; Dept</th>
-                <th className="px-4 py-3 text-left font-normal">Sentiment &amp; Policy Gate</th>
-                <th className="px-4 py-3 text-left font-normal">Incident Cluster</th>
-                <th className="px-4 py-3 text-left font-normal">Priority</th>
-                <th className="px-4 py-3 text-left font-normal">SLA Risk</th>
-                <th className="px-4 py-3 text-left font-normal">Approval &amp; Status</th>
-              </tr>
-            </thead>
-            <tbody className="divide-y divide-[#dfe3dc] bg-white">
-              {filteredGrievances.length === 0 ? (
-                <tr>
-                  <td
-                    colSpan={7}
-                    className="px-4 py-10 text-center font-mono text-[#647478] text-xs"
-                  >
-                    No grievances match the current filters.
-                  </td>
-                </tr>
-              ) : (
-                filteredGrievances.map((g) => {
-                  const sent = getSentimentStyle(g.sentiment);
-                  return (
-                    <tr
-                      key={g.ticket_id}
-                      onClick={() => openTicketDrawer(g)}
-                      className="hover:bg-[#edf0e9] cursor-pointer transition"
-                    >
-                      <td className="px-4 py-3.5 align-top">
-                        <div className="font-mono text-xs text-[#28645b]">
-                          {g.ticket_id}
-                        </div>
-                        <div className="mt-1 flex items-center gap-1.5 font-mono text-xs">
-                          {g.identity_hiding ? (
-                            <span className="v-chip">
-                              <span className="w-1.5 h-1.5 rounded-full bg-[#b91c1c]" />
-                              <Lock className="w-3 h-3 text-[#b91c1c]" />
-                              <span className="text-[#991b1b]">{g.citizen_name}</span>
-                            </span>
-                          ) : (
-                            <span className="text-[#0d2429]">
-                              {g.citizen_name || "Anonymous"}
-                            </span>
-                          )}
-                        </div>
-                        {g.sensitive && (
-                          <span className="mt-1.5 v-chip">
-                            <span className="w-1.5 h-1.5 rounded-full bg-[#b91c1c]" />
-                            <span className="text-[#991b1b]">SENSITIVE</span>
-                          </span>
-                        )}
-                      </td>
-
-                      <td className="px-4 py-3.5 align-top max-w-xs">
-                        <div className="font-mono text-[#0d2429] text-xs">
-                          {g.category_id} • {g.category || "Unmapped"}
-                        </div>
-                        <div className="text-xs text-[#647478] truncate mt-0.5">
-                          {g.description || g.raw_input}
-                        </div>
-                        <div className="font-mono text-[11px] text-[#647478] mt-0.5">
-                          {g.department_name} ({g.taluka || "N/A"})
-                        </div>
-                        {g.is_multi_department && (
-                          <div className="mt-1 inline-flex flex-wrap items-center gap-1 px-2 py-0.5 rounded-full bg-[#ddd9f4] border border-[#c4bee8] text-[#0d2429] font-mono text-[10px] font-bold">
-                            <span>MULTI-DEPT:</span>
-                            <span>
-                              {(g.involved_departments || []).map((d) => d.department_id).join(" · ")}
-                            </span>
-                          </div>
-                        )}
-                      </td>
-
-                      <td className="px-4 py-3.5 align-top max-w-[230px]">
-                        <div className="flex flex-wrap items-center gap-1.5">
-                          <span className="v-chip">
-                            <span className={`w-1.5 h-1.5 rounded-full ${sent.dot}`} />
-                            <span className={sent.text}>{g.sentiment || "NEUTRAL"}</span>
-                          </span>
-                          <span className="font-mono text-[11px] text-[#0d2429]">
-                            {Math.round((g.confidence || 0) * 100)}%
-                          </span>
-                        </div>
-                        <p
-                          title={g.policy_gate_reason || ""}
-                          className="font-mono text-[11px] text-[#647478] truncate mt-1.5"
-                        >
-                          {g.policy_gate_reason || "Standard policy routing"}
-                        </p>
-                      </td>
-
-                      <td className="px-4 py-3.5 align-top">
-                        <div className="font-mono text-xs text-[#0d2429]">
-                          {g.incident_id || "—"}
-                        </div>
-                        <span className="v-chip mt-1">
-                          <span
-                            className={`w-1.5 h-1.5 rounded-full ${
-                              (g.incident_ticket_count || 1) > 1 ? "bg-[#28645b]" : "bg-[#b9c6db]"
-                            }`}
-                          />
-                          <span>{g.incident_ticket_count || 1} LINKED</span>
-                        </span>
-                      </td>
-
-                      <td className="px-4 py-3.5 align-top font-mono">
-                        <div className="text-sm font-semibold text-[#0d2429]">
-                          {g.holistic_priority_score ?? "—"}
-                        </div>
-                        <span className="text-[11px] text-[#647478]">
-                          URG: {g.urgency}
-                        </span>
-                      </td>
-
-                      <td className="px-4 py-3.5 align-top font-mono">
-                        <div className="flex items-center gap-2">
-                          <div className="w-16 h-1.5 bg-[#dfe3dc] rounded-sm overflow-hidden">
-                            <div
-                              className={`h-full rounded-sm ${
-                                g.escalation_alert_sent
-                                  ? "bg-[#b45309]"
-                                  : "bg-[#15803d]"
-                              }`}
-                              style={{
-                                width: `${Math.min(
-                                  100,
-                                  Math.round((g.predicted_breach_risk || 0) * 100)
-                                )}%`,
-                              }}
-                            />
-                          </div>
-                          <span className="text-xs text-[#0d2429]">
-                            {Math.round((g.predicted_breach_risk || 0) * 100)}%
-                          </span>
-                        </div>
-                        {g.escalation_alert_sent && (
-                          <span className="mt-1.5 v-chip">
-                            <span className="w-1.5 h-1.5 rounded-full bg-[#b45309]" />
-                            <span className="text-[#b45309]">BREACH ALERT</span>
-                          </span>
-                        )}
-                      </td>
-
-                      <td className="px-4 py-3.5 align-top space-y-1.5">
-                        <div>
-                          <ApprovalBadge grievance={g} />
-                        </div>
-                        <StatusPill status={g.status} />
-                        <div className="font-mono text-[10px] text-[#647478]">
-                          L{g.escalation_level || 1} • {g.policy_version || "V1"}
-                        </div>
-                        {g.human_intervention_required && (
-                          <div className="v-chip">
-                            <span className="w-1.5 h-1.5 rounded-full bg-[#b91c1c]" />
-                            <span className="text-[#991b1b]">INTERVENTION REQ</span>
-                          </div>
-                        )}
-                      </td>
-                    </tr>
-                  );
-                })
-              )}
-            </tbody>
-          </table>
-        </div>
-        <div className="px-5 py-2.5 border-t border-[#dfe3dc] bg-[#f7f6f1] font-mono text-[11px] text-[#647478]">
-          Note: SLA deadlines, risk scores, AI summaries, RAG precedents, and photo assessments are synthetic hackathon demo values &amp; advisory recommendations.
-        </div>
-      </div>
 
       {/* Slide-Over Explainability Drawer */}
       {selectedTicket && (
@@ -1882,7 +2460,7 @@ export default function OfficerQueue({
                   CITIZEN: {selectedTicket.citizen_name} | CONTACT: {selectedTicket.citizen_contact}
                 </p>
                 <p className="font-mono text-[11px] text-[#647478] mt-0.5">
-                  OWNER: <strong className="text-[#0d2429]">{selectedTicket.escalation_owner || selectedTicket.assignee}</strong> • CREATED: {String(selectedTicket.created_at || "").slice(0, 16)} • DEADLINE: {String(selectedTicket.level_deadline_at || selectedTicket.sla_deadline || "").slice(0, 16)}
+                  OWNER: <strong className="text-[#0d2429]">{selectedTicket.escalation_owner || selectedTicket.assignee}</strong> • SLA: <strong className="text-[#0d2429]">{selectedTicket.sla_days || "—"}d</strong> • CREATED: {String(selectedTicket.created_at || "").slice(0, 16)} • DEADLINE: {String(selectedTicket.level_deadline_at || selectedTicket.sla_deadline || "").slice(0, 16)}
                 </p>
               </div>
               <button
@@ -2417,6 +2995,48 @@ export default function OfficerQueue({
               </div>
             </section>
 
+            <form
+              onSubmit={handleUpdateSlaDays}
+              className="space-y-2.5 p-3.5 bg-[#f7f6f1] border border-[#28645b]/40"
+            >
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <h4 className="font-mono text-xs uppercase tracking-wider text-[#28645b] flex items-center gap-1.5">
+                  <Clock className="w-3.5 h-3.5 text-[#28645b]" />
+                  Department SLA Timeline (Days) — Emails &amp; Updates Citizen Chat
+                </h4>
+                <span className="font-mono text-[11px] text-[#647478]">
+                  Current: <strong className="text-[#0d2429]">{selectedTicket.sla_days || "—"} day(s)</strong>
+                  {selectedTicket.sla_days_override ? " (Dept Override)" : " (Policy Default)"}
+                </span>
+              </div>
+              <div className="grid grid-cols-1 sm:grid-cols-[130px_1fr_auto] gap-2 items-center">
+                <input
+                  type="number"
+                  min={1}
+                  max={90}
+                  required
+                  aria-label="SLA resolution days"
+                  value={slaDaysInput}
+                  onChange={(e) => setSlaDaysInput(e.target.value)}
+                  className="text-xs font-mono border border-[#dfe3dc] px-2.5 py-1.5 bg-white text-[#0d2429] focus:outline-none focus:border-[#28645b]"
+                />
+                <input
+                  type="text"
+                  value={slaDaysReason}
+                  onChange={(e) => setSlaDaysReason(e.target.value)}
+                  placeholder="Reason for SLA day adjustment (sent in email & citizen chat)..."
+                  className="text-xs font-mono border border-[#dfe3dc] px-2.5 py-1.5 bg-white text-[#0d2429] placeholder-[#647478]/60 focus:outline-none focus:border-[#28645b]"
+                />
+                <button
+                  type="submit"
+                  disabled={updatingSlaDays}
+                  className="btn-pill btn-dark px-3.5 py-1.5 font-mono text-xs disabled:opacity-40 whitespace-nowrap"
+                >
+                  {updatingSlaDays ? "SAVING..." : "UPDATE SLA DAYS"}
+                </button>
+              </div>
+            </form>
+
             <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
               <form
                 onSubmit={handleReassignTicket}
@@ -2529,10 +3149,20 @@ export default function OfficerQueue({
   );
 }
 
-function KpiCard({ title, value, unit, icon, sub }) {
+function KpiCard({ title, value, unit, icon, sub, onClick }) {
+  const interactive = typeof onClick === "function";
   return (
-    <div className="card-paper p-5 flex flex-col justify-between gap-4">
-      <div className="flex items-center justify-between">
+    <button
+      type="button"
+      onClick={onClick}
+      disabled={!interactive}
+      className={`card-paper p-5 flex flex-col justify-between gap-4 text-left w-full ${
+        interactive
+          ? "hover:border-[#28645b]/60 hover:bg-white cursor-pointer transition"
+          : "cursor-default"
+      }`}
+    >
+      <div className="flex items-center justify-between w-full">
         <span className="text-[11px] font-extrabold uppercase tracking-wider text-[#647478]">
           {title}
         </span>
@@ -2555,6 +3185,6 @@ function KpiCard({ title, value, unit, icon, sub }) {
           <div className="text-[11px] text-[#647478] mt-1">{sub}</div>
         )}
       </div>
-    </div>
+    </button>
   );
 }

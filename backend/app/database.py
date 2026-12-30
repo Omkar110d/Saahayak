@@ -211,6 +211,7 @@ class Grievance(Base):
     policy_gate_reason = Column(Text, nullable=True)
     retrieved_precedents = Column(Text, nullable=True)
     sla_deadline = Column(String, nullable=True)
+    sla_days_override = Column(Integer, nullable=True)
     predicted_breach_risk = Column(Float, nullable=True)
     escalation_alert_sent = Column(Boolean, default=False)
     resolution_text = Column(Text, nullable=True)
@@ -501,6 +502,7 @@ def init_db() -> None:
             ("citizen_reminder_sent_at", "TIMESTAMP"),
             ("repair_verification_json", "TEXT"),
             ("security_flags_json", "TEXT"),
+            ("sla_days_override", "INTEGER"),
         ],
     )
     with engine.begin() as conn:
