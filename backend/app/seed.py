@@ -151,63 +151,61 @@ def seed_sqlite() -> dict[str, int]:
         session.close()
 
 
-def build_faiss_index() -> dict[str, int | str]:
-    """Encode mock_grievance_history.csv and persist FAISS index + metadata JSON."""
-    hist_df = pd.read_csv(
-        DATA_DIR / "mock_grievance_history.csv", dtype=str, keep_default_na=False
-    )
-    texts = hist_df["complaint_text"].astype(str).tolist()
-
-    model = SentenceTransformer(EMBEDDING_MODEL_NAME)
-    embeddings = model.encode(
-        texts,
-        batch_size=64,
-        show_progress_bar=False,
-        convert_to_numpy=True,
-        normalize_embeddings=True,
-    )
-    vectors = np.asarray(embeddings, dtype=np.float32)
-
-    index = faiss.IndexFlatIP(vectors.shape[1])
-    index.add(vectors)
-
-    index_path = DATA_DIR / "history.index"
-    meta_path = DATA_DIR / "history_meta.json"
-    faiss.write_index(index, str(index_path))
-
-    metadata = []
-    for row in hist_df.to_dict(orient="records"):
-        metadata.append(
-            {
-                "grievance_id": row["grievance_id"].strip(),
-                "complaint_text": row["complaint_text"].strip(),
-                "category_id": row["category_id"].strip(),
-                "category": row["category"].strip(),
-                "subcategory": row["subcategory"].strip(),
-                "department_id": row["department_id"].strip(),
-                "broad_location_taluka": row["broad_location_taluka"].strip(),
-                "broad_location_locality": row["broad_location_locality"].strip(),
-                "submission_date": row["submission_date"].strip(),
-                "resolution_date": _clean_str(row["resolution_date"]),
-                "status": row["status"].strip(),
-                "resolution_text": _clean_str(row["resolution_text"]),
-                "citizen_feedback": row["citizen_feedback"].strip(),
-                "priority": row["priority"].strip(),
-                "sla_days": int(row["sla_days"]) if row["sla_days"].strip() else None,
-                "sensitive": _parse_bool(row["sensitive"]),
-                "identity_hiding": _parse_bool(row["identity_hiding"]),
-                "resolution_actor": row["resolution_actor"].strip(),
-                "ai_auto_closed": _parse_bool(row["ai_auto_closed"]),
-            }
+def seed_extended_precedents(session) -> int:
+    """Safely insert C031-C060 precedents whose category_id & department_id exist in the active DB."""
+    ext_path = DATA_DIR / "extended_category_precedents.csv"
+    if not ext_path.exists():
+        return 0
+    valid_depts = {r[0] for r in session.query(Department.department_id).all()}
+    valid_cats = {r[0] for r in session.query(CategoryMaster.category_id).all()}
+    existing_hist = {r[0] for r in session.query(HistoricalGrievance.grievance_id).all()}
+    ext_df = pd.read_csv(ext_path, dtype=str, keep_default_na=False)
+    added = []
+    for row in ext_df.to_dict(orient="records"):
+        gid = row["grievance_id"].strip()
+        cid = row["category_id"].strip()
+        did = row["department_id"].strip()
+        if gid in existing_hist or cid not in valid_cats or did not in valid_depts:
+            continue
+        added.append(
+            HistoricalGrievance(
+                grievance_id=gid,
+                complaint_text=row["complaint_text"].strip(),
+                category_id=cid,
+                category=_clean_str(row["category"]),
+                subcategory=_clean_str(row["subcategory"]),
+                department_id=did,
+                broad_location_taluka=_clean_str(row["broad_location_taluka"]),
+                broad_location_locality=_clean_str(row["broad_location_locality"]),
+                submission_date=_clean_str(row["submission_date"]),
+                resolution_date=_clean_str(row["resolution_date"]),
+                status=_clean_str(row["status"]),
+                resolution_text=_clean_str(row["resolution_text"]),
+                citizen_feedback=_clean_str(row["citizen_feedback"]),
+                priority=_clean_str(row["priority"]),
+                sla_days=int(row["sla_days"]) if row["sla_days"].strip() else None,
+                sensitive=_parse_bool(row["sensitive"]),
+                identity_hiding=_parse_bool(row["identity_hiding"]),
+                resolution_actor=_clean_str(row["resolution_actor"]),
+                ai_auto_closed=_parse_bool(row["ai_auto_closed"]),
+                data_origin=_clean_str(row["data_origin"]),
+            )
         )
+    if added:
+        session.add_all(added)
+        session.commit()
+    return len(added)
 
-    meta_path.write_text(json.dumps(metadata, indent=2), encoding="utf-8")
-    return {
-        "indexed_vectors": int(index.ntotal),
-        "dimension": int(vectors.shape[1]),
-        "index_path": str(index_path),
-        "meta_path": str(meta_path),
-    }
+
+def build_faiss_index() -> dict[str, int | str]:
+    """Encode mock_grievance_history.csv + extended_category_precedents.csv and persist FAISS index."""
+    from app.agents.memory_rag import rebuild_case_memory_index
+
+    db = SessionLocal()
+    try:
+        return rebuild_case_memory_index(db=db, include_live=True)
+    finally:
+        db.close()
 
 
 def main() -> None:

@@ -62,10 +62,14 @@ def evaluate_policy_gate(
       cannot weaken master protections.
     - Adversarial / prompt-injection attempts never grant auto-closure or privileges.
     """
-    cases = similar_cases or []
+    cases = [c for c in (similar_cases or []) if not c.get("advisory_only")]
     top_case = cases[0] if cases else None
     top_similarity = float(top_case.get("similarity_score", 0.0)) if top_case else 0.0
-    top_has_resolution = bool(top_case and top_case.get("resolution_text"))
+    top_scope = str(top_case.get("match_scope") or "").upper() if top_case else ""
+    top_scope_allowed = top_scope in {"", "LOCAL", "TALUKA", "GLOBAL"}
+    top_has_resolution = bool(
+        top_case and top_case.get("resolution_text") and not top_case.get("redacted")
+    )
 
     cat: CategoryMaster | None = None
     if category_id:
@@ -150,6 +154,7 @@ def evaluate_policy_gate(
     if (
         cat.auto_resolution_allowed
         and eff["auto_resolution_allowed"]
+        and top_scope_allowed
         and top_similarity >= AUTO_RESOLVE_SIMILARITY_THRESHOLD
         and top_has_resolution
     ):

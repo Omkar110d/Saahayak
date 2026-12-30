@@ -131,6 +131,24 @@ export default function OfficerQueue({
   const [actionFeedback, setActionFeedback] = useState(null);
   const [drawerError, setDrawerError] = useState("");
   const [confirmingClusterId, setConfirmingClusterId] = useState(null);
+  const [rebuildingMemory, setRebuildingMemory] = useState(false);
+  const [memoryFeedback, setMemoryFeedback] = useState("");
+
+  const handleRebuildMemory = async () => {
+    setRebuildingMemory(true);
+    setMemoryFeedback("");
+    try {
+      const res = await api.rebuildMemory();
+      setMemoryFeedback(
+        `Rebuilt FAISS index: ${res.indexed_vectors} vectors (${res.unique_categories} categories, ${res.live_added || 0} verified live tickets indexed).`
+      );
+      if (onDataChanged) await onDataChanged();
+    } catch (err) {
+      setMemoryFeedback(`Rebuild failed: ${err.message}`);
+    } finally {
+      setRebuildingMemory(false);
+    }
+  };
 
   // Officer Console top-level aligned section tabs
   const [activeSectionTab, setActiveSectionTab] = useState("triage"); // "triage" | "sla" | "duplicates" | "hotspots" | "governance"
@@ -2871,29 +2889,91 @@ export default function OfficerQueue({
               )}
             </section>
 
-            {/* Top-3 Retrieved RAG Historical Precedents */}
-            <section className="space-y-2">
-              <h4 className="font-mono text-xs uppercase tracking-wider text-[#647478] flex items-center gap-1.5">
-                <FileSearch className="w-4 h-4 text-[#28645b]" />
-                Top-3 Retrieved RAG Historical Precedents (FAISS)
-              </h4>
+            {/* Top-3 Retrieved RAG Historical Precedents & Evidence Rationale */}
+            <section className="space-y-2.5">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <h4 className="font-mono text-xs uppercase tracking-wider text-[#647478] flex items-center gap-1.5">
+                  <FileSearch className="w-4 h-4 text-[#28645b]" />
+                  Case Memory (RAG) — Evidence &amp; Precedents
+                </h4>
+                <button
+                  type="button"
+                  disabled={rebuildingMemory}
+                  onClick={handleRebuildMemory}
+                  className="font-mono text-[10px] px-2.5 py-1 border border-[#dfe3dc] bg-white hover:bg-[#f7f6f1] text-[#0d2429] disabled:opacity-50"
+                >
+                  {rebuildingMemory ? "REBUILDING..." : "REBUILD INDEX"}
+                </button>
+              </div>
+
+              {memoryFeedback && (
+                <div className="p-2 border border-[#28645b]/30 bg-[#f7f6f1] font-mono text-[11px] text-[#28645b]">
+                  {memoryFeedback}
+                </div>
+              )}
+
+              {selectedTicket.evidence_rationale && (
+                <div className="p-3 border border-[#28645b]/35 bg-[#edf4f2] text-xs space-y-1">
+                  <div className="font-mono text-[10px] uppercase tracking-wider text-[#28645b] font-bold">
+                    Explainable Evidence Rationale (Supporting Context, Not Final Decision)
+                  </div>
+                  <p className="text-[#0d2429] leading-relaxed">
+                    {selectedTicket.evidence_rationale}
+                  </p>
+                </div>
+              )}
+
               {selectedTicket.retrieved_precedents?.length > 0 ? (
                 <div className="space-y-2">
                   {selectedTicket.retrieved_precedents.map((p, idx) => (
                     <div
-                      key={idx}
+                      key={`${p.grievance_id || idx}-${idx}`}
                       className="p-3 border border-[#dfe3dc] bg-[#f7f6f1] text-xs space-y-1.5"
                     >
-                      <div className="flex items-center justify-between">
-                        <span className="font-mono text-[#28645b]">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <span className="font-mono text-[#28645b] font-semibold">
                           {p.grievance_id} ({p.category_id})
                         </span>
-                        <span className="v-chip">
-                          <span className="w-1.5 h-1.5 rounded-full bg-[#28645b]" />
-                          <span className="text-[#0d2429]">
-                            COSINE SIM: {(p.similarity_score * 100).toFixed(1)}%
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          {p.match_scope && (
+                            <span className="font-mono text-[10px] px-1.5 py-0.5 border border-[#28645b]/30 bg-white text-[#28645b]">
+                              {p.match_scope}
+                            </span>
+                          )}
+                          {p.source && (
+                            <span className="font-mono text-[10px] px-1.5 py-0.5 border border-[#dfe3dc] bg-white text-[#647478]">
+                              {p.source === "live_verified"
+                                ? "LIVE VERIFIED"
+                                : p.source === "extended_pack"
+                                ? "EXTENDED PACK"
+                                : "HISTORY"}
+                            </span>
+                          )}
+                          {p.redacted && (
+                            <span className="font-mono text-[10px] px-1.5 py-0.5 border border-[#b45309]/40 bg-[#fceee6] text-[#9a3412]">
+                              REDACTED
+                            </span>
+                          )}
+                          <span className="v-chip">
+                            <span className="w-1.5 h-1.5 rounded-full bg-[#28645b]" />
+                            <span className="text-[#0d2429]">
+                              COSINE SIM: {(p.similarity_score * 100).toFixed(1)}%
+                            </span>
                           </span>
+                        </div>
+                      </div>
+                      <div className="flex flex-wrap items-center gap-x-3 gap-y-0.5 font-mono text-[10px] text-[#647478]">
+                        <span>
+                          AREA: {p.broad_location_locality || "Broad"},{" "}
+                          {p.broad_location_taluka || "N/A"}
                         </span>
+                        {p.status && <span>STATUS: {p.status}</span>}
+                        {p.resolution_days !== undefined && p.resolution_days !== null && (
+                          <span>CLOSED IN: {p.resolution_days}d</span>
+                        )}
+                        {p.citizen_feedback && p.citizen_feedback !== "Not yet provided" && (
+                          <span>FEEDBACK: {p.citizen_feedback}</span>
+                        )}
                       </div>
                       <p className="text-[#0d2429]">{p.complaint_text}</p>
                       {p.resolution_text && (
@@ -2906,8 +2986,59 @@ export default function OfficerQueue({
                 </div>
               ) : (
                 <p className="font-mono text-xs text-[#647478]">
-                  No historical precedents stored.
+                  No exact location-matching historical precedents found in Case Memory (unrelated talukas and distant neighborhoods are excluded from auto-resolution).
                 </p>
+              )}
+
+              {selectedTicket.fallback_precedents?.length > 0 && (
+                <div className="pt-2 space-y-2 border-t border-dashed border-[#dfe3dc]">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <span className="font-mono text-[10px] uppercase tracking-wider text-[#9a3412] font-bold">
+                      Advisory Same-Category Context (Not Exact Locality — Excluded from Auto-Resolution)
+                    </span>
+                  </div>
+                  <div className="space-y-2">
+                    {selectedTicket.fallback_precedents.map((p, idx) => (
+                      <div
+                        key={`fb-${p.grievance_id || idx}-${idx}`}
+                        className="p-2.5 border border-[#f2b59b] bg-[#fffaf6] text-xs space-y-1"
+                      >
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <span className="font-mono text-[#9a3412] font-semibold">
+                            {p.grievance_id} ({p.category_id})
+                          </span>
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            <span className="font-mono text-[10px] px-1.5 py-0.5 border border-[#f2b59b] bg-white text-[#9a3412]">
+                              {p.match_scope || "CATEGORY_WIDE_FALLBACK"}
+                            </span>
+                            {p.redacted && (
+                              <span className="font-mono text-[10px] px-1.5 py-0.5 border border-[#b45309]/40 bg-[#fceee6] text-[#9a3412]">
+                                REDACTED
+                              </span>
+                            )}
+                            <span className="font-mono text-[10px] text-[#647478]">
+                              SIM: {(p.similarity_score * 100).toFixed(1)}%
+                            </span>
+                          </div>
+                        </div>
+                        <div className="font-mono text-[10px] text-[#647478]">
+                          AREA: {p.broad_location_locality || "Broad"},{" "}
+                          {p.broad_location_taluka || "N/A"}
+                          {p.status ? ` • STATUS: ${p.status}` : ""}
+                          {p.resolution_days !== undefined && p.resolution_days !== null
+                            ? ` • CLOSED IN: ${p.resolution_days}d`
+                            : ""}
+                        </div>
+                        <p className="text-[#0d2429]">{p.complaint_text}</p>
+                        {p.resolution_text && (
+                          <p className="font-mono text-[11px] text-[#15803d]">
+                            <strong>PAST RESOLUTION:</strong> {p.resolution_text}
+                          </p>
+                        )}
+                      </div>
+                    ))}
+                  </div>
+                </div>
               )}
             </section>
 

@@ -513,6 +513,8 @@ def execute_grievance_actions(
     citizen_phone: str | None = None,
     security_flags: list[dict[str, Any]] | None = None,
     effective_policy: dict[str, Any] | None = None,
+    evidence_rationale: str | None = None,
+    fallback_cases: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """
     Assign department & assignee, mutate Grievance status, write mandatory AI_SYSTEM
@@ -551,6 +553,8 @@ def execute_grievance_actions(
     grievance.status = status
     grievance.policy_gate_reason = policy_decision.reason
     grievance.retrieved_precedents = json.dumps(similar_cases, ensure_ascii=False)
+    grievance.evidence_rationale = evidence_rationale
+    grievance.fallback_precedents_json = json.dumps(fallback_cases or [], ensure_ascii=False)
     grievance.sla_deadline = sla_prediction.get("sla_deadline")
     grievance.predicted_breach_risk = sla_prediction.get("predicted_breach_risk")
     grievance.escalation_alert_sent = bool(sla_prediction.get("escalation_alert_sent"))
@@ -1016,6 +1020,8 @@ class ActionExecutorAgent(BaseAgent):
         citizen_phone: str | None = None,
         security_flags: list[dict[str, Any]] | None = None,
         effective_policy: dict[str, Any] | None = None,
+        evidence_rationale: str | None = None,
+        fallback_cases: list[dict[str, Any]] | None = None,
     ) -> dict[str, Any]:
         return execute_grievance_actions(
             db=db,
@@ -1029,6 +1035,8 @@ class ActionExecutorAgent(BaseAgent):
             citizen_phone=citizen_phone,
             security_flags=security_flags,
             effective_policy=effective_policy,
+            evidence_rationale=evidence_rationale,
+            fallback_cases=fallback_cases,
         )
 
 

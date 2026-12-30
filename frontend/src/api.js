@@ -178,6 +178,11 @@ export const api = {
         ticketId ? `?ticket_id=${encodeURIComponent(ticketId)}` : ""
       }`
     ),
+  memoryStats: () => request("/api/memory/stats"),
+  rebuildMemory: () =>
+    request("/api/memory/rebuild", {
+      method: "POST",
+    }),
   // Extension 01: Policy packs & schema validation
   policyState: () => request("/api/policies/state"),
   activatePolicy: (payload) =>

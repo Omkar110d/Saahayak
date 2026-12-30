@@ -210,6 +210,8 @@ class Grievance(Base):
     status = Column(String, default="Submitted", index=True)
     policy_gate_reason = Column(Text, nullable=True)
     retrieved_precedents = Column(Text, nullable=True)
+    evidence_rationale = Column(Text, nullable=True)
+    fallback_precedents_json = Column(Text, nullable=True)
     sla_deadline = Column(String, nullable=True)
     sla_days_override = Column(Integer, nullable=True)
     predicted_breach_risk = Column(Float, nullable=True)
@@ -519,6 +521,8 @@ def init_db() -> None:
             ("repair_verification_json", "TEXT"),
             ("security_flags_json", "TEXT"),
             ("sla_days_override", "INTEGER"),
+            ("evidence_rationale", "TEXT"),
+            ("fallback_precedents_json", "TEXT"),
         ],
     )
     with engine.begin() as conn:

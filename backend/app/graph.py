@@ -24,7 +24,11 @@ from app.agents import (
     policy_gate_agent,
     predictive_agent,
 )
-from app.agents.memory_rag import encode_text
+from app.agents.memory_rag import (
+    EMBEDDING_MODEL_NAME,
+    encode_text,
+    synthesize_case_evidence,
+)
 from app.clock import get_effective_now
 from app.database import BASE_DIR, AgentTrace, AuditLog, CategoryMaster, Department, Grievance
 from app.policy_manager import (
@@ -130,6 +134,7 @@ def _step_rag_retrieval(
     k: int = 3,
     taluka: str | None = None,
     location: str | None = None,
+    query_language: str | None = None,
 ) -> dict[str, Any]:
     return case_memory_agent.run(
         query_text=query_text,
@@ -137,6 +142,7 @@ def _step_rag_retrieval(
         k=k,
         taluka=taluka,
         location=location,
+        query_language=query_language,
     )
 
 
@@ -215,6 +221,8 @@ def _step_execute_actions(
     citizen_phone: str | None = None,
     security_flags: list[dict[str, Any]] | None = None,
     effective_policy: dict[str, Any] | None = None,
+    evidence_rationale: str | None = None,
+    fallback_cases: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     return action_executor_agent.run(
         db=db,
@@ -228,6 +236,8 @@ def _step_execute_actions(
         citizen_phone=citizen_phone,
         security_flags=security_flags,
         effective_policy=effective_policy,
+        evidence_rationale=evidence_rationale,
+        fallback_cases=fallback_cases,
     )
 
 
@@ -485,7 +495,7 @@ def run_grievance_pipeline(
     query_text = (safe_desc or safe_raw).strip()
     buffered_spans: list[tuple[str, str, Any, Any, float]] = []
 
-    # 1. RAG Case Memory (Agent 03) + Prompt-Injection Sanitization of Retrieved Precedents
+    # 1. RAG Case Memory (Agent 03) + Prompt-Injection Sanitization BEFORE Evidence Synthesis
     with _timed_step() as t1:
         rag_result = _step_rag_retrieval(
             query_text=query_text,
@@ -493,21 +503,43 @@ def run_grievance_pipeline(
             k=3,
             taluka=taluka,
             location=location,
+            query_language=language,
         )
         raw_similar_cases = rag_result["similar_cases"]
+        raw_fallback_cases = rag_result.get("fallback_cases") or []
         similar_cases, rag_findings = sanitize_precedents_for_prompt(raw_similar_cases)
-        if rag_findings:
-            security_flags.extend(rag_findings)
-        evidence_rationale = rag_result["evidence_rationale"]
+        fallback_cases, fb_findings = sanitize_precedents_for_prompt(raw_fallback_cases)
+        if rag_findings or fb_findings:
+            security_flags.extend(rag_findings + fb_findings)
+        # Re-synthesize rationale STRICTLY from sanitized precedents so injections cannot leak into rationale
+        evidence_rationale = synthesize_case_evidence(
+            similar_cases,
+            taluka=taluka,
+            location=location,
+            fallback_cases=fallback_cases,
+            query_language=language,
+        )
     buffered_spans.append((
         "rag_retrieval",
         case_memory_agent.display_name,
-        {"query_text": query_text, "category_id": category_id, "taluka": taluka, "location": location, "k": 3},
+        {
+            "raw_input_preview": (safe_raw or "")[:240],
+            "query_text": query_text,
+            "language": language,
+            "embedding_model": EMBEDDING_MODEL_NAME,
+            "category_id": category_id,
+            "taluka": taluka,
+            "location": location,
+            "k": 3,
+        },
         {
             "match_count": len(similar_cases),
+            "fallback_count": len(fallback_cases),
+            "match_scopes": sorted({str(c.get("match_scope") or "LOCAL") for c in similar_cases}),
             "evidence_rationale": evidence_rationale,
             "top_matches": similar_cases,
-            "rag_injection_blocked": len(rag_findings),
+            "advisory_fallback_matches": fallback_cases,
+            "rag_injection_blocked": len(rag_findings) + len(fb_findings),
         },
         t1["ms"],
     ))
@@ -646,6 +678,8 @@ def run_grievance_pipeline(
             citizen_phone=citizen_phone,
             security_flags=security_flags or None,
             effective_policy=eff_policy,
+            evidence_rationale=evidence_rationale,
+            fallback_cases=fallback_cases,
         )
     _record_span(
         db,
@@ -667,6 +701,7 @@ def run_grievance_pipeline(
         "langfuse_url": langfuse_url,
         "evidence_rationale": evidence_rationale,
         "similar_cases": similar_cases,
+        "fallback_cases": fallback_cases,
         "cluster_info": cluster_info,
         "policy_decision": policy_decision.to_dict(),
         "sla_prediction": sla_prediction,

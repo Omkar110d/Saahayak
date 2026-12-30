@@ -491,6 +491,19 @@ def _serialize_grievance(
         precedents = []
 
     try:
+        fallback_precedents = json.loads(g.fallback_precedents_json) if g.fallback_precedents_json else []
+    except json.JSONDecodeError:
+        fallback_precedents = []
+
+    try:
+        from app.agents.memory_rag import mask_sensitive_precedent
+
+        precedents = [mask_sensitive_precedent(p) for p in precedents if isinstance(p, dict)]
+        fallback_precedents = [mask_sensitive_precedent(p) for p in fallback_precedents if isinstance(p, dict)]
+    except Exception:
+        pass
+
+    try:
         attachments = json.loads(g.attachments_json) if g.attachments_json else []
     except json.JSONDecodeError:
         attachments = []
@@ -547,7 +560,9 @@ def _serialize_grievance(
         "idempotency_key": g.idempotency_key,
         "citizen_reminder_sent_at": g.citizen_reminder_sent_at.isoformat() if g.citizen_reminder_sent_at else None,
         "policy_gate_reason": g.policy_gate_reason,
+        "evidence_rationale": g.evidence_rationale,
         "retrieved_precedents": precedents,
+        "fallback_precedents": fallback_precedents,
         "sla_deadline": g.sla_deadline,
         "predicted_breach_risk": g.predicted_breach_risk,
         "escalation_alert_sent": False if _is_terminal_no_alert_status(g.status) else g.escalation_alert_sent,
@@ -1368,6 +1383,7 @@ def confirm_grievance(
         "cluster_info": result["cluster_info"],
         "sla_prediction": result["sla_prediction"],
         "similar_cases": result["similar_cases"],
+        "fallback_cases": result.get("fallback_cases", []),
         "action_result": result["action_result"],
         "security_flags": result.get("security_flags", []),
         "missing_fields": result.get("missing_fields", []),
@@ -1599,9 +1615,19 @@ def confirm_resolution(
     )
     db.commit()
 
+    memory_index_result = None
+    try:
+        from app.agents.memory_rag import append_live_precedent
+
+        cat_row = db.query(CategoryMaster).filter(CategoryMaster.category_id == updated.category_id).first()
+        memory_index_result = append_live_precedent(updated, cat=cat_row)
+    except Exception:
+        memory_index_result = {"indexed": False, "reason": "embedding_unavailable"}
+
     return {
         "ticket": _serialize_single_grievance(db, updated, include_pii=True),
         "message": "Resolution confirmed by citizen and ticket marked Closed.",
+        "case_memory_indexed": memory_index_result,
     }
 
 
@@ -1706,10 +1732,21 @@ def officer_action(
     )
     db.commit()
 
+    memory_index_result = None
+    if updated.status in CLOSED_STATUSES:
+        try:
+            from app.agents.memory_rag import append_live_precedent
+
+            cat_row = db.query(CategoryMaster).filter(CategoryMaster.category_id == updated.category_id).first()
+            memory_index_result = append_live_precedent(updated, cat=cat_row)
+        except Exception:
+            memory_index_result = {"indexed": False, "reason": "embedding_unavailable"}
+
     return {
         "ticket": _serialize_single_grievance(db, updated, include_pii=True),
         "notifications": notifications,
         "webhook": webhook_res,
+        "case_memory_indexed": memory_index_result,
     }
 
 
@@ -2623,7 +2660,43 @@ def activate_live_policy(
             },
         )
     _ensure_demo_officers(db)
+    try:
+        from app.seed import seed_extended_precedents
+
+        seed_extended_precedents(db)
+    except Exception:
+        pass
     return res
+
+
+@app.get("/api/memory/stats")
+def memory_stats() -> dict[str, Any]:
+    """Return active Case Memory (FAISS) statistics and source breakdown."""
+    from app.agents.memory_rag import get_case_memory_stats
+
+    try:
+        return get_case_memory_stats()
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+
+@app.post("/api/memory/rebuild")
+def memory_rebuild(
+    claims: dict[str, Any] | None = Depends(_get_auth_claims),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    """Rebuild FAISS Case Memory index from base CSV, extended pack CSV, and verified non-sensitive live tickets."""
+    _require_officer_claims(claims, db, action_label="memory-rebuild")
+    from app.agents.memory_rag import rebuild_case_memory_index
+    from app.seed import seed_extended_precedents
+
+    ext_seeded = seed_extended_precedents(db)
+    stats = rebuild_case_memory_index(db=db, include_live=True)
+    return {
+        "ok": True,
+        "extended_rows_seeded": ext_seeded,
+        **stats,
+    }
 
 
 @app.post("/api/policies/evaluate-cases")
