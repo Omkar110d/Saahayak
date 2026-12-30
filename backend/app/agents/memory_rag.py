@@ -5,10 +5,7 @@ from __future__ import annotations
 import json
 import os
 import threading
-<<<<<<< HEAD
 from collections import Counter
-=======
->>>>>>> 61ffd8d19ee02f3fe597ef425739ac63475d9db0
 from datetime import datetime
 from typing import TYPE_CHECKING, Any
 
@@ -329,7 +326,11 @@ def _summarize_precedent_set(cases: list[dict[str, Any]]) -> str:
     ]
     unresolved_count = total - len(resolved_cases)
 
-    durations = [float(c["resolution_days"]) for c in cases if c.get("resolution_days") is not None]
+    durations = [
+        float(c["resolution_days"] if c.get("resolution_days") is not None else c["duration_days"])
+        for c in cases
+        if c.get("resolution_days") is not None or c.get("duration_days") is not None
+    ]
     avg_days_str = f"avg resolution ~{sum(durations) / len(durations):.1f}d" if durations else None
 
     feedback_counts = Counter(
@@ -403,15 +404,22 @@ def synthesize_case_evidence(
         return base_msg + lang_note
 
     top = similar_cases[0]
-<<<<<<< HEAD
     scopes = sorted({str(c.get("match_scope") or "LOCAL") for c in similar_cases})
     scope_label = "/".join(scopes)
     stats = _summarize_precedent_set(similar_cases)
+    top_actor = top.get("resolution_actor") or "UNKNOWN"
+    top_days = (
+        top.get("resolution_days")
+        if top.get("resolution_days") is not None
+        else top.get("duration_days")
+    )
+    top_dur = f", {int(round(float(top_days)))}d" if top_days is not None else ""
+    top_fb = f", feedback={top['citizen_feedback']}" if top.get("citizen_feedback") else ""
     return (
         f"Retrieved {len(similar_cases)} historical precedent(s) [scope: {scope_label}]; "
         f"top match {top.get('grievance_id')} ({top.get('category_id')} in "
         f"{top.get('broad_location_locality') or 'N/A'}, {top.get('broad_location_taluka')}, "
-        f"sim={top.get('similarity_score')}). {stats}{lang_note}"
+        f"sim={top.get('similarity_score')}, actor={top_actor}{top_dur}{top_fb}). {stats}{lang_note}"
     )
 
 
@@ -633,24 +641,6 @@ def get_case_memory_stats() -> dict[str, Any]:
         "source_breakdown": dict(source_counts),
         "embedding_model": EMBEDDING_MODEL_NAME,
     }
-=======
-    resolved_count = sum(1 for c in similar_cases if c.get("resolution_text"))
-    ai_count = sum(1 for c in similar_cases if c.get("resolution_actor") == "AI_SYSTEM_DEMO")
-    human_count = sum(1 for c in similar_cases if c.get("resolution_actor") == "HUMAN_OFFICER")
-    top_actor = top.get("resolution_actor") or "UNKNOWN"
-    top_dur = f", {top['duration_days']}d" if top.get("duration_days") is not None else ""
-    top_fb = f", feedback={top['citizen_feedback']}" if top.get("citizen_feedback") else ""
-    parts = [
-        f"Retrieved {len(similar_cases)} historical precedent(s); top match {top.get('grievance_id')} "
-        f"({top.get('category_id')} in {top.get('broad_location_locality') or 'N/A'}, {top.get('broad_location_taluka')}, "
-        f"similarity={top.get('similarity_score')}, actor={top_actor}{top_dur}{top_fb}).",
-        f"{resolved_count}/{len(similar_cases)} precedent(s) resolved "
-        f"(HUMAN_OFFICER={human_count}, AI_SYSTEM_DEMO={ai_count}).",
-    ]
-    if top.get("resolution_text"):
-        parts.append(f"Top precedent action ({top_actor}): {top.get('resolution_text')}")
-    return " ".join(parts)
->>>>>>> 61ffd8d19ee02f3fe597ef425739ac63475d9db0
 
 
 class CaseMemoryRAGAgent(BaseAgent):

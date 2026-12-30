@@ -21,11 +21,8 @@ os.environ["SMTP_PASS"] = ""
 os.environ["SMTP_PASSWORD"] = ""
 os.environ["LANGFUSE_PUBLIC_KEY"] = ""
 os.environ["LANGFUSE_SECRET_KEY"] = ""
-<<<<<<< HEAD
 os.environ["SAAHAYAK_DISABLE_LIVE_MEMORY_INDEX"] = "1"
-=======
 os.environ["SAAHAYAK_OFFLINE_GEOCODE"] = "1"
->>>>>>> 61ffd8d19ee02f3fe597ef425739ac63475d9db0
 
 BACKEND_DIR = Path(__file__).resolve().parent
 if str(BACKEND_DIR) not in sys.path:

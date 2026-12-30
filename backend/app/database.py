@@ -554,12 +554,9 @@ def init_db() -> None:
             ("repair_verification_json", "TEXT"),
             ("security_flags_json", "TEXT"),
             ("sla_days_override", "INTEGER"),
-<<<<<<< HEAD
             ("evidence_rationale", "TEXT"),
             ("fallback_precedents_json", "TEXT"),
-=======
             ("embedding_json", "TEXT"),
->>>>>>> 61ffd8d19ee02f3fe597ef425739ac63475d9db0
         ],
     )
     with engine.begin() as conn:

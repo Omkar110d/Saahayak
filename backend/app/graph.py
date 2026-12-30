@@ -24,16 +24,12 @@ from app.agents import (
     policy_gate_agent,
     predictive_agent,
 )
-<<<<<<< HEAD
+from app.agents.duplicate_detector import cache_text_embedding
 from app.agents.memory_rag import (
     EMBEDDING_MODEL_NAME,
     encode_text,
     synthesize_case_evidence,
 )
-=======
-from app.agents.duplicate_detector import cache_text_embedding
-from app.agents.memory_rag import encode_text
->>>>>>> 61ffd8d19ee02f3fe597ef425739ac63475d9db0
 from app.clock import get_effective_now
 from app.database import BASE_DIR, AgentTrace, AuditLog, CategoryMaster, Department, Grievance
 from app.policy_manager import (
@@ -789,9 +785,6 @@ def run_grievance_pipeline(
     query_text = (safe_desc or safe_raw).strip()
     buffered_spans: list[tuple[str, str, Any, Any, float]] = []
 
-<<<<<<< HEAD
-    # 1. RAG Case Memory (Agent 03) + Prompt-Injection Sanitization BEFORE Evidence Synthesis
-=======
     eff_policy = resolve_effective_policy(db, category_id=category_id, taluka=taluka)
     is_identity_protected = bool(eff_policy.get("identity_hiding"))
     trace_raw = (
@@ -846,20 +839,15 @@ def run_grievance_pipeline(
         t0["ms"],
     ))
 
-    # 1. RAG Case Memory (Agent 03) + Prompt-Injection Sanitization of Retrieved Precedents
->>>>>>> 61ffd8d19ee02f3fe597ef425739ac63475d9db0
+    # 1. RAG Case Memory (Agent 03) + Prompt-Injection Sanitization BEFORE Evidence Synthesis
     with _timed_step() as t1:
         rag_result = _step_rag_retrieval(
             query_text=query_text,
             category_id=category_id,
             k=3,
             taluka=taluka,
-<<<<<<< HEAD
-            location=location,
-            query_language=language,
-=======
             location=trace_loc if is_identity_protected else location,
->>>>>>> 61ffd8d19ee02f3fe597ef425739ac63475d9db0
+            query_language=language,
         )
         raw_similar_cases = rag_result["similar_cases"]
         raw_fallback_cases = rag_result.get("fallback_cases") or []
@@ -878,20 +866,16 @@ def run_grievance_pipeline(
     buffered_spans.append((
         "rag_retrieval",
         case_memory_agent.display_name,
-<<<<<<< HEAD
         {
-            "raw_input_preview": (safe_raw or "")[:240],
-            "query_text": query_text,
+            "raw_input_preview": (trace_raw or "")[:240],
+            "query_text": trace_desc or trace_raw,
             "language": language,
             "embedding_model": EMBEDDING_MODEL_NAME,
             "category_id": category_id,
             "taluka": taluka,
-            "location": location,
+            "location": trace_loc,
             "k": 3,
         },
-=======
-        {"query_text": trace_desc or trace_raw, "category_id": category_id, "taluka": taluka, "location": trace_loc, "k": 3},
->>>>>>> 61ffd8d19ee02f3fe597ef425739ac63475d9db0
         {
             "match_count": len(similar_cases),
             "fallback_count": len(fallback_cases),

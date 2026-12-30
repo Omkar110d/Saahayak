@@ -2861,11 +2861,19 @@ def search_grievance_history(
     category_id: str | None = Query(default=None),
     taluka: str | None = Query(default=None),
     resolution_actor: str | None = Query(default=None),
+    include_extended: bool = Query(default=False),
     limit: int = Query(default=20, ge=1, le=200),
     db: Session = Depends(get_db),
 ) -> dict[str, Any]:
     """Search or retrieve synthetic historical grievances from mock_grievance_history with actor & duration tags."""
     base_query = db.query(HistoricalGrievance)
+    if not include_extended and not (category_id and str(category_id).strip().upper() >= "C031"):
+        base_query = base_query.filter(
+            or_(
+                HistoricalGrievance.data_origin.is_(None),
+                HistoricalGrievance.data_origin != "EXTENDED_PACK_DEMO",
+            )
+        )
     if category_id:
         base_query = base_query.filter(HistoricalGrievance.category_id == category_id)
     if taluka:

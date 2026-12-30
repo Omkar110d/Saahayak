@@ -173,7 +173,7 @@ def compute_historical_p80_hours(
         durations = _extract_durations_hours(cat_rows) + _extract_live_resolved_durations(
             db, category_id, None
         )
-        if durations:
+        if len(durations) >= MIN_SAMPLE_SIZE:
             return round(float(np.percentile(durations, 80)), 2), len(durations), "category_wide"
 
         cat = (

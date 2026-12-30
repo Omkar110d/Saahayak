@@ -131,7 +131,10 @@ export default function OfficerQueue({
   const [actionFeedback, setActionFeedback] = useState(null);
   const [drawerError, setDrawerError] = useState("");
   const [confirmingClusterId, setConfirmingClusterId] = useState(null);
-<<<<<<< HEAD
+  const [clusterActionNote, setClusterActionNote] = useState("");
+  const [clusterHumanOverride, setClusterHumanOverride] = useState(false);
+  const [updatingCluster, setUpdatingCluster] = useState(false);
+  const [clusterActionFeedback, setClusterActionFeedback] = useState(null);
   const [rebuildingMemory, setRebuildingMemory] = useState(false);
   const [memoryFeedback, setMemoryFeedback] = useState("");
 
@@ -150,12 +153,6 @@ export default function OfficerQueue({
       setRebuildingMemory(false);
     }
   };
-=======
-  const [clusterActionNote, setClusterActionNote] = useState("");
-  const [clusterHumanOverride, setClusterHumanOverride] = useState(false);
-  const [updatingCluster, setUpdatingCluster] = useState(false);
-  const [clusterActionFeedback, setClusterActionFeedback] = useState(null);
->>>>>>> 61ffd8d19ee02f3fe597ef425739ac63475d9db0
 
   // Officer Console top-level aligned section tabs
   const [activeSectionTab, setActiveSectionTab] = useState("triage"); // "triage" | "sla" | "duplicates" | "hotspots" | "governance"
@@ -3330,76 +3327,49 @@ export default function OfficerQueue({
 
               {selectedTicket.retrieved_precedents?.length > 0 ? (
                 <div className="space-y-2">
-<<<<<<< HEAD
-                  {selectedTicket.retrieved_precedents.map((p, idx) => (
-                    <div
-                      key={`${p.grievance_id || idx}-${idx}`}
-                      className="p-3 border border-[#dfe3dc] bg-[#f7f6f1] text-xs space-y-1.5"
-                    >
-                      <div className="flex flex-wrap items-center justify-between gap-2">
-                        <span className="font-mono text-[#28645b] font-semibold">
-                          {p.grievance_id} ({p.category_id})
-                        </span>
-                        <div className="flex flex-wrap items-center gap-1.5">
-                          {p.match_scope && (
-                            <span className="font-mono text-[10px] px-1.5 py-0.5 border border-[#28645b]/30 bg-white text-[#28645b]">
-                              {p.match_scope}
-                            </span>
-                          )}
-                          {p.source && (
-                            <span className="font-mono text-[10px] px-1.5 py-0.5 border border-[#dfe3dc] bg-white text-[#647478]">
-                              {p.source === "live_verified"
-                                ? "LIVE VERIFIED"
-                                : p.source === "extended_pack"
-                                ? "EXTENDED PACK"
-                                : "HISTORY"}
-                            </span>
-                          )}
-                          {p.redacted && (
-                            <span className="font-mono text-[10px] px-1.5 py-0.5 border border-[#b45309]/40 bg-[#fceee6] text-[#9a3412]">
-                              REDACTED
-                            </span>
-                          )}
-                          <span className="v-chip">
-                            <span className="w-1.5 h-1.5 rounded-full bg-[#28645b]" />
-                            <span className="text-[#0d2429]">
-                              COSINE SIM: {(p.similarity_score * 100).toFixed(1)}%
-                            </span>
-                          </span>
-                        </div>
-                      </div>
-                      <div className="flex flex-wrap items-center gap-x-3 gap-y-0.5 font-mono text-[10px] text-[#647478]">
-                        <span>
-                          AREA: {p.broad_location_locality || "Broad"},{" "}
-                          {p.broad_location_taluka || "N/A"}
-                        </span>
-                        {p.status && <span>STATUS: {p.status}</span>}
-                        {p.resolution_days !== undefined && p.resolution_days !== null && (
-                          <span>CLOSED IN: {p.resolution_days}d</span>
-                        )}
-                        {p.citizen_feedback && p.citizen_feedback !== "Not yet provided" && (
-                          <span>FEEDBACK: {p.citizen_feedback}</span>
-=======
                   {selectedTicket.retrieved_precedents.map((p, idx) => {
                     const isAiActor = p.resolution_actor === "AI_SYSTEM_DEMO";
                     const isHumanActor = p.resolution_actor === "HUMAN_OFFICER";
+                    const resolvedDays =
+                      p.resolution_days !== undefined && p.resolution_days !== null
+                        ? p.resolution_days
+                        : p.duration_days;
                     return (
                       <div
-                        key={idx}
+                        key={`${p.grievance_id || idx}-${idx}`}
                         className="p-3 border border-[#dfe3dc] bg-[#f7f6f1] text-xs space-y-1.5"
                       >
                         <div className="flex flex-wrap items-center justify-between gap-2">
-                          <div className="font-mono text-[#28645b]">
+                          <div className="font-mono text-[#28645b] font-semibold">
                             {p.grievance_id} ({p.category_id})
                             {(p.broad_location_locality || p.broad_location_taluka) && (
-                              <span className="text-[#647478]">
+                              <span className="text-[#647478] font-normal">
                                 {" "}
-                                • {p.broad_location_locality || "N/A"},{" "}
-                                {p.broad_location_taluka || "Nanded"}
+                                • {p.broad_location_locality || "Broad"},{" "}
+                                {p.broad_location_taluka || "N/A"}
                               </span>
                             )}
                           </div>
                           <div className="flex flex-wrap items-center gap-1.5">
+                            {p.match_scope && (
+                              <span className="font-mono text-[10px] px-1.5 py-0.5 border border-[#28645b]/30 bg-white text-[#28645b]">
+                                {p.match_scope}
+                              </span>
+                            )}
+                            {p.source && (
+                              <span className="font-mono text-[10px] px-1.5 py-0.5 border border-[#dfe3dc] bg-white text-[#647478]">
+                                {p.source === "live_verified"
+                                  ? "LIVE VERIFIED"
+                                  : p.source === "extended_pack"
+                                  ? "EXTENDED PACK"
+                                  : "HISTORY"}
+                              </span>
+                            )}
+                            {p.redacted && (
+                              <span className="font-mono text-[10px] px-1.5 py-0.5 border border-[#b45309]/40 bg-[#fceee6] text-[#9a3412]">
+                                REDACTED
+                              </span>
+                            )}
                             {p.resolution_actor && (
                               <span className="v-chip">
                                 <span
@@ -3417,15 +3387,14 @@ export default function OfficerQueue({
                                 </span>
                               </span>
                             )}
-                            {p.duration_days !== null &&
-                              p.duration_days !== undefined && (
-                                <span className="v-chip">
-                                  <span className="w-1.5 h-1.5 rounded-full bg-[#b45309]" />
-                                  <span className="text-[#0d2429]">
-                                    {p.duration_days}d
-                                  </span>
+                            {resolvedDays !== null && resolvedDays !== undefined && (
+                              <span className="v-chip">
+                                <span className="w-1.5 h-1.5 rounded-full bg-[#b45309]" />
+                                <span className="text-[#0d2429]">
+                                  {resolvedDays}d
                                 </span>
-                              )}
+                              </span>
+                            )}
                             {p.citizen_feedback &&
                               p.citizen_feedback !== "Not yet provided" && (
                                 <span className="v-chip">
@@ -3443,12 +3412,18 @@ export default function OfficerQueue({
                             </span>
                           </div>
                         </div>
+                        <div className="flex flex-wrap items-center gap-x-3 gap-y-0.5 font-mono text-[10px] text-[#647478]">
+                          <span>
+                            AREA: {p.broad_location_locality || "Broad"},{" "}
+                            {p.broad_location_taluka || "N/A"}
+                          </span>
+                          {p.status && <span>STATUS: {p.status}</span>}
+                        </div>
                         <p className="text-[#0d2429]">{p.complaint_text}</p>
                         {p.resolution_text && (
                           <p className="font-mono text-[11px] text-[#15803d]">
                             <strong>PAST RESOLUTION:</strong> {p.resolution_text}
                           </p>
->>>>>>> 61ffd8d19ee02f3fe597ef425739ac63475d9db0
                         )}
                       </div>
                     );
