@@ -24,6 +24,7 @@ from app.agents import (
     policy_gate_agent,
     predictive_agent,
 )
+from app.agents.duplicate_detector import cache_text_embedding
 from app.agents.memory_rag import encode_text
 from app.clock import get_effective_now
 from app.database import BASE_DIR, AgentTrace, AuditLog, CategoryMaster, Department, Grievance
@@ -50,10 +51,21 @@ def _langfuse_configured() -> bool:
     )
 
 
-def _safe_observe(name: str, as_type: str = "span") -> Callable:
+def _safe_observe(
+    name: str,
+    as_type: str = "span",
+    *,
+    capture_input: bool = True,
+    capture_output: bool = True,
+) -> Callable:
     """Apply Langfuse @observe() when keys are configured; gracefully no-op offline."""
     def decorator(func: Callable) -> Callable:
-        observed_func = observe(name=name, as_type=as_type)(func)
+        observed_func = observe(
+            name=name,
+            as_type=as_type,
+            capture_input=capture_input,
+            capture_output=capture_output,
+        )(func)
 
         @wraps(func)
         def wrapper(*args: Any, **kwargs: Any) -> Any:
@@ -67,6 +79,43 @@ def _safe_observe(name: str, as_type: str = "span") -> Callable:
         return wrapper
 
     return decorator
+
+
+def _update_langfuse_span(
+    *,
+    input_data: Any | None = None,
+    output_data: Any | None = None,
+    metadata: dict[str, Any] | None = None,
+) -> None:
+    """Attach clean structured JSON (PII-safe, zero db objects) to active Langfuse span."""
+    if not _langfuse_configured():
+        return
+    try:
+        client = get_client()
+        kwargs: dict[str, Any] = {}
+        if input_data is not None:
+            kwargs["input"] = input_data
+        if output_data is not None:
+            kwargs["output"] = output_data
+        if metadata is not None:
+            kwargs["metadata"] = metadata
+        if kwargs:
+            client.update_current_span(**kwargs)
+    except Exception:
+        pass
+
+
+def _redact_text_pii(text: str | None) -> str:
+    cleaned = str(text or "").strip()
+    if not cleaned:
+        return ""
+    cleaned = re.sub(
+        r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b",
+        "[REDACTED_EMAIL]",
+        cleaned,
+    )
+    cleaned = re.sub(r"(?<!\w)(?:\+?91[-\s]?)?\d{10}\b", "[REDACTED_PHONE]", cleaned)
+    return cleaned
 
 
 def _current_langfuse_info() -> tuple[str | None, str | None]:
@@ -123,7 +172,49 @@ def _timed_step():
         timing["ms"] = (time.perf_counter() - start) * 1000.0
 
 
-@_safe_observe(name="rag_memory_retrieval", as_type="retriever")
+@_safe_observe(name="intake_agent_handoff", as_type="agent", capture_input=False, capture_output=False)
+def _step_intake_handoff(
+    *,
+    ticket_id: str,
+    raw_input_safe: str,
+    description_safe: str,
+    language: str,
+    category_id: str,
+    taluka: str,
+    location_safe: str,
+    urgency: str,
+    sentiment: str,
+    confidence: float,
+    model_used: str,
+    security_flags: list[dict[str, Any]],
+    image_advisory_note: str | None,
+) -> dict[str, Any]:
+    input_payload = {
+        "ticket_id": ticket_id,
+        "raw_input": raw_input_safe,
+        "language": language,
+        "model_used": model_used,
+    }
+    output_payload = {
+        "handoff_target": "Agent 03 (RAG) & Agent 02 (Policy Gate)",
+        "extracted_structured_draft": {
+            "category_id": category_id,
+            "description": description_safe,
+            "taluka": taluka,
+            "location": location_safe,
+            "urgency": urgency,
+            "sentiment": sentiment,
+            "confidence": round(float(confidence), 4),
+            "language": language,
+        },
+        "security_flags": security_flags,
+        "image_advisory_note": image_advisory_note,
+    }
+    _update_langfuse_span(input_data=input_payload, output_data=output_payload)
+    return output_payload
+
+
+@_safe_observe(name="rag_memory_retrieval", as_type="retriever", capture_input=False, capture_output=False)
 def _step_rag_retrieval(
     query_text: str,
     category_id: str | None,
@@ -131,16 +222,46 @@ def _step_rag_retrieval(
     taluka: str | None = None,
     location: str | None = None,
 ) -> dict[str, Any]:
-    return case_memory_agent.run(
+    result = case_memory_agent.run(
         query_text=query_text,
         category_id=category_id,
         k=k,
         taluka=taluka,
         location=location,
     )
+    cases = result.get("similar_cases") or []
+    _update_langfuse_span(
+        input_data={
+            "query_text": _redact_text_pii(query_text),
+            "category_id": category_id,
+            "taluka": taluka,
+            "location": _redact_text_pii(location),
+            "k": k,
+        },
+        output_data={
+            "match_count": len(cases),
+            "top_similarity_score": cases[0].get("similarity_score", 0.0) if cases else 0.0,
+            "retrieved_cases": [
+                {
+                    "grievance_id": c.get("grievance_id"),
+                    "category_id": c.get("category_id"),
+                    "taluka": c.get("broad_location_taluka"),
+                    "locality": c.get("broad_location_locality"),
+                    "similarity_score": c.get("similarity_score"),
+                    "resolution_actor": c.get("resolution_actor"),
+                    "duration_days": c.get("duration_days"),
+                    "citizen_feedback": c.get("citizen_feedback"),
+                    "resolution_text": c.get("resolution_text"),
+                }
+                for c in cases
+            ],
+            "evidence_rationale": result.get("evidence_rationale"),
+        },
+    )
+    return result
 
 
-@_safe_observe(name="duplicate_clustering", as_type="span")
+@_safe_observe(name="duplicate_clustering", as_type="span", capture_input=False, capture_output=False)
 def _step_duplicate_clustering(
     db: Session,
     query_text: str,
@@ -151,7 +272,8 @@ def _step_duplicate_clustering(
     location: str | None = None,
 ) -> dict[str, Any]:
     embedding = encode_text(query_text)
-    return duplicate_detector_agent.run(
+    embedding_json = cache_text_embedding(query_text, embedding)
+    result = duplicate_detector_agent.run(
         db=db,
         embedding=embedding,
         taluka=taluka,
@@ -160,9 +282,20 @@ def _step_duplicate_clustering(
         summary=summary,
         location=location,
     )
+    _update_langfuse_span(
+        input_data={
+            "taluka": taluka,
+            "location": _redact_text_pii(location),
+            "category_id": category_id,
+            "urgency": urgency,
+        },
+        output_data=dict(result),
+    )
+    result["_embedding_json"] = embedding_json
+    return result
 
 
-@_safe_observe(name="policy_risk_gate", as_type="evaluator")
+@_safe_observe(name="policy_risk_gate", as_type="evaluator", capture_input=False, capture_output=False)
 def _step_policy_gate(
     db: Session,
     category_id: str | None,
@@ -171,8 +304,9 @@ def _step_policy_gate(
     image_advisory_note: str | None = None,
     taluka: str | None = None,
     security_flags: list[dict[str, Any]] | None = None,
+    intake_handoff: dict[str, Any] | None = None,
 ):
-    return policy_gate_agent.run(
+    decision = policy_gate_agent.run(
         db=db,
         category_id=category_id,
         confidence=confidence,
@@ -181,9 +315,95 @@ def _step_policy_gate(
         taluka=taluka,
         security_flags=security_flags,
     )
+    top_case = similar_cases[0] if similar_cases else None
+    _update_langfuse_span(
+        input_data={
+            "from_intake_agent": intake_handoff or {
+                "category_id": category_id,
+                "confidence": round(float(confidence), 4),
+                "taluka": taluka,
+            },
+            "from_rag_agent": {
+                "match_count": len(similar_cases),
+                "top_precedent_id": top_case.get("grievance_id") if top_case else None,
+                "top_precedent_similarity": decision.top_precedent_similarity,
+                "has_documented_resolution": bool(top_case and top_case.get("resolution_text")),
+            },
+            "image_advisory_note": image_advisory_note,
+            "security_flags": security_flags or [],
+        },
+        output_data=decision.to_dict(),
+    )
+    return decision
 
 
-@_safe_observe(name="predictive_sla_evaluation", as_type="span")
+@_safe_observe(name="decision_outcome", as_type="evaluator", capture_input=False, capture_output=False)
+def _step_decision_outcome(
+    *,
+    policy_decision: Any,
+    eff_policy: dict[str, Any],
+    similar_cases: list[dict[str, Any]],
+    image_advisory_note: str | None,
+    security_flags: list[dict[str, Any]],
+) -> dict[str, Any]:
+    approved = bool(
+        policy_decision.decision == "AUTO_RESOLVE" and policy_decision.allow_auto_close
+    )
+    if approved:
+        final_route = "AUTO_RESOLVED"
+        verdict = (
+            f"APPROVED AUTO-RESOLUTION: Safe non-sensitive category ({policy_decision.category_id}), "
+            f"confidence={policy_decision.confidence:.2f} >= 0.85, and verified historical RAG precedent "
+            f"({policy_decision.top_precedent_similarity:.4f} >= 0.85). {policy_decision.reason}"
+        )
+    elif policy_decision.decision == "HUMAN_REVIEW":
+        final_route = "HUMAN_REVIEW_QUEUE"
+        verdict = (
+            f"REJECTED AUTO-RESOLUTION -> Routed to Human Review Queue: {policy_decision.reason}"
+        )
+    else:
+        final_route = "DEPARTMENT_OFFICER_QUEUE"
+        verdict = (
+            f"REJECTED AUTO-RESOLUTION -> Routed to Department Officer Queue "
+            f"({policy_decision.responsible_department_id}): {policy_decision.reason}"
+        )
+
+    checks = {
+        "category_active_master_found": policy_decision.category is not None,
+        "non_sensitive": not policy_decision.sensitive,
+        "identity_hiding_off": not policy_decision.identity_hiding,
+        "category_auto_resolution_allowed": bool(policy_decision.auto_resolution_allowed),
+        "local_require_review_off": not bool(eff_policy.get("local_require_review")),
+        "confidence_ge_0_85": float(policy_decision.confidence) >= 0.85,
+        "rag_precedent_similarity_ge_0_85": float(policy_decision.top_precedent_similarity) >= 0.85,
+        "rag_precedent_has_resolution": bool(similar_cases and similar_cases[0].get("resolution_text")),
+        "no_image_advisory_flag": not bool(image_advisory_note),
+        "no_prompt_injection_flag": not bool(security_flags),
+    }
+    outcome = {
+        "policy_decision": policy_decision.decision,
+        "final_route": final_route,
+        "auto_resolution_approved": approved,
+        "requires_human_review": bool(policy_decision.requires_human_review),
+        "verdict_summary": verdict,
+        "checks": checks,
+        "assigned_department_id": policy_decision.responsible_department_id,
+        "assigned_department": policy_decision.responsible_department,
+        "sla_days": int(eff_policy.get("sla_days") or policy_decision.sla_days),
+    }
+    _update_langfuse_span(
+        input_data={
+            "policy_gate_decision": policy_decision.decision,
+            "category_id": policy_decision.category_id,
+            "confidence": policy_decision.confidence,
+            "top_precedent_similarity": policy_decision.top_precedent_similarity,
+        },
+        output_data=outcome,
+    )
+    return outcome
+
+
+@_safe_observe(name="predictive_sla_evaluation", as_type="span", capture_input=False, capture_output=False)
 def _step_predictive_sla(
     db: Session,
     category_id: str | None,
@@ -192,7 +412,7 @@ def _step_predictive_sla(
     created_at: datetime,
     is_resolved: bool,
 ) -> dict[str, Any]:
-    return predictive_agent.run(
+    pred = predictive_agent.run(
         db=db,
         category_id=category_id,
         taluka=taluka,
@@ -200,9 +420,19 @@ def _step_predictive_sla(
         created_at=created_at,
         is_resolved=is_resolved,
     )
+    _update_langfuse_span(
+        input_data={
+            "category_id": category_id,
+            "taluka": taluka,
+            "sla_days": sla_days,
+            "is_auto_resolved": is_resolved,
+        },
+        output_data=pred,
+    )
+    return pred
 
 
-@_safe_observe(name="action_executor", as_type="tool")
+@_safe_observe(name="action_executor", as_type="tool", capture_input=False, capture_output=False)
 def _step_execute_actions(
     db: Session,
     grievance: Grievance,
@@ -216,7 +446,7 @@ def _step_execute_actions(
     security_flags: list[dict[str, Any]] | None = None,
     effective_policy: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    return action_executor_agent.run(
+    action_res = action_executor_agent.run(
         db=db,
         grievance=grievance,
         policy_decision=policy_decision,
@@ -229,9 +459,39 @@ def _step_execute_actions(
         security_flags=security_flags,
         effective_policy=effective_policy,
     )
+    notif = action_res.get("notifications") or {}
+    email_meta = notif.get("email") if isinstance(notif.get("email"), dict) else {}
+    sms_meta = notif.get("sms") if isinstance(notif.get("sms"), dict) else {}
+    _update_langfuse_span(
+        input_data={
+            "ticket_id": grievance.ticket_id,
+            "incident_id": action_res.get("incident_id"),
+            "policy_decision": policy_decision.decision,
+            "department_id": policy_decision.responsible_department_id,
+            "sensitive": bool(policy_decision.sensitive),
+            "identity_hiding": bool(policy_decision.identity_hiding),
+        },
+        output_data={
+            "ticket_id": action_res.get("ticket_id"),
+            "incident_id": action_res.get("incident_id"),
+            "department_id": action_res.get("department_id"),
+            "assignee": action_res.get("assignee"),
+            "status": action_res.get("status"),
+            "escalation_alert_sent": action_res.get("escalation_alert_sent"),
+            "dispatched_channels": action_res.get("dispatched_channels"),
+            "citizen_notifications": {
+                "email_channel": email_meta.get("channel"),
+                "email_sent": bool(email_meta.get("channel")) and email_meta.get("channel") != "SKIPPED_NO_EMAIL",
+                "sms_channel": sms_meta.get("channel"),
+                "sms_sent": bool(sms_meta.get("channel")) and sms_meta.get("channel") != "SKIPPED_NO_PHONE",
+                "pii_redacted": bool(policy_decision.identity_hiding),
+            },
+        },
+    )
+    return action_res
 
 
-@_safe_observe(name="conversational_intake", as_type="agent")
+@_safe_observe(name="conversational_intake", as_type="agent", capture_input=False, capture_output=False)
 def run_intake_agent(
     db: Session,
     raw_input: str,
@@ -259,6 +519,23 @@ def run_intake_agent(
             current_draft=current_draft,
             device_location=device_location,
         )
+    _update_langfuse_span(
+        input_data={
+            "raw_input_preview": _redact_text_pii((raw_input or "")[:200]),
+            "has_audio": bool(audio_base64),
+            "has_image": bool(image_base64),
+            "has_gps": bool(device_location and (device_location.get("lat") is not None)),
+        },
+        output_data={
+            "category_id": draft.get("category_id"),
+            "taluka": draft.get("taluka"),
+            "language": draft.get("language"),
+            "urgency": draft.get("urgency"),
+            "confidence": draft.get("confidence"),
+            "missing_details": draft.get("missing_details"),
+            "model_used": draft.get("model_used"),
+        },
+    )
 
     _record_span(
         db,
@@ -447,7 +724,7 @@ def maybe_link_multi_department_tasks(
     return create_linked_tasks(db, ticket=ticket, tasks_spec=tasks_spec, actor=actor)
 
 
-@_safe_observe(name="grievance_agentic_pipeline", as_type="agent")
+@_safe_observe(name="grievance_agentic_pipeline", as_type="agent", capture_input=False, capture_output=False)
 def run_grievance_pipeline(
     db: Session,
     ticket_id: str,
@@ -471,8 +748,8 @@ def run_grievance_pipeline(
     image_base64: str | None = None,
 ) -> dict[str, Any]:
     """
-    Orchestrate the full pipeline:
-    Security Check -> RAG -> Duplicate Clustering -> Policy Gate -> Predictive SLA -> Action Executor
+    Orchestrate the full pipeline with structured Chain-of-Thought Langfuse spans:
+    Intake Handoff -> Vector RAG -> Duplicate Clustering -> Policy Gate -> Decision Outcome -> Predictive SLA -> Action Executor
     """
     lf_trace_id, langfuse_url = _current_langfuse_info()
     trace_id = lf_trace_id or f"TRC-{uuid.uuid4().hex[:12].upper()}"
@@ -487,6 +764,60 @@ def run_grievance_pipeline(
     query_text = (safe_desc or safe_raw).strip()
     buffered_spans: list[tuple[str, str, Any, Any, float]] = []
 
+    eff_policy = resolve_effective_policy(db, category_id=category_id, taluka=taluka)
+    is_identity_protected = bool(eff_policy.get("identity_hiding"))
+    trace_raw = (
+        "[REDACTED - IDENTITY PROTECTED]"
+        if is_identity_protected
+        else _redact_text_pii(safe_raw)
+    )
+    trace_desc = _redact_text_pii(safe_desc)
+    trace_loc = (
+        f"[REDACTED - BROAD TALUKA ONLY: {taluka or 'Nanded'}]"
+        if is_identity_protected
+        else _redact_text_pii(location)
+    )
+
+    _update_langfuse_span(
+        input_data={
+            "ticket_id": ticket_id,
+            "taluka": taluka,
+            "location": trace_loc,
+            "category_id": category_id,
+            "policy_version": eff_policy["version_id"],
+            "language": language,
+            "urgency": urgency,
+            "confidence": round(float(confidence), 4),
+            "intake_model": model_used,
+            "identity_protected": is_identity_protected,
+        }
+    )
+
+    # 0. Intake Agent -> Policy Agent Structured Hand-Off Span
+    with _timed_step() as t0:
+        intake_handoff = _step_intake_handoff(
+            ticket_id=ticket_id,
+            raw_input_safe=trace_raw,
+            description_safe=trace_desc,
+            language=language,
+            category_id=category_id,
+            taluka=taluka,
+            location_safe=trace_loc,
+            urgency=urgency,
+            sentiment=sentiment,
+            confidence=confidence,
+            model_used=model_used,
+            security_flags=list(security_flags),
+            image_advisory_note=image_advisory_note,
+        )
+    buffered_spans.append((
+        "intake_handoff",
+        intake_agent.display_name,
+        {"ticket_id": ticket_id, "language": language, "model_used": model_used},
+        intake_handoff,
+        t0["ms"],
+    ))
+
     # 1. RAG Case Memory (Agent 03) + Prompt-Injection Sanitization of Retrieved Precedents
     with _timed_step() as t1:
         rag_result = _step_rag_retrieval(
@@ -494,7 +825,7 @@ def run_grievance_pipeline(
             category_id=category_id,
             k=3,
             taluka=taluka,
-            location=location,
+            location=trace_loc if is_identity_protected else location,
         )
         raw_similar_cases = rag_result["similar_cases"]
         similar_cases, rag_findings = sanitize_precedents_for_prompt(raw_similar_cases)
@@ -504,7 +835,7 @@ def run_grievance_pipeline(
     buffered_spans.append((
         "rag_retrieval",
         case_memory_agent.display_name,
-        {"query_text": query_text, "category_id": category_id, "taluka": taluka, "location": location, "k": 3},
+        {"query_text": trace_desc or trace_raw, "category_id": category_id, "taluka": taluka, "location": trace_loc, "k": 3},
         {
             "match_count": len(similar_cases),
             "evidence_rationale": evidence_rationale,
@@ -525,16 +856,16 @@ def run_grievance_pipeline(
             urgency=urgency,
             summary=safe_desc or safe_raw,
         )
+        embedding_json_val = cluster_info.pop("_embedding_json", None)
     buffered_spans.append((
         "duplicate_clustering",
         duplicate_detector_agent.display_name,
-        {"taluka": taluka, "location": location, "category_id": category_id, "urgency": urgency},
+        {"taluka": taluka, "location": trace_loc, "category_id": category_id, "urgency": urgency},
         cluster_info,
         t2["ms"],
     ))
 
     # 3. Policy Gate (Agent 02) respecting active PolicyVersion + LocalRule + Security Guardrails
-    eff_policy = resolve_effective_policy(db, category_id=category_id, taluka=taluka)
     field_defs = get_active_field_defs(db, eff_policy["version_id"])
     field_map = {f["field_id"]: f for f in field_defs}
     ans_validation = validate_answers_against_fields(
@@ -552,6 +883,7 @@ def run_grievance_pipeline(
             image_advisory_note=image_advisory_note,
             taluka=taluka,
             security_flags=security_flags or None,
+            intake_handoff=intake_handoff.get("extracted_structured_draft"),
         )
     buffered_spans.append((
         "policy_gate",
@@ -567,6 +899,23 @@ def run_grievance_pipeline(
         },
         policy_decision.to_dict(),
         t3["ms"],
+    ))
+
+    # 4. Explicit Decision Outcome (Auto-Resolve Approved vs Rejected -> Human Queue)
+    with _timed_step() as t_dec:
+        decision_outcome = _step_decision_outcome(
+            policy_decision=policy_decision,
+            eff_policy=eff_policy,
+            similar_cases=similar_cases,
+            image_advisory_note=image_advisory_note,
+            security_flags=security_flags,
+        )
+    buffered_spans.append((
+        "decision_outcome",
+        policy_gate_agent.display_name,
+        {"policy_decision": policy_decision.decision, "confidence": confidence},
+        decision_outcome,
+        t_dec["ms"],
     ))
 
     # 4. Predictive SLA (Agent 05) using effective policy SLA days
@@ -612,6 +961,7 @@ def run_grievance_pipeline(
         review_required=bool(eff_policy["review_required"] or policy_decision.requires_human_review),
         idempotency_key=(idempotency_key or "").strip() or None,
         security_flags_json=json.dumps(security_flags, ensure_ascii=False) if security_flags else None,
+        embedding_json=embedding_json_val,
         last_citizen_reply_at=now,
         created_at=now,
     )
@@ -663,6 +1013,22 @@ def run_grievance_pipeline(
     maybe_link_multi_department_tasks(db, grievance, actor="AI Workflow Coordinator")
     db.commit()
 
+    _update_langfuse_span(
+        output_data={
+            "ticket_id": ticket_id,
+            "incident_id": cluster_info.get("incident_id"),
+            "pipeline_flow": "Intake Handoff -> Vector RAG Retrieval -> Policy Gate -> Decision Outcome -> Action Executor",
+            "auto_resolution_approved": decision_outcome["auto_resolution_approved"],
+            "final_route": decision_outcome["final_route"],
+            "verdict_summary": decision_outcome["verdict_summary"],
+            "retrieved_case_ids": [c.get("grievance_id") for c in similar_cases],
+            "status": action_result.get("status"),
+            "department_id": action_result.get("department_id"),
+            "dispatched_channels": action_result.get("dispatched_channels"),
+            "langfuse_url": langfuse_url,
+        }
+    )
+
     return {
         "ticket": grievance,
         "trace_id": trace_id,
@@ -671,6 +1037,7 @@ def run_grievance_pipeline(
         "similar_cases": similar_cases,
         "cluster_info": cluster_info,
         "policy_decision": policy_decision.to_dict(),
+        "decision_outcome": decision_outcome,
         "sla_prediction": sla_prediction,
         "action_result": action_result,
         "security_flags": security_flags,

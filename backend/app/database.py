@@ -232,6 +232,7 @@ class Grievance(Base):
     citizen_reminder_sent_at = Column(DateTime, nullable=True)
     repair_verification_json = Column(Text, nullable=True)
     security_flags_json = Column(Text, nullable=True)
+    embedding_json = Column(Text, nullable=True)
     created_at = Column(DateTime, default=_utcnow)
 
 
@@ -519,6 +520,7 @@ def init_db() -> None:
             ("repair_verification_json", "TEXT"),
             ("security_flags_json", "TEXT"),
             ("sla_days_override", "INTEGER"),
+            ("embedding_json", "TEXT"),
         ],
     )
     with engine.begin() as conn:

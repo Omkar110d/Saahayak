@@ -21,7 +21,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
-from sqlalchemy import or_
+from sqlalchemy import func, or_
 from sqlalchemy.orm import Session
 
 BACKEND_DIR = Path(__file__).resolve().parent.parent
@@ -1753,18 +1753,13 @@ def _serialize_single_grievance(
     return item
 
 
-@app.post("/api/grievances/{ticket_id}/officer-action")
-def officer_action(
-    ticket_id: str,
+def _apply_officer_ticket_action(
+    db: Session,
+    claims: dict[str, Any] | None,
+    grievance: Grievance,
     payload: OfficerActionRequest,
-    claims: dict[str, Any] | None = Depends(_get_auth_claims),
-    db: Session = Depends(get_db),
 ) -> dict[str, Any]:
-    """Allow authorized human officer to update status or resolve a ticket while enforcing task DAG & evidence locks."""
-    _require_officer_claims(claims, db, action_label="officer-action", ticket_id=ticket_id)
-    grievance = db.query(Grievance).filter(Grievance.ticket_id == ticket_id).first()
-    if grievance is None:
-        raise HTTPException(status_code=404, detail=f"Ticket {ticket_id} not found")
+    """Validate locks/scope and apply an officer update + citizen Email/SMS notification on one ticket."""
     _require_ticket_dept_scope(claims, db, grievance)
 
     req_status = str(payload.status or "").strip()
@@ -1787,7 +1782,7 @@ def officer_action(
         grievance.human_intervention_required = False
         action_type = "HUMAN_OFFICER_APPROVED"
     elif req_status in CLOSED_STATUSES:
-        incomplete = list_incomplete_tasks(db, ticket_id)
+        incomplete = list_incomplete_tasks(db, grievance.ticket_id)
         if incomplete:
             raise HTTPException(
                 status_code=400,
@@ -1848,6 +1843,21 @@ def officer_action(
         "notifications": notifications,
         "webhook": webhook_res,
     }
+
+
+@app.post("/api/grievances/{ticket_id}/officer-action")
+def officer_action(
+    ticket_id: str,
+    payload: OfficerActionRequest,
+    claims: dict[str, Any] | None = Depends(_get_auth_claims),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    """Allow authorized human officer to update status or resolve a ticket while enforcing task DAG & evidence locks."""
+    _require_officer_claims(claims, db, action_label="officer-action", ticket_id=ticket_id)
+    grievance = db.query(Grievance).filter(Grievance.ticket_id == ticket_id).first()
+    if grievance is None:
+        raise HTTPException(status_code=404, detail=f"Ticket {ticket_id} not found")
+    return _apply_officer_ticket_action(db, claims, grievance, payload)
 
 
 @app.patch("/api/grievances/{ticket_id}/assign")
@@ -2505,6 +2515,88 @@ def confirm_incident_cluster(
     }
 
 
+@app.post("/api/incidents/{incident_id}/status")
+def update_incident_cluster_status(
+    incident_id: str,
+    payload: OfficerActionRequest,
+    claims: dict[str, Any] | None = Depends(_get_auth_claims),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    """Fan out an officer status update/resolution across every ticket in an IncidentCluster with individual citizen notifications."""
+    _require_officer_claims(claims, db, action_label="update-incident-cluster")
+    cluster = (
+        db.query(IncidentCluster)
+        .filter(IncidentCluster.incident_id == incident_id)
+        .first()
+    )
+    if cluster is None:
+        raise HTTPException(status_code=404, detail=f"Incident cluster {incident_id} not found")
+
+    linked_tickets = (
+        db.query(Grievance)
+        .filter(Grievance.incident_id == incident_id)
+        .order_by(Grievance.created_at.asc())
+        .all()
+    )
+    if not linked_tickets:
+        raise HTTPException(status_code=404, detail=f"No grievances linked to cluster {incident_id}")
+
+    updated_tickets: list[dict[str, Any]] = []
+    skipped_tickets: list[dict[str, Any]] = []
+    target_is_terminal = str(payload.status or "").strip() in CLOSED_STATUSES
+
+    for grievance in linked_tickets:
+        if (grievance.status or "") in CLOSED_STATUSES and not target_is_terminal:
+            skipped_tickets.append(
+                {
+                    "ticket_id": grievance.ticket_id,
+                    "status_code": 409,
+                    "reason": f"Ticket is already in terminal status '{grievance.status}'.",
+                }
+            )
+            continue
+        try:
+            res = _apply_officer_ticket_action(db, claims, grievance, payload)
+            updated_tickets.append(
+                {
+                    "ticket_id": res["ticket"]["ticket_id"],
+                    "status": res["ticket"]["status"],
+                    "notifications": res["notifications"],
+                    "webhook": res["webhook"],
+                }
+            )
+        except HTTPException as exc:
+            skipped_tickets.append(
+                {
+                    "ticket_id": grievance.ticket_id,
+                    "status_code": exc.status_code,
+                    "reason": str(exc.detail),
+                }
+            )
+
+    refreshed = (
+        db.query(Grievance)
+        .filter(Grievance.incident_id == incident_id)
+        .all()
+    )
+    if refreshed and all((g.status or "") in CLOSED_STATUSES for g in refreshed):
+        cluster.status = "RESOLVED"
+    elif updated_tickets and (cluster.status or "OPEN") == "OPEN":
+        cluster.status = "CONFIRMED"
+
+    db.commit()
+    db.refresh(cluster)
+    return {
+        "incident_id": cluster.incident_id,
+        "cluster_status": cluster.status,
+        "total_linked": len(linked_tickets),
+        "updated_count": len(updated_tickets),
+        "skipped_count": len(skipped_tickets),
+        "updated_tickets": updated_tickets,
+        "skipped_tickets": skipped_tickets,
+    }
+
+
 @app.get("/api/categories")
 def list_categories(db: Session = Depends(get_db)) -> dict[str, Any]:
     """Read active CategoryMaster policy source of truth."""
@@ -2572,26 +2664,65 @@ def list_departments(db: Session = Depends(get_db)) -> dict[str, Any]:
     }
 
 
+def _calc_history_duration_days(sub_date: str | None, res_date: str | None) -> int | None:
+    if not sub_date or not res_date:
+        return None
+    try:
+        d1 = datetime.strptime(str(sub_date).strip()[:10], "%Y-%m-%d").date()
+        d2 = datetime.strptime(str(res_date).strip()[:10], "%Y-%m-%d").date()
+        return max(0, (d2 - d1).days)
+    except ValueError:
+        return None
+
+
 @app.get("/api/grievances/history")
 def search_grievance_history(
     q: str | None = Query(default=None),
     category_id: str | None = Query(default=None),
     taluka: str | None = Query(default=None),
+    resolution_actor: str | None = Query(default=None),
     limit: int = Query(default=20, ge=1, le=200),
     db: Session = Depends(get_db),
 ) -> dict[str, Any]:
-    """Search or retrieve synthetic historical grievances from mock_grievance_history."""
-    query = db.query(HistoricalGrievance)
+    """Search or retrieve synthetic historical grievances from mock_grievance_history with actor & duration tags."""
+    base_query = db.query(HistoricalGrievance)
     if category_id:
-        query = query.filter(HistoricalGrievance.category_id == category_id)
+        base_query = base_query.filter(HistoricalGrievance.category_id == category_id)
     if taluka:
-        query = query.filter(HistoricalGrievance.broad_location_taluka == taluka)
+        base_query = base_query.filter(HistoricalGrievance.broad_location_taluka == taluka)
     if q and q.strip():
         like = f"%{q.strip()}%"
-        query = query.filter(HistoricalGrievance.complaint_text.ilike(like))
+        base_query = base_query.filter(
+            or_(
+                HistoricalGrievance.grievance_id.ilike(like),
+                HistoricalGrievance.complaint_text.ilike(like),
+                HistoricalGrievance.broad_location_locality.ilike(like),
+                HistoricalGrievance.resolution_text.ilike(like),
+            )
+        )
+
+    actor_rows = (
+        base_query.with_entities(
+            HistoricalGrievance.resolution_actor,
+            func.count(HistoricalGrievance.grievance_id),
+        )
+        .group_by(HistoricalGrievance.resolution_actor)
+        .all()
+    )
+    actor_breakdown = {str(actor or "UNKNOWN"): int(cnt) for actor, cnt in actor_rows}
+    filtered_total = sum(actor_breakdown.values())
+
+    query = base_query
+    if resolution_actor and resolution_actor.strip().upper() not in {"", "ALL"}:
+        query = query.filter(HistoricalGrievance.resolution_actor == resolution_actor.strip())
+
+    matching_count = query.count()
     rows = query.order_by(HistoricalGrievance.grievance_id).limit(limit).all()
     return {
         "count": len(rows),
+        "total": matching_count,
+        "filtered_total": filtered_total,
+        "actor_breakdown": actor_breakdown,
         "history": [
             {
                 "grievance_id": r.grievance_id,
@@ -2602,13 +2733,19 @@ def search_grievance_history(
                 "department_id": r.department_id,
                 "broad_location_taluka": r.broad_location_taluka,
                 "broad_location_locality": r.broad_location_locality,
+                "submission_date": r.submission_date,
+                "resolution_date": r.resolution_date,
+                "duration_days": _calc_history_duration_days(r.submission_date, r.resolution_date),
                 "status": r.status,
                 "resolution_text": r.resolution_text,
+                "citizen_feedback": r.citizen_feedback,
                 "priority": r.priority,
                 "sla_days": r.sla_days,
                 "sensitive": r.sensitive,
                 "identity_hiding": r.identity_hiding,
+                "resolution_actor": r.resolution_actor,
                 "ai_auto_closed": r.ai_auto_closed,
+                "data_origin": r.data_origin,
             }
             for r in rows
         ],

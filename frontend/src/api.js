@@ -175,6 +175,11 @@ export const api = {
       method: "POST",
       body: JSON.stringify(payload),
     }),
+  updateIncidentClusterStatus: (incidentId, payload) =>
+    request(`/api/incidents/${encodeURIComponent(incidentId)}/status`, {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
   predictiveScan: () =>
     request("/api/predictive/scan", {
       method: "POST",
@@ -254,4 +259,14 @@ export const api = {
     }),
   ticketTimeline: (ticketId) =>
     request(`/api/grievances/${encodeURIComponent(ticketId)}/timeline`),
+  grievanceHistory: (params = {}) => {
+    const search = new URLSearchParams();
+    Object.entries(params).forEach(([k, v]) => {
+      if (v !== undefined && v !== null && String(v).trim() !== "") {
+        search.set(k, String(v));
+      }
+    });
+    const qs = search.toString();
+    return request(`/api/grievances/history${qs ? `?${qs}` : ""}`);
+  },
 };

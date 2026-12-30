@@ -42,12 +42,16 @@ def _extract_durations_hours(records: list[HistoricalGrievance]) -> list[float]:
 
 
 def compute_historical_p80_hours(
-    db: Session, category_id: str | None, taluka: str | None = None
+    db: Session,
+    category_id: str | None,
+    taluka: str | None = None,
+    effective_sla_days: int | None = None,
 ) -> tuple[float, int, str]:
     """
     Calculate the 80th-percentile historical resolution duration (hours) per (category_id, taluka).
 
-    Falls back to category-wide history, then to CategoryMaster SLA if samples are sparse.
+    Falls back to category-wide history, then to effective SLA (including LocalRule / officer
+    overrides) or CategoryMaster SLA if historical samples are sparse.
     """
     if category_id and taluka:
         scoped = (
@@ -81,8 +85,19 @@ def compute_historical_p80_hours(
             .filter(CategoryMaster.category_id == category_id)
             .first()
         )
+        if effective_sla_days is not None and int(effective_sla_days) > 0:
+            eff_days = int(effective_sla_days)
+            source_label = (
+                "category_sla_fallback"
+                if (cat is not None and int(cat.sla_days) == eff_days)
+                else "effective_sla_fallback"
+            )
+            return round(float(eff_days) * 24.0 * 0.8, 2), 0, source_label
         if cat:
             return round(float(cat.sla_days) * 24.0 * 0.8, 2), 0, "category_sla_fallback"
+
+    if effective_sla_days is not None and int(effective_sla_days) > 0:
+        return round(float(effective_sla_days) * 24.0 * 0.8, 2), 0, "effective_sla_fallback"
 
     return 72.0, 0, "default_fallback"
 
@@ -114,7 +129,7 @@ def evaluate_sla_risk(
     elapsed_hours = max(0.0, (now_utc - created_utc).total_seconds() / 3600.0)
 
     p80_hours, sample_count, source = compute_historical_p80_hours(
-        db=db, category_id=category_id, taluka=taluka
+        db=db, category_id=category_id, taluka=taluka, effective_sla_days=sla_days
     )
     predicted_remaining_hours = max(0.0, p80_hours - elapsed_hours)
     projected_total_hours = elapsed_hours + predicted_remaining_hours

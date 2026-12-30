@@ -105,6 +105,8 @@ def evaluate_policy_gate(
         )
 
     reasons: list[str] = []
+    if not getattr(cat, "active_in_version", True):
+        reasons.append("inactive_in_current_policy_version")
     if cat.sensitive:
         reasons.append("sensitive=True")
     if cat.identity_hiding:
@@ -181,7 +183,7 @@ def evaluate_policy_gate(
             policy_note=cat.policy_note,
         )
 
-    if not cat.auto_resolution_allowed:
+    if not cat.auto_resolution_allowed or not eff.get("auto_resolution_allowed", True):
         route_reason = (
             "Category policy sets auto_resolution_allowed=False; routed to HUMAN_REVIEW "
             "without auto-closure."
