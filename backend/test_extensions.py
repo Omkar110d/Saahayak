@@ -1161,6 +1161,41 @@ def run_all_extension_tests() -> None:
             == 200
         )
 
+        # Verify direct Email Reset Link token flow (shr1 token -> verify -> reset password -> single-use replay blocked)
+        fp_req_2 = client.post(
+            "/api/auth/forgot-password",
+            json={"email": "meera.reset@example.com", "expected_role": "citizen"},
+        )
+        assert fp_req_2.status_code == 200, fp_req_2.text
+        link_token = fp_req_2.json().get("preview_reset_token")
+        assert link_token and link_token.startswith("shr1."), fp_req_2.json()
+
+        ver_link = client.get(f"/api/auth/reset-token/verify?token={link_token}")
+        assert ver_link.status_code == 200 and ver_link.json()["valid"] is True, ver_link.text
+        assert ver_link.json()["email"] == "meera.reset@example.com"
+
+        link_reset = client.post(
+            "/api/auth/reset-password",
+            json={"reset_token": link_token, "new_password": "linkpass789"},
+        )
+        assert link_reset.status_code == 200, link_reset.text
+        # Token cannot be verified or reused after password update
+        assert client.get(f"/api/auth/reset-token/verify?token={link_token}").status_code == 400
+        assert (
+            client.post(
+                "/api/auth/reset-password",
+                json={"reset_token": link_token, "new_password": "hackpass"},
+            ).status_code
+            == 400
+        )
+        assert (
+            client.post(
+                "/api/auth/login",
+                json={"email": "meera.reset@example.com", "password": "linkpass789", "expected_role": "citizen"},
+            ).status_code
+            == 200
+        )
+
         # Verify Location-Scoped RAG & Duplicate Clustering (Vishnupuri vs Shivaji Nagar vs Bhokar)
         shivaji_res = client.post(
             "/api/grievances/confirm",

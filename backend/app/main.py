@@ -9,13 +9,14 @@ import os
 import re
 import secrets
 import sys
+import urllib.parse
 import uuid
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
-from fastapi import Depends, FastAPI, Header, HTTPException, Query
+from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
@@ -82,7 +83,12 @@ from app.policy_manager import (  # noqa: E402
     resolve_effective_policy,
     validate_answers_against_fields,
 )
-from app.security import create_auth_token, verify_auth_token  # noqa: E402
+from app.security import (  # noqa: E402
+    create_auth_token,
+    create_password_reset_token,
+    verify_auth_token,
+    verify_password_reset_token,
+)
 from app.verification import verify_repair_evidence  # noqa: E402
 from app.workflows import (  # noqa: E402
     create_linked_tasks,
@@ -313,8 +319,9 @@ class ForgotPasswordRequest(BaseModel):
 
 
 class ResetPasswordRequest(BaseModel):
-    email: str = Field(..., min_length=4)
-    code: str = Field(..., min_length=4, max_length=12)
+    email: str | None = None
+    code: str | None = None
+    reset_token: str | None = None
     new_password: str = Field(..., min_length=4)
     expected_role: str | None = None
 
@@ -866,12 +873,28 @@ def login_user(payload: LoginRequest, db: Session = Depends(get_db)) -> dict[str
     return {"user": _serialize_user(user, db), "token": create_auth_token(user, db=db)}
 
 
+def _resolve_frontend_base_url(request: Request) -> str:
+    configured = (os.getenv("FRONTEND_URL") or "").strip()
+    if configured:
+        return configured.rstrip("/")
+    origin = (request.headers.get("origin") or "").strip()
+    if origin.startswith("http://") or origin.startswith("https://"):
+        return origin.rstrip("/")
+    referer = (request.headers.get("referer") or "").strip()
+    if referer.startswith("http://") or referer.startswith("https://"):
+        parts = urllib.parse.urlsplit(referer)
+        if parts.scheme and parts.netloc:
+            return f"{parts.scheme}://{parts.netloc}"
+    return "http://localhost:5173"
+
+
 @app.post("/api/auth/forgot-password")
 def forgot_password(
     payload: ForgotPasswordRequest,
+    request: Request,
     db: Session = Depends(get_db),
 ) -> dict[str, Any]:
-    """Issue a 6-digit password reset code and email it to the registered user."""
+    """Issue a 6-digit password reset OTP + email verification link to the registered user."""
     email = payload.email.strip().lower()
     expected_role = str(payload.expected_role or "").strip().lower()
 
@@ -883,7 +906,7 @@ def forgot_password(
 
     generic_resp: dict[str, Any] = {
         "ok": True,
-        "message": f"If an account exists for {email}, a 6-digit reset code has been sent to your email.",
+        "message": f"If an account exists for {email}, a verification email with a Reset Password link and 6-digit OTP code has been sent.",
         "expires_in_minutes": 15,
     }
 
@@ -914,6 +937,18 @@ def forgot_password(
     )
     db.add(reset_entry)
     db.commit()
+    db.refresh(reset_entry)
+
+    reset_token = create_password_reset_token(
+        reset_id=reset_entry.id,
+        user=user,
+        code=code,
+        db=db,
+        ttl_seconds=900,
+    )
+    frontend_base = _resolve_frontend_base_url(request)
+    portal_path = "/officer" if user.role == "officer" else "/citizen"
+    reset_url = f"{frontend_base}{portal_path}?reset_token={urllib.parse.quote(reset_token)}"
 
     mail_res = send_password_reset_email(
         to_email=email,
@@ -921,6 +956,7 @@ def forgot_password(
         code=code,
         role=user.role,
         expires_minutes=15,
+        reset_url=reset_url,
     )
     smtp_configured = bool(
         (os.getenv("SMTP_HOST") or "").strip()
@@ -930,41 +966,16 @@ def forgot_password(
     if mail_res.get("simulated") and not smtp_configured and user.role == "citizen":
         generic_resp["simulated"] = True
         generic_resp["preview_code"] = code
+        generic_resp["preview_reset_token"] = reset_token
     return generic_resp
 
 
-@app.post("/api/auth/reset-password")
-def reset_password(
-    payload: ResetPasswordRequest,
-    db: Session = Depends(get_db),
-) -> dict[str, Any]:
-    """Verify a 6-digit password reset code and update the user's password hash."""
-    email = payload.email.strip().lower()
-    clean_code = payload.code.strip()
-    expected_role = str(payload.expected_role or "").strip().lower()
-
-    if email.endswith(".invalid") or email == "demo-officer@saahayak.local":
+def _validate_reset_row_usable(db: Session, reset_row: PasswordResetCode | None) -> PasswordResetCode:
+    if reset_row is None or bool(reset_row.used):
         raise HTTPException(
             status_code=400,
-            detail="Synthetic demo department accounts cannot be reset via OTP.",
+            detail="Verification link or OTP code is invalid, expired, or has already been used.",
         )
-
-    user = db.query(User).filter(User.email == email).first()
-    if user is None or (expected_role in {"citizen", "officer"} and user.role != expected_role):
-        raise HTTPException(status_code=400, detail="Invalid or expired verification code.")
-
-    reset_row = (
-        db.query(PasswordResetCode)
-        .filter(
-            PasswordResetCode.user_id == user.id,
-            PasswordResetCode.used.is_(False),
-        )
-        .order_by(PasswordResetCode.id.desc())
-        .first()
-    )
-    if reset_row is None:
-        raise HTTPException(status_code=400, detail="Invalid or expired verification code.")
-
     now_utc = datetime.now(timezone.utc)
     exp_utc = (
         reset_row.expires_at.replace(tzinfo=timezone.utc)
@@ -974,20 +985,118 @@ def reset_password(
     if exp_utc is None or now_utc > exp_utc or int(reset_row.attempts or 0) >= 5:
         reset_row.used = True
         db.commit()
-        raise HTTPException(status_code=400, detail="Verification code expired or too many invalid attempts. Request a new code.")
+        raise HTTPException(
+            status_code=400,
+            detail="Verification code or reset link expired. Please request a new one.",
+        )
+    return reset_row
 
-    if not _verify_password(clean_code, reset_row.code_hash):
-        reset_row.attempts = int(reset_row.attempts or 0) + 1
-        if reset_row.attempts >= 5:
-            reset_row.used = True
-        db.commit()
-        raise HTTPException(status_code=400, detail="Invalid or expired verification code.")
+
+@app.get("/api/auth/reset-token/verify")
+def verify_reset_token_endpoint(
+    token: str = Query(..., min_length=10),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    """Validate an email password-reset link token before showing the New Password form."""
+    claims = verify_password_reset_token(token, db=db)
+    if not claims:
+        raise HTTPException(
+            status_code=400,
+            detail="Password reset link is invalid or expired. Please request a new reset email.",
+        )
+    rid = claims.get("rid")
+    uid = claims.get("uid")
+    reset_row = (
+        db.query(PasswordResetCode)
+        .filter(
+            PasswordResetCode.id == rid,
+            PasswordResetCode.user_id == uid,
+        )
+        .first()
+    )
+    _validate_reset_row_usable(db, reset_row)
+    user = db.query(User).filter(User.id == uid).first()
+    if user is None:
+        raise HTTPException(status_code=400, detail="Account not found for reset link.")
+    return {
+        "valid": True,
+        "email": user.email,
+        "role": user.role,
+    }
+
+
+@app.post("/api/auth/reset-password")
+def reset_password(
+    payload: ResetPasswordRequest,
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    """Verify either an email reset link token OR 6-digit OTP code and update the password."""
+    clean_token = (payload.reset_token or "").strip()
+    if clean_token:
+        claims = verify_password_reset_token(clean_token, db=db)
+        if not claims:
+            raise HTTPException(
+                status_code=400,
+                detail="Password reset link is invalid or expired. Please request a new one.",
+            )
+        rid = claims.get("rid")
+        uid = claims.get("uid")
+        token_code = str(claims.get("code") or "")
+        user = db.query(User).filter(User.id == uid).first()
+        if user is None:
+            raise HTTPException(status_code=400, detail="Invalid or expired reset link.")
+        reset_row = _validate_reset_row_usable(
+            db,
+            db.query(PasswordResetCode)
+            .filter(
+                PasswordResetCode.id == rid,
+                PasswordResetCode.user_id == user.id,
+            )
+            .first(),
+        )
+        if not _verify_password(token_code, reset_row.code_hash):
+            raise HTTPException(status_code=400, detail="Invalid or expired reset link.")
+    else:
+        email = (payload.email or "").strip().lower()
+        clean_code = (payload.code or "").strip()
+        expected_role = str(payload.expected_role or "").strip().lower()
+
+        if not email or len(clean_code) < 4:
+            raise HTTPException(status_code=400, detail="Provide your email and 6-digit verification code.")
+        if email.endswith(".invalid") or email == "demo-officer@saahayak.local":
+            raise HTTPException(
+                status_code=400,
+                detail="Synthetic demo department accounts cannot be reset via OTP.",
+            )
+
+        user = db.query(User).filter(User.email == email).first()
+        if user is None or (expected_role in {"citizen", "officer"} and user.role != expected_role):
+            raise HTTPException(status_code=400, detail="Invalid or expired verification code.")
+
+        reset_row = _validate_reset_row_usable(
+            db,
+            db.query(PasswordResetCode)
+            .filter(
+                PasswordResetCode.user_id == user.id,
+                PasswordResetCode.used.is_(False),
+            )
+            .order_by(PasswordResetCode.id.desc())
+            .first(),
+        )
+        if not _verify_password(clean_code, reset_row.code_hash):
+            reset_row.attempts = int(reset_row.attempts or 0) + 1
+            if reset_row.attempts >= 5:
+                reset_row.used = True
+            db.commit()
+            raise HTTPException(status_code=400, detail="Invalid or expired verification code.")
 
     user.password_hash = _hash_password(payload.new_password)
     reset_row.used = True
     db.commit()
     return {
         "ok": True,
+        "email": user.email,
+        "role": user.role,
         "message": "Password updated successfully. You can now sign in with your new password.",
     }
 

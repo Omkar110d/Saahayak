@@ -78,33 +78,19 @@ def _get_hmac_secret(db: Session | None = None) -> bytes:
 MAIN_OFFICER_EMAIL = "tsgomkar19@gmail.com"
 
 
-def create_auth_token(user: User, db: Session | None = None, ttl_seconds: int = 86400 * 7) -> str:
-    """Create a compact HMAC-SHA256 signed bearer token encoding user id, email, role, and department scope."""
-    is_main_officer = (
-        str(user.role or "").strip().lower() == "officer"
-        and str(user.email or "").strip().lower() == MAIN_OFFICER_EMAIL
-    )
-    payload = {
-        "uid": int(user.id),
-        "email": str(user.email),
-        "role": str(user.role),
-        "department_id": None if is_main_officer else getattr(user, "department_id", None),
-        "is_main_officer": is_main_officer,
-        "exp": int(time.time()) + int(ttl_seconds),
-    }
+def _sign_token(prefix: str, payload: dict[str, Any], db: Session | None = None) -> str:
     raw = json.dumps(payload, separators=(",", ":"), sort_keys=True).encode("utf-8")
     b64_payload = base64.urlsafe_b64encode(raw).decode("ascii").rstrip("=")
     sig = hmac.new(_get_hmac_secret(db), b64_payload.encode("ascii"), hashlib.sha256).hexdigest()
-    return f"shk1.{b64_payload}.{sig}"
+    return f"{prefix}.{b64_payload}.{sig}"
 
 
-def verify_auth_token(token: str | None, db: Session | None = None) -> dict[str, Any] | None:
-    """Verify HMAC signature and expiry of a Saahayak bearer token."""
+def _verify_signed_token(prefix: str, token: str | None, db: Session | None = None) -> dict[str, Any] | None:
     raw_token = (token or "").strip()
     if raw_token.lower().startswith("bearer "):
         raw_token = raw_token[7:].strip()
     parts = raw_token.split(".")
-    if len(parts) != 3 or parts[0] != "shk1":
+    if len(parts) != 3 or parts[0] != prefix:
         return None
     _, b64_payload, provided_sig = parts
     expected_sig = hmac.new(
@@ -120,6 +106,55 @@ def verify_auth_token(token: str | None, db: Session | None = None) -> dict[str,
         return payload
     except Exception:
         return None
+
+
+def create_auth_token(user: User, db: Session | None = None, ttl_seconds: int = 86400 * 7) -> str:
+    """Create a compact HMAC-SHA256 signed bearer token encoding user id, email, role, and department scope."""
+    is_main_officer = (
+        str(user.role or "").strip().lower() == "officer"
+        and str(user.email or "").strip().lower() == MAIN_OFFICER_EMAIL
+    )
+    payload = {
+        "uid": int(user.id),
+        "email": str(user.email),
+        "role": str(user.role),
+        "department_id": None if is_main_officer else getattr(user, "department_id", None),
+        "is_main_officer": is_main_officer,
+        "exp": int(time.time()) + int(ttl_seconds),
+    }
+    return _sign_token("shk1", payload, db=db)
+
+
+def verify_auth_token(token: str | None, db: Session | None = None) -> dict[str, Any] | None:
+    """Verify HMAC signature and expiry of a Saahayak bearer token."""
+    return _verify_signed_token("shk1", token, db=db)
+
+
+def create_password_reset_token(
+    *,
+    reset_id: int,
+    user: User,
+    code: str,
+    db: Session | None = None,
+    ttl_seconds: int = 900,
+) -> str:
+    """Create an HMAC-signed single-use password reset link token tied to a PasswordResetCode row."""
+    payload = {
+        "rid": int(reset_id),
+        "uid": int(user.id),
+        "email": str(user.email).strip().lower(),
+        "role": str(user.role),
+        "code": str(code),
+        "exp": int(time.time()) + int(ttl_seconds),
+    }
+    return _sign_token("shr1", payload, db=db)
+
+
+def verify_password_reset_token(
+    token: str | None, db: Session | None = None
+) -> dict[str, Any] | None:
+    """Verify HMAC signature and expiry of a Saahayak password reset link token."""
+    return _verify_signed_token("shr1", token, db=db)
 
 
 def inspect_untrusted_text(text: str | None, *, source: str = "citizen_input") -> dict[str, Any]:

@@ -80,6 +80,8 @@ export const api = {
       method: "POST",
       body: JSON.stringify(payload),
     }),
+  verifyResetToken: (token) =>
+    request(`/api/auth/reset-token/verify?token=${encodeURIComponent(token)}`),
   resetPassword: (payload) =>
     request("/api/auth/reset-password", {
       method: "POST",
