@@ -13,11 +13,8 @@ import numpy as np
 from sqlalchemy.orm import Session
 
 from app.agents.base import AgentSpec, BaseAgent
-<<<<<<< HEAD
-from app.clock import get_effective_now
-=======
 from app.agents.location_utils import are_locations_compatible
->>>>>>> 7116d3e18b4ec758139e044766069de336085f47
+from app.clock import get_effective_now
 from app.database import Grievance, IncidentCluster
 
 DUPLICATE_SIMILARITY_THRESHOLD = 0.82
@@ -230,38 +227,15 @@ def cluster_duplicate(
     if summary:
         cache_text_embedding(summary, query_vec)
 
-<<<<<<< HEAD
     eff_now = get_effective_now(db)
     cutoff = _as_naive_utc(eff_now) - timedelta(hours=DUPLICATE_WINDOW_HOURS)
-    normalized_taluka = (taluka or "").strip().lower()
-
-=======
-    cutoff = datetime.now(timezone.utc).replace(tzinfo=None) - timedelta(
-        hours=DUPLICATE_WINDOW_HOURS
-    )
->>>>>>> 7116d3e18b4ec758139e044766069de336085f47
     candidates_query = db.query(Grievance).filter(Grievance.status.in_(OPEN_STATUSES))
     eligible_cats = _eligible_categories_for(category_id)
     if eligible_cats:
         candidates_query = candidates_query.filter(Grievance.category_id.in_(eligible_cats))
 
-<<<<<<< HEAD
     # Track (ticket, is_cross_category, loc_matched)
     candidates: list[tuple[Grievance, bool, bool]] = []
-=======
-    candidates: list[Grievance] = []
-<<<<<<< HEAD
-    if normalized_taluka:
-        for ticket in candidates_query.all():
-            created = _as_naive_utc(ticket.created_at)
-            if created < cutoff:
-                continue
-            ticket_taluka = (ticket.taluka or "").strip().lower()
-            if ticket_taluka != normalized_taluka:
-                continue
-            candidates.append(ticket)
-=======
->>>>>>> 6cea9086de49ca381605912c1d9d4c37e23507cf
     for ticket in candidates_query.all():
         created = _as_naive_utc(ticket.created_at)
         if created < cutoff:
@@ -280,15 +254,10 @@ def cluster_duplicate(
         )
         if not geo_ok:
             continue
-<<<<<<< HEAD
         # Cross-category grouping strictly requires named locality/landmark/zone overlap (never broad taluka-only)
         if is_cross_cat and not loc_matched:
             continue
         candidates.append((ticket, is_cross_cat, loc_matched))
-=======
-        candidates.append(ticket)
->>>>>>> 7116d3e18b4ec758139e044766069de336085f47
->>>>>>> 6cea9086de49ca381605912c1d9d4c37e23507cf
 
     best_ticket: Grievance | None = None
     best_similarity = 0.0
@@ -348,12 +317,8 @@ def cluster_duplicate(
             )
 
         if cluster is None:
-<<<<<<< HEAD
-            new_inc_id = f"INC-{datetime.now(timezone.utc).strftime('%Y%m%d')}-{uuid.uuid4().hex[:6].upper()}"
-            top_urgency = _highest_urgency(best_ticket.urgency, urgency)
-=======
             new_inc_id = f"INC-{eff_now.strftime('%Y%m%d')}-{uuid.uuid4().hex[:6].upper()}"
->>>>>>> 6cea9086de49ca381605912c1d9d4c37e23507cf
+            top_urgency = _highest_urgency(best_ticket.urgency, urgency)
             cluster = IncidentCluster(
                 incident_id=new_inc_id,
                 root_summary=summary or best_ticket.description or best_ticket.raw_input,
@@ -393,14 +358,9 @@ def cluster_duplicate(
             "root_summary": cluster.root_summary,
         }
 
-<<<<<<< HEAD
-    new_inc_id = f"INC-{datetime.now(timezone.utc).strftime('%Y%m%d')}-{uuid.uuid4().hex[:6].upper()}"
+    new_inc_id = f"INC-{eff_now.strftime('%Y%m%d')}-{uuid.uuid4().hex[:6].upper()}"
     top_urgency = _highest_urgency(urgency)
     priority_score = _compute_holistic_priority(top_urgency, 1)
-=======
-    new_inc_id = f"INC-{eff_now.strftime('%Y%m%d')}-{uuid.uuid4().hex[:6].upper()}"
-    priority_score = _compute_holistic_priority(urgency, 1)
->>>>>>> 6cea9086de49ca381605912c1d9d4c37e23507cf
     cluster = IncidentCluster(
         incident_id=new_inc_id,
         root_summary=summary or "Citizen grievance incident",

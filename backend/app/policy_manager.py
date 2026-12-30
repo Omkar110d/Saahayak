@@ -13,7 +13,6 @@ from typing import Any
 
 from sqlalchemy.orm import Session
 
-from app.agents.predictive import evaluate_sla_risk
 from app.clock import get_effective_now
 from app.database import (
     DATA_DIR,
@@ -706,6 +705,8 @@ def _to_utc_dt(dt: datetime | None) -> datetime:
 
 def re_evaluate_open_grievances(db: Session, *, version_id: str) -> dict[str, Any]:
     """Re-evaluate all open tickets under the newly activated policy version without losing history."""
+    from app.agents.predictive import evaluate_sla_risk
+
     now_eff = get_effective_now(db)
     field_defs = get_active_field_defs(db, version_id)
     field_map = {f["field_id"]: f for f in field_defs}

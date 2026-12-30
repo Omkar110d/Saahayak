@@ -304,12 +304,9 @@ def _step_policy_gate(
     image_advisory_note: str | None = None,
     taluka: str | None = None,
     security_flags: list[dict[str, Any]] | None = None,
-<<<<<<< HEAD
     intake_handoff: dict[str, Any] | None = None,
-=======
     sensitive_cue_note: str | None = None,
     draft_advisory_note: str | None = None,
->>>>>>> 6cea9086de49ca381605912c1d9d4c37e23507cf
 ):
     decision = policy_gate_agent.run(
         db=db,
@@ -337,6 +334,8 @@ def _step_policy_gate(
                 "has_documented_resolution": bool(top_case and top_case.get("resolution_text")),
             },
             "image_advisory_note": image_advisory_note,
+            "sensitive_cue_note": sensitive_cue_note,
+            "draft_advisory_note": draft_advisory_note,
             "security_flags": security_flags or [],
         },
         output_data=decision.to_dict(),
@@ -901,12 +900,9 @@ def run_grievance_pipeline(
             image_advisory_note=image_advisory_note,
             taluka=taluka,
             security_flags=security_flags or None,
-<<<<<<< HEAD
             intake_handoff=intake_handoff.get("extracted_structured_draft"),
-=======
             sensitive_cue_note=sensitive_cue_note,
             draft_advisory_note=draft_advisory_note,
->>>>>>> 6cea9086de49ca381605912c1d9d4c37e23507cf
         )
     buffered_spans.append((
         "policy_gate",

@@ -2962,12 +2962,9 @@ def extract_intake_draft(
         "requires_image_verification": req_img,
         "expected_visual_evidence": expected_img,
         "image_verification": img_verification,
-<<<<<<< HEAD
         "draft_token": draft_token,
-=======
         "gps_detected": bool(resolved_gps and resolved_gps.get("has_gps")),
         "device_location": resolved_gps,
->>>>>>> 7116d3e18b4ec758139e044766069de336085f47
         "model_used": model_used,
     }
 

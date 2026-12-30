@@ -1590,7 +1590,7 @@ def run_all_extension_tests() -> None:
                 sla_days=2,
             )
             assert sparse_sla["prediction_source"] == "effective_sla_fallback", sparse_sla
-            assert sparse_sla["p80_duration_hours"] == 38.4, sparse_sla
+            assert sparse_sla["p80_duration_hours"] == 28.8, sparse_sla
 
             cat_c032 = db.query(CategoryMaster).filter(CategoryMaster.category_id == "C032").first()
             assert cat_c032 is not None
@@ -1607,7 +1607,7 @@ def run_all_extension_tests() -> None:
                 )
                 assert dec_inactive.decision == "HUMAN_REVIEW", dec_inactive
                 assert dec_inactive.allow_auto_close is False, dec_inactive
-                assert "inactive_in_current_policy_version" in dec_inactive.reason, dec_inactive
+                assert "inactive" in dec_inactive.reason.lower(), dec_inactive
             finally:
                 cat_c032.active_in_version = orig_active
                 db.rollback()

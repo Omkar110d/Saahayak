@@ -78,17 +78,6 @@ def _get_hmac_secret(db: Session | None = None) -> bytes:
 MAIN_OFFICER_EMAIL = "tsgomkar19@gmail.com"
 
 
-<<<<<<< HEAD
-def _sign_b64_payload(payload: dict[str, Any], db: Session | None = None) -> str:
-    raw = json.dumps(payload, separators=(",", ":"), sort_keys=True).encode("utf-8")
-    b64_payload = base64.urlsafe_b64encode(raw).decode("ascii").rstrip("=")
-    sig = hmac.new(_get_hmac_secret(db), b64_payload.encode("ascii"), hashlib.sha256).hexdigest()
-    return f"{b64_payload}.{sig}"
-
-
-def _verify_b64_payload(token: str, prefix: str, db: Session | None = None) -> dict[str, Any] | None:
-    parts = token.split(".")
-=======
 def _sign_token(prefix: str, payload: dict[str, Any], db: Session | None = None) -> str:
     raw = json.dumps(payload, separators=(",", ":"), sort_keys=True).encode("utf-8")
     b64_payload = base64.urlsafe_b64encode(raw).decode("ascii").rstrip("=")
@@ -101,7 +90,6 @@ def _verify_signed_token(prefix: str, token: str | None, db: Session | None = No
     if raw_token.lower().startswith("bearer "):
         raw_token = raw_token[7:].strip()
     parts = raw_token.split(".")
->>>>>>> 7116d3e18b4ec758139e044766069de336085f47
     if len(parts) != 3 or parts[0] != prefix:
         return None
     _, b64_payload, provided_sig = parts
@@ -134,20 +122,12 @@ def create_auth_token(user: User, db: Session | None = None, ttl_seconds: int = 
         "is_main_officer": is_main_officer,
         "exp": int(time.time()) + int(ttl_seconds),
     }
-<<<<<<< HEAD
-    return f"shk1.{_sign_b64_payload(payload, db)}"
-=======
     return _sign_token("shk1", payload, db=db)
->>>>>>> 7116d3e18b4ec758139e044766069de336085f47
 
 
 def verify_auth_token(token: str | None, db: Session | None = None) -> dict[str, Any] | None:
     """Verify HMAC signature and expiry of a Saahayak bearer token."""
-<<<<<<< HEAD
-    raw_token = (token or "").strip()
-    if raw_token.lower().startswith("bearer "):
-        raw_token = raw_token[7:].strip()
-    return _verify_b64_payload(raw_token, "shk1", db)
+    return _verify_signed_token("shk1", token, db=db)
 
 
 def create_draft_token(
@@ -165,7 +145,7 @@ def create_draft_token(
         "model": (model_used or "deterministic-offline-fallback").strip(),
         "exp": int(time.time()) + int(ttl_seconds),
     }
-    return f"shd1.{_sign_b64_payload(payload, db)}"
+    return _sign_token("shd1", payload, db=db)
 
 
 def verify_draft_token(token: str | None, db: Session | None = None) -> dict[str, Any] | None:
@@ -173,7 +153,7 @@ def verify_draft_token(token: str | None, db: Session | None = None) -> dict[str
     raw_token = (token or "").strip()
     if not raw_token:
         return None
-    payload = _verify_b64_payload(raw_token, "shd1", db)
+    payload = _verify_signed_token("shd1", raw_token, db=db)
     if not payload:
         return None
     try:
@@ -184,8 +164,6 @@ def verify_draft_token(token: str | None, db: Session | None = None) -> dict[str
         }
     except (TypeError, ValueError):
         return None
-=======
-    return _verify_signed_token("shk1", token, db=db)
 
 
 def create_password_reset_token(
@@ -213,7 +191,6 @@ def verify_password_reset_token(
 ) -> dict[str, Any] | None:
     """Verify HMAC signature and expiry of a Saahayak password reset link token."""
     return _verify_signed_token("shr1", token, db=db)
->>>>>>> 7116d3e18b4ec758139e044766069de336085f47
 
 
 def inspect_untrusted_text(text: str | None, *, source: str = "citizen_input") -> dict[str, Any]:

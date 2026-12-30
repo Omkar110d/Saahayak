@@ -252,11 +252,11 @@ class User(Base):
     created_at = Column(DateTime, default=_utcnow)
 
 
-<<<<<<< HEAD
 AI_SYSTEM_ACTOR = "AI_SYSTEM"
 HUMAN_OFFICER_ACTOR = "HUMAN_OFFICER"
 CITIZEN_ACTOR = "CITIZEN"
-=======
+
+
 class PasswordResetCode(Base):
     """Short-lived password reset OTP codes for Sign In account recovery."""
 
@@ -271,7 +271,6 @@ class PasswordResetCode(Base):
     used = Column(Boolean, default=False)
     expires_at = Column(DateTime, nullable=False)
     created_at = Column(DateTime, default=_utcnow)
->>>>>>> 7116d3e18b4ec758139e044766069de336085f47
 
 
 class AuditLog(Base):

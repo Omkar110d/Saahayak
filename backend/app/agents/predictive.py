@@ -188,12 +188,12 @@ def compute_historical_p80_hours(
                 if (cat is not None and int(cat.sla_days) == eff_days)
                 else "effective_sla_fallback"
             )
-            return round(float(eff_days) * 24.0 * 0.8, 2), 0, source_label
+            return round(float(eff_days) * 24.0 * 0.6, 2), 0, source_label
         if cat:
             return round(float(cat.sla_days) * 24.0 * 0.6, 2), 0, "category_sla_fallback"
 
     if effective_sla_days is not None and int(effective_sla_days) > 0:
-        return round(float(effective_sla_days) * 24.0 * 0.8, 2), 0, "effective_sla_fallback"
+        return round(float(effective_sla_days) * 24.0 * 0.6, 2), 0, "effective_sla_fallback"
 
     return 72.0, 0, "default_fallback"
 

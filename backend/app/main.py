@@ -88,16 +88,13 @@ from app.policy_manager import (  # noqa: E402
     resolve_effective_policy,
     validate_answers_against_fields,
 )
-<<<<<<< HEAD
-from app.security import create_auth_token, verify_auth_token, verify_draft_token  # noqa: E402
-=======
 from app.security import (  # noqa: E402
     create_auth_token,
     create_password_reset_token,
     verify_auth_token,
+    verify_draft_token,
     verify_password_reset_token,
 )
->>>>>>> 7116d3e18b4ec758139e044766069de336085f47
 from app.verification import verify_repair_evidence  # noqa: E402
 from app.workflows import (  # noqa: E402
     create_linked_tasks,
@@ -2299,15 +2296,7 @@ def dispatch_work_order(
 
 @app.post("/api/predictive/scan")
 def run_predictive_sla_scan(db: Session = Depends(get_db)) -> dict[str, Any]:
-<<<<<<< HEAD
     """Run proactive SLA breach detection, supervisor alerts, deadline escalations, and root-cause analysis."""
-    active_tickets = (
-        db.query(Grievance)
-        .filter(~Grievance.status.in_(list(CLOSED_STATUSES)))
-        .all()
-    )
-=======
-    """Run proactive SLA breach detection, deadline escalations, silence reminders, and root-cause analysis."""
     all_tickets = db.query(Grievance).all()
     active_tickets: list[Grievance] = []
     for t in all_tickets:
@@ -2317,7 +2306,6 @@ def run_predictive_sla_scan(db: Session = Depends(get_db)) -> dict[str, Any]:
             continue
         if t.status not in CLOSED_STATUSES:
             active_tickets.append(t)
->>>>>>> 7116d3e18b4ec758139e044766069de336085f47
     active_ver = get_active_policy_version(db)
     alerts: list[dict[str, Any]] = []
     newly_escalated: list[str] = []
@@ -2328,16 +2316,12 @@ def run_predictive_sla_scan(db: Session = Depends(get_db)) -> dict[str, Any]:
         eff = resolve_effective_policy(
             db, category_id=ticket.category_id, taluka=ticket.taluka, version_id=active_ver
         )
-<<<<<<< HEAD
-        sla_days = int(eff["sla_days"])
-        dept_id = ticket.department_id or eff["department_id"]
-=======
         sla_days = int(
             ticket.sla_days_override
             if ticket.sla_days_override is not None
             else eff["sla_days"]
         )
->>>>>>> 7116d3e18b4ec758139e044766069de336085f47
+        dept_id = ticket.department_id or eff["department_id"]
         sla_info = evaluate_sla_risk(
             db=db,
             category_id=ticket.category_id,
