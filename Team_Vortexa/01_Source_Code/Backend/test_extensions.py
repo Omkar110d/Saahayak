@@ -1751,6 +1751,115 @@ def run_all_extension_tests() -> None:
         own_hidden = next((g for g in cit_own_list if g["ticket_id"] == id_hide_tid), None)
         assert own_hidden is not None and own_hidden.get("chat_update_count", 0) >= 2, own_hidden
 
+        # Verify Automatic Language Detection + Single-Language Conversation (Voice/Text Intake & Ticket Follow-Up)
+        import app.agents.intake as intake_mod
+
+        assert intake_mod._detect_language("नाला बंद है और कचरा भरा है") == "hi"
+        assert intake_mod._detect_language("माझ्या भागात पाणी येत नाही आहे, खड्डा आहे") == "mr"
+        assert intake_mod._detect_language("Pothole near bus stand in Ardhapur") == "en"
+        assert intake_mod._detect_language("majhya gharajaval rasta kharab ahe") == "mr"
+        assert intake_mod._detect_language("mere area me paani nahi aa raha hai") == "hinglish"
+
+        orig_groq_keys = intake_mod.get_groq_api_keys
+        orig_gemini_keys = intake_mod.get_gemini_api_keys
+        orig_stt_lang = intake_mod.transcribe_audio_with_lang
+        try:
+            intake_mod.get_groq_api_keys = lambda: []
+            intake_mod.get_gemini_api_keys = lambda purpose="chat": []
+
+            # Even with prior English turn in history, Hindi input auto-switches & replies purely in Hindi
+            r_hi = client.post(
+                "/api/intake/draft",
+                json={
+                    "raw_input": "नांदेड में मेरे घर के पास पानी की पाइप लाइन फूट गई है",
+                    "language_hint": "auto",
+                    "conversation_history": [{"role": "user", "text": "Hello"}],
+                },
+            ).json()["draft"]
+            assert r_hi["language"] == "hi", r_hi
+            assert not intake_mod._has_language_drift(r_hi["assistant_reply"], "hi"), r_hi
+
+            # Marathi input auto-detects & replies purely in Marathi
+            r_mr = client.post(
+                "/api/intake/draft",
+                json={
+                    "raw_input": "अर्धापूर तालुक्यात शिवाजी चौकाजवळ रस्त्यावर मोठा खड्डा आहे",
+                    "language_hint": "auto",
+                    "conversation_history": [{"role": "user", "text": "नमस्ते"}],
+                },
+            ).json()["draft"]
+            assert r_mr["language"] == "mr", r_mr
+            assert not intake_mod._has_language_drift(r_mr["assistant_reply"], "mr"), r_mr
+
+            # English input after Hindi greeting stays pure English (no Devanagari)
+            r_en = client.post(
+                "/api/intake/draft",
+                json={
+                    "raw_input": "Pothole near bus stand",
+                    "language_hint": "auto",
+                    "conversation_history": [{"role": "user", "text": "नमस्ते"}],
+                },
+            ).json()["draft"]
+            assert r_en["language"] == "en", r_en
+            assert not intake_mod._has_language_drift(r_en["assistant_reply"], "en"), r_en
+            assert r_en["description_local"] == "" and r_en["location_local"] == "", r_en
+
+            # Mock Whisper STT auto-detection for voice-only turns across Marathi -> Hindi follow-up
+            fake_audio_b64 = base64.b64encode(b"RIFF....WAVEfmt ").decode("ascii")
+            intake_mod.transcribe_audio_with_lang = lambda *_a, **_kw: (
+                "माझ्या कॉलनीत कचरा साचला आहे",
+                "groq-whisper-large-v3-turbo",
+                "mr",
+            )
+            r_voice_mr = client.post(
+                "/api/intake/draft",
+                json={"raw_input": "", "audio_base64": fake_audio_b64, "language_hint": "auto"},
+            ).json()["draft"]
+            assert r_voice_mr["language"] == "mr", r_voice_mr
+            assert not intake_mod._has_language_drift(r_voice_mr["assistant_reply"], "mr"), r_voice_mr
+
+            # On a Marathi-filed ticket, ticket chat with language='auto' replies strictly in the citizen's spoken/written language
+            mr_ticket_res = client.post(
+                "/api/grievances/confirm",
+                json={
+                    "citizen_name": "Sunil Deshmukh",
+                    "citizen_email": "sunil.lang@example.com",
+                    "raw_input": "माझ्या भागात पाणी येत नाही आहे",
+                    "language": "mr",
+                    "category_id": "C004",
+                    "description": "Irregular water supply in Vazirabad, Nanded.",
+                    "location": "Gali 2, Vazirabad (Landmark: Near Temple)",
+                    "taluka": "Nanded",
+                    "urgency": "HIGH",
+                    "sentiment": "CONCERNED",
+                    "confidence": 0.90,
+                },
+            ).json()
+            mr_tid = mr_ticket_res["ticket"]["ticket_id"]
+
+            chat_en = client.post(
+                f"/api/grievances/{mr_tid}/chat",
+                json={"message": "What is the current status of my complaint?", "language": "auto"},
+            ).json()
+            assert chat_en["language"] == "en", chat_en
+            assert not intake_mod._has_language_drift(chat_en["assistant_reply"], "en"), chat_en
+
+            intake_mod.transcribe_audio_with_lang = lambda *_a, **_kw: (
+                "मेरे क्षेत्र में पानी की समस्या अभी भी हल नहीं हुई है",
+                "groq-whisper-large-v3-turbo",
+                "hi",
+            )
+            chat_hi_voice = client.post(
+                f"/api/grievances/{mr_tid}/chat",
+                json={"message": "", "audio_base64": fake_audio_b64, "language": "auto"},
+            ).json()
+            assert chat_hi_voice["language"] == "hi", chat_hi_voice
+            assert not intake_mod._has_language_drift(chat_hi_voice["assistant_reply"], "hi"), chat_hi_voice
+        finally:
+            intake_mod.get_groq_api_keys = orig_groq_keys
+            intake_mod.get_gemini_api_keys = orig_gemini_keys
+            intake_mod.transcribe_audio_with_lang = orig_stt_lang
+
         print("[PASS] Department Officer Scoping + Address/Landmark Intake + AI vs Real Photo Forensics + Per-Ticket Chat")
         print("\nALL 7 HACKFUSION EXTENSIONS + DEPARTMENT SCOPING VERIFIED SUCCESSFULLY!")
 

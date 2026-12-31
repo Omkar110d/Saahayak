@@ -32,10 +32,28 @@ import {
 import { api } from "../api";
 
 const SPEECH_LANGS = [
-  { code: "mr-IN", label: "मराठी" },
-  { code: "hi-IN", label: "हिंदी" },
+  { code: "auto", label: "Auto (EN/HI/MR)" },
   { code: "en-IN", label: "English" },
+  { code: "hi-IN", label: "हिंदी" },
+  { code: "mr-IN", label: "मराठी" },
 ];
+
+function normalizeShortLang(code) {
+  const raw = String(code || "").trim().toLowerCase();
+  if (!raw || raw === "auto") return null;
+  if (raw.startsWith("mr") || raw === "marathi") return "mr";
+  if (raw.startsWith("hi") || raw === "hindi" || raw === "hinglish") return "hi";
+  if (raw.startsWith("en") || raw === "english") return "en";
+  return null;
+}
+
+function formatDetectedLangLabel(code) {
+  const norm = normalizeShortLang(code);
+  if (norm === "mr") return "मराठी";
+  if (norm === "hi") return "हिंदी";
+  if (norm === "en") return "English";
+  return "EN/HI/MR";
+}
 
 const PENDING_QUEUE_STORAGE_KEY = "saahayak_pending_submissions";
 
@@ -359,128 +377,136 @@ function getConfirmationLocale(langCode) {
   if (key === "mr") {
     return {
       key: "mr",
-      badge: "Citizen Pre-Submission Confirmation / तक्रार सबमिट करण्यापूर्वी पुष्टी",
-      title: "Review & Edit Details Before Creating Ticket / तक्रार नोंदवण्यापूर्वी तपशील तपासा",
+      badge: "तक्रार सबमिट करण्यापूर्वी पुष्टी",
+      title: "तक्रार नोंदवण्यापूर्वी तपशील तपासा व दुरुस्त करा",
       subtitle:
-        "Edit any field below or speak in chat to update automatically. / खालील माहिती बदला किंवा चॅटमध्ये बोलून अद्ययावत करा.",
-      langTag: "Lang / भाषा",
-      confTag: "Confidence / विश्वासार्हता",
-      sensitiveTitle:
-        "Sensitive / Identity-Protected Category Detected / संवेदनशील व ओळख-गोपनीय तक्रार:",
+        "खालील कोणताही तपशील बदला किंवा चॅटमध्ये बोलून अद्ययावत करा.",
+      langTag: "भाषा",
+      confTag: "विश्वासार्हता",
+      locked: "स्वयंचलित",
+      gpsOn: "GPS सुरू करा",
+      gpsOff: "GPS बंद करा",
+      gpsRefresh: "GPS ताजे करा",
+      gpsLocating: "शोधत आहे...",
+      additionalDetails: "अतिरिक्त तपशील",
+      additionalDetailsHint: "आता भरा किंवा नंतर याच तक्रारीवर अद्ययावत करा",
+      sensitiveTitle: "संवेदनशील व ओळख-गोपनीय तक्रार:",
       sensitiveBody:
-        "Your name and contact will be masked in the officer queue, and auto-closure is blocked. / तुमचे नाव व संपर्क अधिकारी यादीत गुप्त ठेवले जातील आणि तक्रार आपोआप बंद होणार नाही.",
-      missingTitle:
-        "Details Still Missing (Speak via Mic or Enter Below) / राहिलेला तपशील (माइकने बोला किंवा खाली भरा):",
-      missingTaluka:
-        "Which taluka in Nanded district is affected? / नांदेड जिल्ह्यातील कोणता तालुका प्रभावित आहे?",
+        "तुमचे नाव व संपर्क अधिकारी यादीत गुप्त ठेवले जातील आणि ही तक्रार मानवी पुनरावलोकनासाठी पाठवली जाईल.",
+      missingTitle: "राहिलेला तपशील (माइकने बोला किंवा खाली भरा):",
+      missingTaluka: "नांदेड जिल्ह्यातील कोणता तालुका प्रभावित आहे?",
       missingLocation:
-        "Please enter the full address (street, colony, ward). / कृपया तक्रारीचा पूर्ण पत्ता (रस्ता/गल्ली/कॉलोनी/प्रभाग) भरा.",
+        "कृपया तक्रारीचा पूर्ण पत्ता (रस्ता/गल्ली/कॉलोनी/प्रभाग) भरा.",
       missingLandmark:
-        "Please enter the nearest landmark (chowk, school, temple). / कृपया जवळची खूण / Landmark (उदा. चौक, शाळा, मंदिर) भरा.",
+        "कृपया जवळची ठळक खूण (उदा. चौक, शाळा, मंदिर, बस स्टँड) भरा.",
       missingCategory:
-        "नेमक्या तक्रारीबद्दल चॅट किंवा सारांशामध्ये थोडक्यात स्पष्ट करा.",
-      citizenName: "Citizen Name / नागरिकाचे नाव",
-      phone: "Phone / मोबाईल",
-      email: "Email / ईमेल",
-      category: "Category / तक्रार प्रकार",
-      urgency: "Urgency / तातडी",
-      taluka: "Taluka / तालुका",
-      selectTaluka: "Select Taluka... / तालुका निवडा...",
-      locality: "Full Address / पूर्ण पत्ता",
+        "कृपया नेमकी नागरी समस्या चॅट किंवा सारांशामध्ये थोडक्यात स्पष्ट करा.",
+      citizenName: "नागरिकाचे नाव",
+      phone: "मोबाईल नंबर (SMS अपडेटसाठी)",
+      email: "ईमेल पत्ता (ईमेल पुष्टीसाठी)",
+      category: "तक्रार प्रकार",
+      urgency: "तातडी",
+      taluka: "तालुका",
+      selectTaluka: "तालुका निवडा...",
+      locality: "पूर्ण पत्ता / रस्ता / कॉलनी / प्रभाग",
       localityLocal: "मराठी पत्ता",
-      localityPlaceholder: "e.g., Gali No. 3, Vazirabad, Ward 4",
-      landmark: "Nearest Landmark / जवळची खूण",
+      localityPlaceholder: "उदा. गल्ली क्र. ३, वजिराबाद, प्रभाग ४",
+      landmark: "जवळची खूण (Landmark)",
       landmarkLocal: "मराठी खूण",
-      landmarkPlaceholder: "e.g., Near Shivaji Chowk / Opp. ZP School",
-      summary: "Summary / तक्रारीचा सारांश",
+      landmarkPlaceholder: "उदा. शिवाजी चौकाजवळ / झेड.पी. शाळेसमोर",
+      summary: "तक्रारीचा मसुदा (सिस्टमसाठी इंग्रजीत)",
       summaryLocal: "मराठी सारांश",
       urgencyLabels: {
-        CRITICAL: "CRITICAL / अतितातडीचे",
-        HIGH: "HIGH / उच्च",
-        MEDIUM: "MEDIUM / मध्यम",
-        LOW: "LOW / सामान्य",
+        CRITICAL: "अतितातडीचे (CRITICAL)",
+        HIGH: "उच्च (HIGH)",
+        MEDIUM: "मध्यम (MEDIUM)",
+        LOW: "सामान्य (LOW)",
       },
-      photoTitle: "Real Photo Verification / छायाचित्र पडताळणी (फोटो)",
-      photoVerified: "ADVISORY MATCH / जुळणारा फोटो",
-      photoRecommended: "RECOMMENDED / शिफारस",
-      photoOptional: "OPTIONAL / ऐच्छिक",
-      reverify: "Re-verify / पुन्हा तपासा",
-      uploadPhoto: "Upload Real Photo / खरा फोटो अपलोड करा",
-      replacePhoto: "Replace Photo / फोटो बदला",
-      photoHintPrefix: "Recommended visual evidence / शिफारस केलेला पुरावा:",
+      photoTitle: "फोटो पडताळणी",
+      photoVerified: "फोटो जुळतो",
+      photoRecommended: "शिफारस केलेले",
+      photoOptional: "ऐच्छिक",
+      reverify: "पुन्हा तपासा",
+      uploadPhoto: "खरा फोटो अपलोड करा",
+      replacePhoto: "फोटो बदला",
+      photoHintPrefix: "शिफारस केलेला फोटो पुरावा:",
       photoAdvisoryNote:
-        "Photo check is advisory only — complaints are never rejected and unverified photos go to Human Review. / फोटो तपासणी केवळ मार्गदर्शनासाठी आहे — तक्रार कधीही नाकारली जात नाही.",
-      photoChecking: "Checking photo authenticity and issue match... / फोटो तपासला जात आहे...",
-      photoMatchLabel: "AI Recommendation: Photo Matches / AI मत: फोटो समस्येशी जुळतो",
+        "फोटो तपासणी केवळ मार्गदर्शनासाठी आहे — फोटो नसल्यासही तक्रार कधीही नाकारली जात नाही.",
+      photoChecking: "फोटो तपासला जात आहे...",
+      photoMatchLabel: "AI मत: फोटो समस्येशी जुळतो",
       photoMismatchLabel:
-        "AI Recommendation: Uncertain / Mismatch (Human Review) / AI मत: अनिश्चित (मानवी पुनरावलोकन)",
-      cancel: "Cancel / रद्द करा",
-      submit: "Confirm & Submit Grievance / तक्रार निश्चित करून सबमिट करा",
-      submitting: "Submitting grievance... / तक्रार पाठवली जात आहे...",
+        "AI मत: अनिश्चित (अधिकारी पुनरावलोकनासाठी पाठवले जाईल)",
+      cancel: "रद्द करा",
+      submit: "तक्रार निश्चित करून सबमिट करा",
+      submitting: "तक्रार पाठवली जात आहे...",
     };
   }
 
   if (key === "hi") {
     return {
       key: "hi",
-      badge: "Citizen Pre-Submission Confirmation / शिकायत दर्ज करने से पहले पुष्टि",
-      title: "Review & Edit Details Before Creating Ticket / टिकट बनाने से पहले विवरण जांचें",
+      badge: "शिकायत दर्ज करने से पहले पुष्टि",
+      title: "टिकट बनाने से पहले विवरण जांचें और संपादित करें",
       subtitle:
-        "Edit any field below or speak in chat to update automatically. / नीचे कोई भी विवरण बदलें या चैट में बोलकर जोड़ें।",
-      langTag: "Lang / भाषा",
-      confTag: "Confidence / सटीकता",
-      sensitiveTitle:
-        "Sensitive / Identity-Protected Category Detected / संवेदनशील व गोपनीय श्रेणी:",
+        "नीचे कोई भी विवरण बदलें या चैट में बोलकर जोड़ें।",
+      langTag: "भाषा",
+      confTag: "सटीकता",
+      locked: "स्वतः निर्धारित",
+      gpsOn: "GPS चालू करें",
+      gpsOff: "GPS बंद करें",
+      gpsRefresh: "GPS रीफ़्रेश करें",
+      gpsLocating: "खोज रहा है...",
+      additionalDetails: "अतिरिक्त विवरण",
+      additionalDetailsHint: "अभी भरें या बाद में इसी शिकायत पर अपडेट करें",
+      sensitiveTitle: "संवेदनशील व गोपनीय श्रेणी:",
       sensitiveBody:
-        "Your name and contact will be masked in the officer queue, and auto-closure is blocked. / आपका नाम और संपर्क अधिकारी सूची में गोपनीय रखा जाएगा और शिकायत स्वतः बंद नहीं होगी।",
-      missingTitle:
-        "Details Still Missing (Speak via Mic or Enter Below) / शेष विवरण (माइक से बोलें या नीचे भरें):",
-      missingTaluka:
-        "Which taluka in Nanded district is affected? / नांदेड़ जिले का कौन सा तालुका प्रभावित है?",
+        "आपका नाम और संपर्क अधिकारी सूची में गोपनीय रखा जाएगा और शिकायत मानवीय समीक्षा के लिए भेजी जाएगी।",
+      missingTitle: "शेष विवरण (माइक से बोलें या नीचे भरें):",
+      missingTaluka: "नांदेड़ जिले का कौन सा तालुका प्रभावित है?",
       missingLocation:
-        "Please enter the full address (street, colony, ward). / कृपया शिकायत का पूरा पता (गली/सड़क/कॉलोनी/वार्ड) दर्ज करें।",
+        "कृपया शिकायत का पूरा पता (गली/सड़क/कॉलोनी/वार्ड) दर्ज करें।",
       missingLandmark:
-        "Please enter the nearest landmark (chowk, school, temple). / कृपया पास का प्रमुख लैंडमार्क (चौक, स्कूल, मंदिर) दर्ज करें।",
+        "कृपया पास का प्रमुख लैंडमार्क (चौक, स्कूल, मंदिर) दर्ज करें।",
       missingCategory:
         "शिकायत किस बारे में है, इसे चैट या सारांश में थोड़ा और स्पष्ट करें।",
-      citizenName: "Citizen Name / नागरिक का नाम",
-      phone: "Phone / मोबाइल",
-      email: "Email / ईमेल",
-      category: "Category / शिकायत श्रेणी",
-      urgency: "Urgency / तात्कालिकता",
-      taluka: "Taluka / तालुका",
-      selectTaluka: "Select Taluka... / तालुका चुनें...",
-      locality: "Full Address / पूरा पता",
+      citizenName: "नागरिक का नाम",
+      phone: "मोबाइल नंबर (SMS अपडेट के लिए)",
+      email: "ईमेल पता (ईमेल पुष्टि के लिए)",
+      category: "शिकायत श्रेणी",
+      urgency: "तात्कालिकता",
+      taluka: "तालुका",
+      selectTaluka: "तालुका चुनें...",
+      locality: "पूरा पता / गली / कॉलोनी / वार्ड",
       localityLocal: "हिंदी पता",
-      localityPlaceholder: "e.g., Gali No. 3, Vazirabad, Ward 4",
-      landmark: "Nearest Landmark / पास का लैंडमार्क",
+      localityPlaceholder: "उदा. गली नं. 3, वज़ीराबाद, वार्ड 4",
+      landmark: "नज़दीकी लैंडमार्क",
       landmarkLocal: "हिंदी लैंडमार्क",
-      landmarkPlaceholder: "e.g., Near Shivaji Chowk / Opp. ZP School",
-      summary: "Summary / शिकायत का सारांश",
+      landmarkPlaceholder: "उदा. शिवाजी चौक के पास / ज़ेड.पी. स्कूल के सामने",
+      summary: "शिकायत सारांश (सिस्टम रूटिंग हेतु अंग्रेज़ी में)",
       summaryLocal: "हिंदी सारांश",
       urgencyLabels: {
-        CRITICAL: "CRITICAL / अति-गंभीर",
-        HIGH: "HIGH / उच्च",
-        MEDIUM: "MEDIUM / मध्यम",
-        LOW: "LOW / सामान्य",
+        CRITICAL: "अति-गंभीर (CRITICAL)",
+        HIGH: "उच्च (HIGH)",
+        MEDIUM: "मध्यम (MEDIUM)",
+        LOW: "सामान्य (LOW)",
       },
-      photoTitle: "Real Photo Verification / फोटो सत्यापन",
-      photoVerified: "ADVISORY MATCH / फोटो मेल खाता है",
-      photoRecommended: "RECOMMENDED / अनुशंसित",
-      photoOptional: "OPTIONAL / वैकल्पिक",
-      reverify: "Re-verify / पुनः जांचें",
-      uploadPhoto: "Upload Real Photo / असली फोटो अपलोड करें",
-      replacePhoto: "Replace Photo / फोटो बदलें",
-      photoHintPrefix: "Recommended visual evidence / अनुशंसित फोटो प्रमाण:",
+      photoTitle: "फोटो सत्यापन",
+      photoVerified: "फोटो मेल खाता है",
+      photoRecommended: "अनुशंसित",
+      photoOptional: "वैकल्पिक",
+      reverify: "पुनः जांचें",
+      uploadPhoto: "असली फोटो अपलोड करें",
+      replacePhoto: "फोटो बदलें",
+      photoHintPrefix: "अनुशंसित फोटो प्रमाण:",
       photoAdvisoryNote:
-        "Photo check is advisory only — complaints are never rejected and unverified photos go to Human Review. / फोटो जांच केवल सुझाव के लिए है — शिकायत कभी अस्वीकार नहीं होती।",
-      photoChecking: "Checking photo authenticity and issue match... / फोटो की जांच हो रही है...",
-      photoMatchLabel: "AI Recommendation: Photo Matches / AI सुझाव: फोटो मेल खाता है",
+        "फोटो जांच केवल सुझाव के लिए है — फोटो न होने पर भी शिकायत कभी अस्वीकार नहीं होती।",
+      photoChecking: "फोटो की जांच हो रही है...",
+      photoMatchLabel: "AI सुझाव: फोटो मेल खाता है",
       photoMismatchLabel:
-        "AI Recommendation: Uncertain / Mismatch (Human Review) / AI सुझाव: अनिश्चित (अधिकारी समीक्षा)",
-      cancel: "Cancel / रद्द करें",
-      submit: "Confirm & Submit Grievance / शिकायत पुष्टि कर सबमिट करें",
-      submitting: "Submitting grievance... / शिकायत भेजी जा रही है...",
+        "AI सुझाव: अनिश्चित (अधिकारी समीक्षा के लिए भेजा जाएगा)",
+      cancel: "रद्द करें",
+      submit: "शिकायत पुष्टि कर सबमिट करें",
+      submitting: "शिकायत भेजी जा रही है...",
     };
   }
 
@@ -492,6 +518,13 @@ function getConfirmationLocale(langCode) {
       "Edit any field below yourself, or speak / type missing details in chat and I will add them here automatically.",
     langTag: "Lang",
     confTag: "Confidence",
+    locked: "Locked",
+    gpsOn: "Turn On GPS",
+    gpsOff: "Turn Off GPS",
+    gpsRefresh: "Refresh GPS",
+    gpsLocating: "Locating...",
+    additionalDetails: "Additional Details",
+    additionalDetailsHint: "Fill now or update later on your complaint",
     sensitiveTitle: "Sensitive / Identity-Protected Category Detected:",
     sensitiveBody:
       "Your name and contact will be masked in the officer queue, and this complaint requires human officer review.",
@@ -573,7 +606,19 @@ export default function CitizenPortal({
       ? initialSaved.inputText
       : ""
   );
-  const [speechLang, setSpeechLang] = useState(() => initialSaved?.speechLang || "mr-IN");
+  const [speechLangManual, setSpeechLangManual] = useState(() =>
+    Boolean(initialSaved?.speechLangManual)
+  );
+  const [speechLang, setSpeechLang] = useState(() =>
+    initialSaved?.speechLangManual && initialSaved?.speechLang
+      ? initialSaved.speechLang
+      : "auto"
+  );
+  const [detectedLang, setDetectedLang] = useState(() =>
+    normalizeShortLang(
+      initialSaved?.detectedLang || initialSaved?.draft?.language
+    )
+  );
   const [listening, setListening] = useState(false);
   const [voiceReplyEnabled, setVoiceReplyEnabled] = useState(() =>
     typeof initialSaved?.voiceReplyEnabled === "boolean"
@@ -1118,6 +1163,8 @@ export default function CitizenPortal({
       draftAttachments,
       draftImage: persistableImg,
       speechLang,
+      speechLangManual,
+      detectedLang,
       voiceReplyEnabled,
     };
     latestSessionSnapshotRef.current = nextSnapshot;
@@ -1143,6 +1190,8 @@ export default function CitizenPortal({
     draftAttachments,
     draftImage,
     speechLang,
+    speechLangManual,
+    detectedLang,
     voiceReplyEnabled,
   ]);
 
@@ -1380,6 +1429,9 @@ export default function CitizenPortal({
     setDraftAttachments([]);
     setDraftImage(null);
     setPendingIntakeTurn(null);
+    if (!speechLangManual) {
+      setDetectedLang(null);
+    }
     setError("");
     persistCitizenSession(sessionStorageKey, {
       explicitNewChat: true,
@@ -1387,6 +1439,8 @@ export default function CitizenPortal({
       pendingTicketChatTurn,
       offlineSimulated,
       speechLang,
+      speechLangManual,
+      detectedLang: speechLangManual ? detectedLang : null,
       voiceReplyEnabled,
     });
   };
@@ -1673,7 +1727,15 @@ export default function CitizenPortal({
     }
 
     const recognition = new SpeechRecognition();
-    recognition.lang = speechLang;
+    const resolvedRecognitionLang =
+      speechLang && speechLang !== "auto"
+        ? speechLang
+        : detectedLang === "mr"
+          ? "mr-IN"
+          : detectedLang === "hi"
+            ? "hi-IN"
+            : "en-IN";
+    recognition.lang = resolvedRecognitionLang;
     recognition.interimResults = false;
     recognition.maxAlternatives = 1;
 
@@ -1751,6 +1813,8 @@ export default function CitizenPortal({
           return;
         }
         const extracted = res.draft;
+        const resolvedLang = normalizeShortLang(extracted?.language) || "en";
+        setDetectedLang(resolvedLang);
         const isComplaint =
           res.requires_citizen_confirmation !== false &&
           extracted?.is_complaint !== false;
@@ -1851,18 +1915,18 @@ export default function CitizenPortal({
 
         const localizedIntro =
           extracted.assistant_reply ||
-          (extracted.language === "mr"
-            ? `तक्रार मसुदा तयार आहे (${extracted.category_id}: ${extracted.category}). कृपया खालील तपशील तपासून 'Confirm & Submit Grievance' वर क्लिक करा.`
-            : extracted.language === "hi"
-              ? `शिकायत ड्राफ्ट तैयार है (${extracted.category_id}: ${extracted.category})। कृपया नीचे विवरण जांचकर 'Confirm & Submit Grievance' दबाएं।`
-              : `I analyzed your grievance (${extracted.language.toUpperCase()} • ${extracted.category_id}: ${extracted.category}, confidence ${(extracted.confidence * 100).toFixed(0)}%). Please review and confirm the structured card below before I create a ticket.`);
+          (resolvedLang === "mr"
+            ? `तुमच्या तक्रारीचा मसुदा तयार आहे (${extracted.category_id}: ${extracted.category}). कृपया खालील तपशील तपासून सबमिट करा.`
+            : resolvedLang === "hi"
+              ? `आपकी शिकायत का ड्राफ्ट तैयार है (${extracted.category_id}: ${extracted.category})। कृपया नीचे विवरण जांचकर सबमिट करें।`
+              : `I analyzed your grievance (${extracted.category_id}: ${extracted.category}, confidence ${(extracted.confidence * 100).toFixed(0)}%). Please review and confirm the structured card below before I create a ticket.`);
 
         setMessages((prev) => [
           ...prev,
           {
             role: "assistant",
             text: localizedIntro,
-            language: extracted.language || "en",
+            language: resolvedLang,
             audioBase64: res.reply_audio_base64 || null,
             audioMimeType: res.reply_audio_mime_type || "audio/mpeg",
           },
@@ -1870,7 +1934,7 @@ export default function CitizenPortal({
         if (turnRecord.wantVoice) {
           speakAssistantText(
             localizedIntro,
-            extracted.language || "en",
+            resolvedLang,
             res.reply_audio_base64,
             res.reply_audio_mime_type,
             turnRecord.userMsgIdx + 1
@@ -2063,6 +2127,10 @@ export default function CitizenPortal({
         conversation_history: historyForTurn,
         current_draft: currentDraftPayload,
         device_location: deviceLocationPayload,
+        language_hint:
+          speechLang && speechLang !== "auto"
+            ? speechLang.split("-")[0]
+            : "auto",
       },
     };
 
@@ -2107,7 +2175,8 @@ export default function CitizenPortal({
 
         const serverMessages = Array.isArray(res?.messages) ? res.messages : null;
         const replyText = res?.assistant_reply || "Follow-up recorded on your complaint.";
-        const replyLang = res?.language || "en";
+        const replyLang = normalizeShortLang(res?.language) || "en";
+        setDetectedLang(replyLang);
 
         setTicketChats((prev) => {
           const existing = Array.isArray(prev[tid]) ? prev[tid] : [];
@@ -2265,7 +2334,10 @@ export default function CitizenPortal({
           cleanText === "🎤 Voice follow-up" || audioOnlyVoiceTurn
             ? ""
             : effectiveText,
-        language: speechLang.split("-")[0] || ticket.language || "en",
+        language:
+          speechLang && speechLang !== "auto"
+            ? speechLang.split("-")[0]
+            : "auto",
         audio_base64: audioAttachment?.base64 || null,
         audio_mime_type: audioAttachment?.type || null,
         image_base64: imageAttachment?.base64 || null,
@@ -2586,6 +2658,8 @@ export default function CitizenPortal({
       pendingTicketChatTurn,
       offlineSimulated,
       speechLang,
+      speechLangManual,
+      detectedLang: normalizeShortLang(res?.ticket?.language) || detectedLang,
       voiceReplyEnabled,
     });
     const confirmLang = res.ticket?.language || "en";
@@ -3043,12 +3117,23 @@ export default function CitizenPortal({
           <select
             aria-label="Speech language"
             value={speechLang}
-            onChange={(e) => setSpeechLang(e.target.value)}
+            onChange={(e) => {
+              const nextVal = e.target.value;
+              setSpeechLang(nextVal);
+              setSpeechLangManual(nextVal !== "auto");
+              if (nextVal !== "auto") {
+                setDetectedLang(normalizeShortLang(nextVal));
+              }
+            }}
             className="h-9 rounded-full border border-[#dfe3dc] bg-[#f7f6f1] px-2.5 font-mono text-[11px] text-[#0d2429] focus:outline-none focus:border-[#28645b]"
           >
             {SPEECH_LANGS.map((l) => (
               <option key={l.code} value={l.code} className="bg-[#f7f6f1] text-[#0d2429]">
-                {l.label}
+                {l.code === "auto"
+                  ? detectedLang
+                    ? `Auto • ${formatDetectedLangLabel(detectedLang)}`
+                    : l.label
+                  : l.label}
               </option>
             ))}
           </select>
@@ -3090,7 +3175,9 @@ export default function CitizenPortal({
             title={
               listening
                 ? "Cancel recording (discard voice)"
-                : `Record voice message (${speechLang})`
+                : speechLang === "auto"
+                  ? `Record voice message (Auto-detect: ${formatDetectedLangLabel(detectedLang)})`
+                  : `Record voice message (${speechLang})`
             }
             aria-label={listening ? "Cancel voice recording" : "Start voice recording"}
             className={
@@ -3964,10 +4051,10 @@ export default function CitizenPortal({
                                 </label>
                                 <span
                                   className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-full bg-[#edf0e9] border border-[#dfe3dc] font-mono text-[9.5px] text-[#28645b] shrink-0"
-                                  title="Assigned automatically for your complaint"
+                                  title={t.locked}
                                 >
                                   <Lock className="w-2.5 h-2.5" />
-                                  <span>Locked</span>
+                                  <span>{t.locked}</span>
                                 </span>
                               </div>
                               <div
@@ -3998,10 +4085,10 @@ export default function CitizenPortal({
                                 </label>
                                 <span
                                   className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-full bg-[#edf0e9] border border-[#dfe3dc] font-mono text-[9.5px] text-[#28645b] shrink-0"
-                                  title="Set automatically based on grievance severity"
+                                  title={t.locked}
                                 >
                                   <Lock className="w-2.5 h-2.5" />
-                                  <span>Locked</span>
+                                  <span>{t.locked}</span>
                                 </span>
                               </div>
                               <div
@@ -4064,7 +4151,7 @@ export default function CitizenPortal({
                                   className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full border border-[#dfe3dc] bg-[#f7f6f1] hover:border-[#28645b] text-[10px] font-mono text-[#0d2429]"
                                 >
                                   <LocateFixed className="w-2.5 h-2.5 text-[#28645b]" />
-                                  <span>{deviceLocation.status === "locating" ? "Locating..." : "Refresh GPS"}</span>
+                                  <span>{deviceLocation.status === "locating" ? t.gpsLocating : t.gpsRefresh}</span>
                                 </button>
                               )}
                               <button
@@ -4077,7 +4164,7 @@ export default function CitizenPortal({
                                 }`}
                               >
                                 <LocateFixed className="w-2.5 h-2.5" />
-                                <span>{gpsAutoEnabled ? "Turn Off GPS" : "Turn On GPS"}</span>
+                                <span>{gpsAutoEnabled ? t.gpsOff : t.gpsOn}</span>
                               </button>
                             </div>
                           </div>
@@ -4177,10 +4264,10 @@ export default function CitizenPortal({
                                 <div className="p-2.5 rounded-xl bg-[#f7f6f1] border border-[#dfe3dc] space-y-1.5">
                                   <div className="flex flex-wrap items-center justify-between gap-2">
                                     <span className="font-mono text-[10px] font-semibold uppercase tracking-wider text-[#28645b]">
-                                      Additional Details
+                                      {t.additionalDetails}
                                     </span>
                                     <span className="font-mono text-[10px] text-[#647478]">
-                                      Fill now or update later on your complaint
+                                      {t.additionalDetailsHint}
                                     </span>
                                   </div>
                                   <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 items-end">

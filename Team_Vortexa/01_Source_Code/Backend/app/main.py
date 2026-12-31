@@ -201,6 +201,7 @@ class IntakeDraftRequest(BaseModel):
     conversation_history: list[ChatTurn] = Field(default_factory=list)
     current_draft: dict[str, Any] | None = None
     device_location: DeviceLocationInput | None = None
+    language_hint: str | None = None
 
 
 class TTSRequest(BaseModel):
@@ -1418,6 +1419,7 @@ def create_intake_draft(
         image_mime_type=payload.image_mime_type,
         current_draft=payload.current_draft,
         device_location=payload.device_location.model_dump() if payload.device_location else None,
+        language_hint=payload.language_hint,
     )
     draft = intake_result["draft"]
     reply_text = _default_assistant_reply(draft)
@@ -3647,10 +3649,16 @@ def post_ticket_chat_message(
         "resolution_text": serialized.get("resolution_text"),
     }
 
+    pref_lang_clean = (payload.language or "").strip().lower()
+    if pref_lang_clean in {"", "auto", "detect"}:
+        pref_lang_clean = (grievance.language or "en")[:2]
+    else:
+        pref_lang_clean = pref_lang_clean.split("-")[0][:2]
+
     reply_res = reply_to_ticket_followup(
         ticket_context=ticket_context,
         message=payload.message,
-        preferred_lang=(payload.language or grievance.language or "en")[:2],
+        preferred_lang=pref_lang_clean,
         audio_base64=payload.audio_base64,
         audio_mime_type=payload.audio_mime_type,
         history=payload.history,
