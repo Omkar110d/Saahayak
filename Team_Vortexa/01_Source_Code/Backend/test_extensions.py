@@ -1999,6 +1999,70 @@ def run_all_extension_tests() -> None:
         ]
         assert all(s["status"] == "completed" for s in prog_body["stages"]), prog_body
 
+        # Verify Devanagari STT priority + Minglish repair fallback + Food Poisoning -> Public Health Department (C012/D004)
+        orig_groq_keys2 = intake_mod.get_groq_api_keys
+        orig_gemini_keys2 = intake_mod.get_gemini_api_keys
+        orig_gem_stt = intake_mod._transcribe_with_gemini_lightweight
+        orig_groq_stt = intake_mod._transcribe_with_groq_whisper
+        orig_repair = intake_mod._repair_minglish_to_devanagari
+        try:
+            intake_mod.get_groq_api_keys = lambda: ["mock-groq"]
+            intake_mod.get_gemini_api_keys = lambda purpose="chat": ["mock-gem"]
+            # Gemini audio STT runs BEFORE Whisper so Marathi speech stays Devanagari
+            intake_mod._transcribe_with_gemini_lightweight = lambda *_a, **_kw: (
+                "एसजीजीएस कॉलेजच्या कॅन्टीनमध्ये फूड पॉयझनिंगची लक्षणे दिसली आहेत",
+                "gemini-3.5-flash-lite-stt",
+            )
+            intake_mod._transcribe_with_groq_whisper = lambda *_a, **_kw: (
+                "S.J.S. College cha Cantonese dislibe ahe",
+                "groq-whisper-large-v3-turbo",
+                "en",
+            )
+            tr_txt, tr_mod, tr_lang = intake_mod.transcribe_audio_with_lang(
+                base64.b64encode(b"RIFF....WAVEfmt ").decode("ascii"),
+                "audio/webm",
+                language_hint="auto",
+            )
+            assert tr_mod == "gemini-3.5-flash-lite-stt" and tr_lang == "mr", (tr_txt, tr_mod, tr_lang)
+            assert "फूड पॉयझनिंग" in (tr_txt or ""), tr_txt
+
+            # If Gemini fails and Whisper emits Minglish, _repair_minglish_to_devanagari fixes it to Devanagari
+            intake_mod._transcribe_with_gemini_lightweight = lambda *_a, **_kw: (None, None)
+            intake_mod._repair_minglish_to_devanagari = lambda txt, lang: (
+                "एसजीजीएस कॉलेजच्या कॅन्टीनमध्ये फूड पॉयझनिंगची तक्रार करायची आहे"
+            )
+            tr_rep, tr_rep_mod, tr_rep_lang = intake_mod.transcribe_audio_with_lang(
+                base64.b64encode(b"RIFF....WAVEfmt ").decode("ascii"),
+                "audio/webm",
+                language_hint="auto",
+            )
+            assert tr_rep_lang == "mr" and "एसजीजीएस" in (tr_rep or ""), (tr_rep, tr_rep_mod, tr_rep_lang)
+
+            # Offline classification: Food poisoning (EN / MR / HI) -> C012 Public Health Department (D004), NEVER Water Supply (D002)
+            intake_mod.get_groq_api_keys = lambda: []
+            intake_mod.get_gemini_api_keys = lambda purpose="chat": []
+            for fp_text, expected_lang in (
+                ("Students got food poisoning after eating at SGGS college canteen in Vishnupuri", "en"),
+                ("एसजीजीएस कॉलेजच्या कॅन्टीनमध्ये फूड पॉयझनिंगची लक्षणे दिसली आहेत, तात्काळ कारवाई करा", "mr"),
+                ("कॉलेज कैंटीन में खराब खाना खाने से फूड पॉइजनिंग हो गई है", "hi"),
+            ):
+                fp_res = client.post(
+                    "/api/intake/draft",
+                    json={"raw_input": fp_text, "language_hint": "auto"},
+                )
+                assert fp_res.status_code == 200, fp_res.text
+                fp_draft = fp_res.json()["draft"]
+                assert fp_draft["language"] == expected_lang, fp_draft
+                assert fp_draft["category_id"] == "C012", fp_draft
+                assert fp_draft["responsible_department_id"] == "D004", fp_draft
+                assert fp_draft["responsible_department"] == "Public Health Department", fp_draft
+        finally:
+            intake_mod.get_groq_api_keys = orig_groq_keys2
+            intake_mod.get_gemini_api_keys = orig_gemini_keys2
+            intake_mod._transcribe_with_gemini_lightweight = orig_gem_stt
+            intake_mod._transcribe_with_groq_whisper = orig_groq_stt
+            intake_mod._repair_minglish_to_devanagari = orig_repair
+
         print("[PASS] Department Officer Scoping + Address/Landmark Intake + AI vs Real Photo Forensics + Per-Ticket Chat")
         print("\nALL 7 HACKFUSION EXTENSIONS + DEPARTMENT SCOPING VERIFIED SUCCESSFULLY!")
 
