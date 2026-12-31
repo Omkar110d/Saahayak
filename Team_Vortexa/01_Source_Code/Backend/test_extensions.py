@@ -1956,6 +1956,49 @@ def run_all_extension_tests() -> None:
             intake_mod.get_gemini_api_keys = orig_gemini_keys
             intake_mod.transcribe_audio_with_lang = orig_stt_lang
 
+        # Verify live submission pipeline progress tracking (in-flight stages + completed /progress endpoint)
+        mid_tid = "GRV-LIVE-PROGRESS-CHECK"
+        graph_mod.init_pipeline_progress(mid_tid, has_image=False)
+        graph_mod.mark_pipeline_stage(mid_tid, "rag_retrieval", status="completed", detail="2 matches", duration_ms=14.5)
+        with SessionLocal() as db:
+            mid_prog = graph_mod.get_pipeline_progress(db, mid_tid)
+        assert mid_prog["done"] is False and mid_prog["completed_count"] == 3, mid_prog
+
+        async_submit = client.post(
+            "/api/grievances/confirm",
+            json={
+                "citizen_name": "Kiran Patil",
+                "citizen_email": "kiran.progress@example.com",
+                "raw_input": "Broken water pipe near Vazirabad bus stop in Nanded",
+                "language": "en",
+                "category_id": "C003",
+                "description": "Broken water pipeline near Vazirabad bus stop",
+                "location": "Vazirabad Main Road (Landmark: Bus Stop)",
+                "taluka": "Nanded",
+                "urgency": "HIGH",
+                "sentiment": "CONCERNED",
+                "confidence": 0.90,
+                "async_pipeline": True,
+            },
+        )
+        assert async_submit.status_code == 200, async_submit.text
+        async_tid = async_submit.json()["ticket"]["ticket_id"]
+        assert async_submit.json()["background_processing"] is True
+        prog_res = client.get(f"/api/grievances/{async_tid}/progress")
+        assert prog_res.status_code == 200, prog_res.text
+        prog_body = prog_res.json()
+        assert prog_body["done"] is True and prog_body["completed_count"] == 7, prog_body
+        assert [s["key"] for s in prog_body["stages"]] == [
+            "intake_handoff",
+            "image_forensics",
+            "rag_retrieval",
+            "duplicate_clustering",
+            "policy_gate",
+            "predictive_sla",
+            "action_executor",
+        ]
+        assert all(s["status"] == "completed" for s in prog_body["stages"]), prog_body
+
         print("[PASS] Department Officer Scoping + Address/Landmark Intake + AI vs Real Photo Forensics + Per-Ticket Chat")
         print("\nALL 7 HACKFUSION EXTENSIONS + DEPARTMENT SCOPING VERIFIED SUCCESSFULLY!")
 

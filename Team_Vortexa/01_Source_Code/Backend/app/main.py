@@ -83,7 +83,13 @@ from app.database import (  # noqa: E402
     get_db,
     init_db,
 )
-from app.graph import run_grievance_pipeline, run_intake_agent  # noqa: E402
+from app.graph import (  # noqa: E402
+    get_pipeline_progress,
+    init_pipeline_progress,
+    mark_pipeline_stage,
+    run_grievance_pipeline,
+    run_intake_agent,
+)
 from app.policy_manager import (  # noqa: E402
     CLOSED_STATUSES,
     activate_policy_bundle,
@@ -1814,6 +1820,14 @@ def _run_background_submission_pipeline(
 
         payload = GrievanceConfirmRequest(**payload_dict)
         eff_now = get_effective_now(db)
+        if payload.image_base64:
+            mark_pipeline_stage(
+                ticket_id,
+                "image_forensics",
+                status="running",
+                detail="Running anti-spoofing & visual match verification...",
+            )
+        t_img0 = time.perf_counter()
         img_verification, image_advisory_note = _evaluate_submission_image(
             db=db,
             category_id=payload.category_id,
@@ -1821,6 +1835,17 @@ def _run_background_submission_pipeline(
             raw_input=payload.raw_input,
             image_base64=payload.image_base64,
             image_mime_type=payload.image_mime_type,
+        )
+        mark_pipeline_stage(
+            ticket_id,
+            "image_forensics",
+            status="completed",
+            detail=(
+                f"Photo check: {img_verification.get('detected_subject') or 'complete'}"
+                if img_verification
+                else "No photo uploaded (advisory skipped)"
+            ),
+            duration_ms=(time.perf_counter() - t_img0) * 1000.0,
         )
         result = run_grievance_pipeline(
             db=db,
@@ -1858,6 +1883,13 @@ def _run_background_submission_pipeline(
         db.commit()
     except Exception as exc:
         db.rollback()
+        mark_pipeline_stage(
+            ticket_id,
+            "action_executor",
+            status="completed",
+            done=True,
+            error=str(exc)[:180],
+        )
         try:
             g = db.query(Grievance).filter(Grievance.ticket_id == ticket_id).first()
             if g is not None:
@@ -1997,6 +2029,7 @@ def confirm_grievance(
             effective_urgency=effective_urgency,
             draft_advisory_note=draft_advisory_note,
         )
+        init_pipeline_progress(ticket_id, has_image=bool(payload.image_base64))
 
         cat_map = {cat_row.category_id: cat_row} if cat_row else {}
         dept_map = {dept_row.department_id: dept_row} if dept_row else {}
@@ -2235,6 +2268,18 @@ def _record_department_webhook_event(
         )
     )
     return dispatch_res
+
+
+@app.get("/api/grievances/{ticket_id}/progress")
+def get_grievance_submission_progress(
+    ticket_id: str,
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    """Return live execution progress across the 7 grievance submission & AI pipeline stages."""
+    grievance = db.query(Grievance).filter(Grievance.ticket_id == ticket_id).first()
+    if grievance is None:
+        raise HTTPException(status_code=404, detail=f"Ticket {ticket_id} not found")
+    return get_pipeline_progress(db, ticket_id)
 
 
 @app.post("/api/grievances/{ticket_id}/dispute")

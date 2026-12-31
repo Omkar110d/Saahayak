@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import threading
 import time
 import uuid
 from contextlib import contextmanager
@@ -42,6 +43,261 @@ from app.verification import register_photo_fingerprint
 from app.workflows import create_linked_tasks
 
 load_dotenv(BASE_DIR / ".env", override=False)
+
+_PIPELINE_STAGE_CATALOG: list[tuple[str, str]] = [
+    ("intake_handoff", "Register Ticket & Intake Hand-Off"),
+    ("image_forensics", "Photo Evidence & Anti-Spoofing Check"),
+    ("rag_retrieval", "Vector RAG Precedent Lookup"),
+    ("duplicate_clustering", "Duplicate & Geo Incident Clustering"),
+    ("policy_gate", "Policy Gate & Sensitivity Review"),
+    ("predictive_sla", "Predictive SLA Risk Forecast"),
+    ("action_executor", "Notifications & Work Queue Dispatch"),
+]
+_PIPELINE_PROGRESS_LOCK = threading.Lock()
+_PIPELINE_PROGRESS: dict[str, dict[str, Any]] = {}
+
+
+def _prune_pipeline_progress_locked() -> None:
+    if len(_PIPELINE_PROGRESS) <= 150:
+        return
+    ordered = sorted(
+        _PIPELINE_PROGRESS.items(),
+        key=lambda item: float(item[1].get("_updated_ts") or 0.0),
+    )
+    for old_tid, _ in ordered[: len(_PIPELINE_PROGRESS) - 100]:
+        _PIPELINE_PROGRESS.pop(old_tid, None)
+
+
+def init_pipeline_progress(ticket_id: str, *, has_image: bool = False) -> dict[str, Any]:
+    """Initialize live multi-agent submission progress state for a newly queued ticket."""
+    stages = []
+    for idx, (key, title) in enumerate(_PIPELINE_STAGE_CATALOG):
+        if key == "intake_handoff":
+            st = "completed"
+            detail = f"Ticket {ticket_id} saved"
+        elif key == "image_forensics":
+            st = "running" if has_image else "completed"
+            detail = (
+                "Checking uploaded photo against issue..."
+                if has_image
+                else "No photo uploaded (advisory skipped)"
+            )
+        elif idx == 2:
+            st = "running"
+            detail = "Searching Nanded precedent history..."
+        else:
+            st = "pending"
+            detail = ""
+        stages.append(
+            {
+                "key": key,
+                "title": title,
+                "status": st,
+                "detail": detail,
+                "duration_ms": 0.0 if st == "completed" else None,
+            }
+        )
+    entry = {
+        "ticket_id": ticket_id,
+        "done": False,
+        "error": None,
+        "current_step": "image_forensics" if has_image else "rag_retrieval",
+        "stages": stages,
+        "_updated_ts": time.time(),
+    }
+    with _PIPELINE_PROGRESS_LOCK:
+        _PIPELINE_PROGRESS[ticket_id] = entry
+        _prune_pipeline_progress_locked()
+    return entry
+
+
+def mark_pipeline_stage(
+    ticket_id: str,
+    step_key: str,
+    *,
+    status: str,
+    detail: str = "",
+    duration_ms: float | None = None,
+    done: bool | None = None,
+    error: str | None = None,
+    meta: dict[str, Any] | None = None,
+) -> None:
+    """Update one pipeline stage state in thread-safe memory as background execution advances."""
+    with _PIPELINE_PROGRESS_LOCK:
+        entry = _PIPELINE_PROGRESS.get(ticket_id)
+        if entry is None:
+            entry = {
+                "ticket_id": ticket_id,
+                "done": False,
+                "error": None,
+                "current_step": step_key,
+                "stages": [
+                    {
+                        "key": k,
+                        "title": title,
+                        "status": "pending",
+                        "detail": "",
+                        "duration_ms": None,
+                    }
+                    for k, title in _PIPELINE_STAGE_CATALOG
+                ],
+                "_updated_ts": time.time(),
+            }
+            _PIPELINE_PROGRESS[ticket_id] = entry
+
+        for st_obj in entry["stages"]:
+            if st_obj["key"] == step_key:
+                st_obj["status"] = status
+                if detail:
+                    st_obj["detail"] = detail
+                if duration_ms is not None:
+                    st_obj["duration_ms"] = round(float(duration_ms), 1)
+                break
+        if status == "running":
+            entry["current_step"] = step_key
+        elif status == "completed":
+            next_running = next(
+                (s["key"] for s in entry["stages"] if s["status"] == "running"),
+                None,
+            )
+            if not next_running:
+                next_pending = next(
+                    (s["key"] for s in entry["stages"] if s["status"] == "pending"),
+                    None,
+                )
+                entry["current_step"] = next_pending
+        if done is not None:
+            entry["done"] = bool(done)
+            if entry["done"]:
+                for st_obj in entry["stages"]:
+                    if st_obj["status"] in {"pending", "running"}:
+                        st_obj["status"] = "completed"
+                entry["current_step"] = None
+        if error:
+            entry["error"] = error
+        if meta:
+            for k, v in meta.items():
+                entry[k] = v
+        entry["_updated_ts"] = time.time()
+
+
+def get_pipeline_progress(db: Session, ticket_id: str) -> dict[str, Any]:
+    """Return live submission pipeline stages from active memory or committed AgentTrace spans."""
+    with _PIPELINE_PROGRESS_LOCK:
+        mem = _PIPELINE_PROGRESS.get(ticket_id)
+        mem_copy = json.loads(json.dumps(mem)) if mem is not None else None
+
+    if mem_copy is not None and not mem_copy.get("done"):
+        stages = mem_copy["stages"]
+        completed_count = sum(1 for s in stages if s["status"] == "completed")
+        return {
+            "ticket_id": ticket_id,
+            "done": False,
+            "error": mem_copy.get("error"),
+            "current_step": mem_copy.get("current_step"),
+            "completed_count": completed_count,
+            "total_count": len(stages),
+            "incident_id": mem_copy.get("incident_id"),
+            "status": mem_copy.get("status"),
+            "stages": stages,
+        }
+
+    if mem_copy is not None and mem_copy.get("done"):
+        stages = mem_copy["stages"]
+        return {
+            "ticket_id": ticket_id,
+            "done": True,
+            "error": mem_copy.get("error"),
+            "current_step": None,
+            "completed_count": len(stages),
+            "total_count": len(stages),
+            "incident_id": mem_copy.get("incident_id"),
+            "status": mem_copy.get("status"),
+            "stages": stages,
+        }
+
+    ticket = db.query(Grievance).filter(Grievance.ticket_id == ticket_id).first()
+    traces = (
+        db.query(AgentTrace)
+        .filter(AgentTrace.ticket_id == ticket_id)
+        .order_by(AgentTrace.id.asc())
+        .all()
+    )
+    by_step = {t.step_name: t for t in traces if t.step_name}
+    all_committed = "action_executor" in by_step or bool(ticket and ticket.incident_id)
+    stages_out: list[dict[str, Any]] = []
+    for key, title in _PIPELINE_STAGE_CATALOG:
+        tr = by_step.get(key)
+        if tr is not None:
+            detail = ""
+            try:
+                out_obj = json.loads(tr.output_json or "{}")
+            except Exception:
+                out_obj = {}
+            if key == "rag_retrieval":
+                detail = f"{int(out_obj.get('match_count') or 0)} similar case match(es)"
+            elif key == "duplicate_clustering" and out_obj.get("incident_id"):
+                detail = f"Cluster {out_obj.get('incident_id')}"
+            elif key == "policy_gate":
+                detail = str(out_obj.get("decision") or "")
+            elif key == "predictive_sla" and out_obj.get("sla_days") is not None:
+                detail = f"{out_obj.get('sla_days')}d SLA window"
+            elif key == "action_executor" and out_obj.get("status"):
+                detail = str(out_obj.get("status"))
+            stages_out.append(
+                {
+                    "key": key,
+                    "title": title,
+                    "status": "completed",
+                    "detail": detail,
+                    "duration_ms": tr.duration_ms,
+                }
+            )
+        elif key == "intake_handoff" and ticket is not None:
+            stages_out.append(
+                {
+                    "key": key,
+                    "title": title,
+                    "status": "completed",
+                    "detail": f"Ticket {ticket_id} registered",
+                    "duration_ms": 0.0,
+                }
+            )
+        elif key == "image_forensics" and ticket is not None and all_committed:
+            stages_out.append(
+                {
+                    "key": key,
+                    "title": title,
+                    "status": "completed",
+                    "detail": "Evidence check complete",
+                    "duration_ms": 0.0,
+                }
+            )
+        else:
+            stages_out.append(
+                {
+                    "key": key,
+                    "title": title,
+                    "status": "completed" if all_committed else "pending",
+                    "detail": "",
+                    "duration_ms": None,
+                }
+            )
+
+    completed_count = sum(1 for s in stages_out if s["status"] == "completed")
+    return {
+        "ticket_id": ticket_id,
+        "done": all_committed,
+        "error": None,
+        "current_step": None if all_committed else next(
+            (s["key"] for s in stages_out if s["status"] != "completed"), None
+        ),
+        "completed_count": completed_count,
+        "total_count": len(stages_out),
+        "incident_id": ticket.incident_id if ticket else None,
+        "status": ticket.status if ticket else None,
+        "stages": stages_out,
+    }
 
 
 def _langfuse_configured() -> bool:
@@ -849,6 +1105,7 @@ def run_grievance_pipeline(
     )
 
     # 0. Intake Agent -> Policy Agent Structured Hand-Off Span
+    mark_pipeline_stage(ticket_id, "intake_handoff", status="running", detail="Validating structured grievance payload...")
     with _timed_step() as t0:
         intake_handoff = _step_intake_handoff(
             ticket_id=ticket_id,
@@ -865,6 +1122,13 @@ def run_grievance_pipeline(
             security_flags=list(security_flags),
             image_advisory_note=image_advisory_note,
         )
+    mark_pipeline_stage(
+        ticket_id,
+        "intake_handoff",
+        status="completed",
+        detail=f"Ticket {ticket_id} hand-off prepared",
+        duration_ms=t0["ms"],
+    )
     buffered_spans.append((
         "intake_handoff",
         intake_agent.display_name,
@@ -876,6 +1140,12 @@ def run_grievance_pipeline(
     shared_embedding = encode_text(query_text) if query_text else None
 
     # 1. RAG Case Memory (Agent 03) + Prompt-Injection Sanitization BEFORE Evidence Synthesis
+    mark_pipeline_stage(
+        ticket_id,
+        "rag_retrieval",
+        status="running",
+        detail=f"Retrieving matching {category_id} precedents...",
+    )
     with _timed_step() as t1:
         rag_result = _step_rag_retrieval(
             query_text=query_text,
@@ -901,6 +1171,13 @@ def run_grievance_pipeline(
             fallback_cases=fallback_cases,
             query_language=language,
         )
+    mark_pipeline_stage(
+        ticket_id,
+        "rag_retrieval",
+        status="completed",
+        detail=f"{len(similar_cases)} similar precedent match(es) retrieved",
+        duration_ms=t1["ms"],
+    )
     buffered_spans.append((
         "rag_retrieval",
         case_memory_agent.display_name,
@@ -927,6 +1204,12 @@ def run_grievance_pipeline(
     ))
 
     # 2. Duplicate Clustering (Agent 04)
+    mark_pipeline_stage(
+        ticket_id,
+        "duplicate_clustering",
+        status="running",
+        detail=f"Checking semantic + geo proximity in {taluka or 'Nanded'}...",
+    )
     with _timed_step() as t2:
         cluster_info = _step_duplicate_clustering(
             db=db,
@@ -940,6 +1223,13 @@ def run_grievance_pipeline(
             exclude_ticket_id=ticket_id if existing_grievance is not None else None,
         )
         embedding_json_val = cluster_info.pop("_embedding_json", None)
+    mark_pipeline_stage(
+        ticket_id,
+        "duplicate_clustering",
+        status="completed",
+        detail=f"Linked {cluster_info.get('incident_id') or 'cluster'} ({cluster_info.get('ticket_count', 1)} ticket(s))",
+        duration_ms=t2["ms"],
+    )
     buffered_spans.append((
         "duplicate_clustering",
         duplicate_detector_agent.display_name,
@@ -963,6 +1253,12 @@ def run_grievance_pipeline(
         else None
     )
 
+    mark_pipeline_stage(
+        ticket_id,
+        "policy_gate",
+        status="running",
+        detail=f"Evaluating {eff_policy['version_id']} policy rules & sensitivity...",
+    )
     with _timed_step() as t3:
         policy_decision = _step_policy_gate(
             db=db,
@@ -1004,6 +1300,13 @@ def run_grievance_pipeline(
             image_advisory_note=image_advisory_note,
             security_flags=security_flags,
         )
+    mark_pipeline_stage(
+        ticket_id,
+        "policy_gate",
+        status="completed",
+        detail=f"{policy_decision.decision} • priority {urgency}",
+        duration_ms=t3["ms"] + t_dec["ms"],
+    )
     buffered_spans.append((
         "decision_outcome",
         policy_gate_agent.display_name,
@@ -1016,6 +1319,12 @@ def run_grievance_pipeline(
     is_auto_resolved = policy_decision.decision == "AUTO_RESOLVE" and policy_decision.allow_auto_close
     sla_days = int(eff_policy["sla_days"] or policy_decision.sla_days)
 
+    mark_pipeline_stage(
+        ticket_id,
+        "predictive_sla",
+        status="running",
+        detail=f"Forecasting p75 SLA risk ({sla_days}d window)...",
+    )
     with _timed_step() as t4:
         sla_prediction = _step_predictive_sla(
             db=db,
@@ -1026,6 +1335,13 @@ def run_grievance_pipeline(
             is_resolved=is_auto_resolved,
             department_id=eff_policy["department_id"],
         )
+    mark_pipeline_stage(
+        ticket_id,
+        "predictive_sla",
+        status="completed",
+        detail=f"{sla_days}d SLA • {int(round(float(sla_prediction.get('breach_risk_score') or 0) * 100))}% risk",
+        duration_ms=t4["ms"],
+    )
     buffered_spans.append((
         "predictive_sla",
         predictive_agent.display_name,
@@ -1104,6 +1420,16 @@ def run_grievance_pipeline(
         )
 
     # 5. Action Executor (Agent 06)
+    mark_pipeline_stage(
+        ticket_id,
+        "action_executor",
+        status="running",
+        detail=(
+            "Recording in-app confidential alert & department queue..."
+            if is_identity_protected
+            else "Assigning department owner & sending Email/SMS confirmations..."
+        ),
+    )
     with _timed_step() as t5:
         action_result = _step_execute_actions(
             db=db,
@@ -1139,6 +1465,22 @@ def run_grievance_pipeline(
         audit_actor="AI_SYSTEM",
     )
     db.commit()
+    mark_pipeline_stage(
+        ticket_id,
+        "action_executor",
+        status="completed",
+        detail=(
+            "In-app confidential alert recorded"
+            if is_identity_protected
+            else f"Dispatched ({action_result.get('status')})"
+        ),
+        duration_ms=t5["ms"],
+        done=True,
+        meta={
+            "incident_id": cluster_info.get("incident_id"),
+            "status": action_result.get("status"),
+        },
+    )
 
     _update_langfuse_span(
         output_data={

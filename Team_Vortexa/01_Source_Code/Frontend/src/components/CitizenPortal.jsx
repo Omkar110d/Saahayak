@@ -55,6 +55,74 @@ function formatDetectedLangLabel(code) {
   return "EN/HI/MR";
 }
 
+const PIPELINE_STAGE_LABELS = {
+  en: {
+    runningHeader: "Processing Complaint — Live Pipeline Steps",
+    doneHeader: "Submission & AI Processing Completed",
+    submittingTitle: "Submitting Complaint & Starting Pipeline...",
+    submittingStep1: "Saving grievance, contact & location details",
+    submittingStep2: "Initializing photo & security checks",
+    submittingStep3: "Queuing Vector RAG, duplicate clustering, SLA & Email/SMS",
+    stages: {
+      intake_handoff: "Register Ticket & Intake Hand-Off",
+      image_forensics: "Photo Evidence & Anti-Spoofing Check",
+      rag_retrieval: "Vector RAG Precedent Lookup",
+      duplicate_clustering: "Duplicate & Geo Incident Clustering",
+      policy_gate: "Policy Gate & Sensitivity Review",
+      predictive_sla: "Predictive SLA Risk Forecast",
+      action_executor: "Email/SMS Notifications & Work Queue Dispatch",
+    },
+    statusRunning: "In Progress",
+    statusPending: "Queued",
+    statusDone: "Done",
+  },
+  hi: {
+    runningHeader: "शिकायत प्रक्रिया जारी है — लाइव चरण",
+    doneHeader: "शिकायत सबमिट और AI जांच प्रक्रिया पूर्ण",
+    submittingTitle: "शिकायत दर्ज कर प्रक्रिया शुरू की जा रही है...",
+    submittingStep1: "शिकायत, संपर्क व स्थान विवरण सहेजा जा रहा है",
+    submittingStep2: "फोटो और सुरक्षा जांच प्रारंभ की जा रही है",
+    submittingStep3: "RAG मिलान, क्लस्टरिंग, SLA और Email/SMS शुरू हो रहा है",
+    stages: {
+      intake_handoff: "टिकट पंजीकरण और विवरण जांच",
+      image_forensics: "फोटो प्रमाण व सत्यापन जांच",
+      rag_retrieval: "पिछले समान मामलों की RAG खोज",
+      duplicate_clustering: "डुप्लिकेट और क्षेत्र क्लस्टरिंग",
+      policy_gate: "पॉलिसी गेट व गोपनीयता समीक्षा",
+      predictive_sla: "SLA समय-सीमा व जोखिम अनुमान",
+      action_executor: "Email/SMS सूचना व विभाग आवंटन",
+    },
+    statusRunning: "जारी है",
+    statusPending: "प्रतीक्षारत",
+    statusDone: "पूर्ण",
+  },
+  mr: {
+    runningHeader: "तक्रार प्रक्रिया सुरू आहे — थेट टप्पे",
+    doneHeader: "तक्रार नोंदणी आणि AI तपासणी प्रक्रिया पूर्ण",
+    submittingTitle: "तक्रार नोंदवून प्रक्रिया सुरू केली जात आहे...",
+    submittingStep1: "तक्रार, संपर्क आणि पत्ता तपशील जतन केला जात आहे",
+    submittingStep2: "फोटो आणि सुरक्षा तपासणी सुरू होत आहे",
+    submittingStep3: "RAG शोध, क्लस्टरिंग, SLA आणि Email/SMS सुरू होत आहे",
+    stages: {
+      intake_handoff: "तक्रार नोंदणी आणि प्राथमिक तपासणी",
+      image_forensics: "फोटो पुरावा व पडताळणी तपासणी",
+      rag_retrieval: "मागील समान तक्रारींचा RAG शोध",
+      duplicate_clustering: "डुप्लिकेट व परिसर गट तपासणी",
+      policy_gate: "पॉलिसी गेट व गोपनीयता पडताळणी",
+      predictive_sla: "SLA कालमर्यादा व जोखीम अंदाज",
+      action_executor: "Email/SMS सूचना व विभाग वाटप",
+    },
+    statusRunning: "सुरू आहे",
+    statusPending: "प्रतीक्षेत",
+    statusDone: "पूर्ण",
+  },
+};
+
+function getPipelineLocale(langCode) {
+  const key = normalizeShortLang(langCode) || "en";
+  return PIPELINE_STAGE_LABELS[key] || PIPELINE_STAGE_LABELS.en;
+}
+
 const PENDING_QUEUE_STORAGE_KEY = "saahayak_pending_submissions";
 
 function getCitizenSessionKey(user) {
@@ -699,6 +767,7 @@ export default function CitizenPortal({
     !initialSaved?.explicitNewChat && initialSaved?.draftImage ? initialSaved.draftImage : null
   ); // { name, type, size, base64, dataUrl, verification, verifying }
   const [lastSubmittedResult, setLastSubmittedResult] = useState(null);
+  const [submissionProgress, setSubmissionProgress] = useState(null);
   const [sessionTicketIds, setSessionTicketIds] = useState([]);
   const draftImageInputRef = useRef(null);
 
@@ -1335,6 +1404,50 @@ export default function CitizenPortal({
       };
     });
   }, [grievances, lastSubmittedResult?.ticket?.ticket_id, loadTicketChat]);
+
+  useEffect(() => {
+    const tid = lastSubmittedResult?.ticket?.ticket_id;
+    if (!tid) {
+      setSubmissionProgress(null);
+      return undefined;
+    }
+    if (!lastSubmittedResult?.background_processing) {
+      return undefined;
+    }
+    let cancelled = false;
+    let timerId = null;
+    let attempts = 0;
+
+    const pollProgress = async () => {
+      if (cancelled) return;
+      attempts += 1;
+      try {
+        const prog = await api.ticketProgress(tid);
+        if (cancelled || !prog) return;
+        setSubmissionProgress(prog);
+        if (prog.done || attempts >= 45) {
+          setLastSubmittedResult((prev) =>
+            prev && prev.ticket?.ticket_id === tid
+              ? { ...prev, background_processing: false }
+              : prev
+          );
+          await Promise.all([onDataChanged(), loadTicketChat(tid)]).catch(() => {});
+          return;
+        }
+      } catch {
+        if (attempts >= 45) return;
+      }
+      if (!cancelled) {
+        timerId = setTimeout(pollProgress, 650);
+      }
+    };
+
+    pollProgress();
+    return () => {
+      cancelled = true;
+      if (timerId) clearTimeout(timerId);
+    };
+  }, [lastSubmittedResult?.ticket?.ticket_id, lastSubmittedResult?.background_processing, loadTicketChat, onDataChanged]);
 
   useEffect(() => {
     const tid = selectedTicket?.ticket_id || lastSubmittedResult?.ticket?.ticket_id;
@@ -2637,6 +2750,23 @@ export default function CitizenPortal({
   const finalizeSubmittedTicket = async (res, viaRetry = false) => {
     setLastSubmittedResult(res);
     if (res?.ticket?.ticket_id) {
+      const tidNew = res.ticket.ticket_id;
+      const isBg = Boolean(res?.background_processing);
+      setSubmissionProgress({
+        ticket_id: tidNew,
+        done: !isBg,
+        completed_count: isBg ? 1 : 7,
+        total_count: 7,
+        stages: [
+          { key: "intake_handoff", status: "completed", detail: tidNew },
+          { key: "image_forensics", status: isBg ? "running" : "completed", detail: "" },
+          { key: "rag_retrieval", status: isBg ? "pending" : "completed", detail: "" },
+          { key: "duplicate_clustering", status: isBg ? "pending" : "completed", detail: "" },
+          { key: "policy_gate", status: isBg ? "pending" : "completed", detail: "" },
+          { key: "predictive_sla", status: isBg ? "pending" : "completed", detail: "" },
+          { key: "action_executor", status: isBg ? "pending" : "completed", detail: "" },
+        ],
+      });
       setSessionTicketIds((prev) =>
         prev.includes(res.ticket.ticket_id) ? prev : [res.ticket.ticket_id, ...prev]
       );
@@ -4414,13 +4544,43 @@ export default function CitizenPortal({
                             onClick={handleConfirmSubmit}
                             className="btn-pill btn-dark px-4 py-1.5 text-xs disabled:opacity-50"
                           >
-                            <CheckCircle2 className="w-3.5 h-3.5 text-[#d8f27b]" />
+                            {submitting ? (
+                              <RefreshCw className="w-3.5 h-3.5 text-[#d8f27b] animate-spin" />
+                            ) : (
+                              <CheckCircle2 className="w-3.5 h-3.5 text-[#d8f27b]" />
+                            )}
                             <span>
                               {submitting ? t.submitting : t.submit}
                             </span>
                           </button>
                         </div>
                       </div>
+
+                      {submitting && (() => {
+                        const pl = getPipelineLocale(draft.language);
+                        return (
+                          <div className="rounded-2xl border border-[#28645b]/35 bg-[#f7f6f1] p-3 space-y-2">
+                            <div className="flex items-center gap-2 text-xs font-bold text-[#0d2429]">
+                              <RefreshCw className="w-3.5 h-3.5 text-[#28645b] animate-spin shrink-0" />
+                              <span>{pl.submittingTitle}</span>
+                            </div>
+                            <div className="grid grid-cols-1 sm:grid-cols-3 gap-1.5 font-mono text-[11px]">
+                              <div className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl bg-white border border-[#28645b]/30 text-[#0d2429]">
+                                <RefreshCw className="w-3 h-3 text-[#28645b] animate-spin shrink-0" />
+                                <span className="truncate">{pl.submittingStep1}</span>
+                              </div>
+                              <div className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl bg-white/70 border border-[#dfe3dc] text-[#647478]">
+                                <Clock className="w-3 h-3 shrink-0" />
+                                <span className="truncate">{pl.submittingStep2}</span>
+                              </div>
+                              <div className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl bg-white/70 border border-[#dfe3dc] text-[#647478]">
+                                <Clock className="w-3 h-3 shrink-0" />
+                                <span className="truncate">{pl.submittingStep3}</span>
+                              </div>
+                            </div>
+                          </div>
+                        );
+                      })()}
                     </div>
                   );
                 })()}
@@ -4446,6 +4606,105 @@ export default function CitizenPortal({
                       onSubmitFollowup={handleSubmitFollowupAnswers}
                       onOpenChat={() => selectComplaintFromHistory(activeDisplayedTicket)}
                     />
+                    {submissionProgress &&
+                      submissionProgress.ticket_id === activeDisplayedTicket.ticket_id &&
+                      Array.isArray(submissionProgress.stages) &&
+                      (() => {
+                        const pl = getPipelineLocale(activeDisplayedTicket.language);
+                        const stages = submissionProgress.stages;
+                        const totalCount = submissionProgress.total_count || stages.length || 7;
+                        const doneCount = stages.filter((s) => s.status === "completed").length;
+                        const pct = Math.round((doneCount / Math.max(1, totalCount)) * 100);
+                        const isDone = Boolean(submissionProgress.done);
+                        return (
+                          <div className="card-paper border-[#28645b]/35 p-4 space-y-2.5">
+                            <div className="flex flex-wrap items-center justify-between gap-2">
+                              <div className="flex items-center gap-2 min-w-0">
+                                {isDone ? (
+                                  <CheckCircle2 className="w-4 h-4 text-[#15803d] shrink-0" />
+                                ) : (
+                                  <RefreshCw className="w-4 h-4 text-[#28645b] animate-spin shrink-0" />
+                                )}
+                                <span className="text-xs font-extrabold text-[#0d2429] truncate">
+                                  {isDone ? pl.doneHeader : pl.runningHeader}
+                                </span>
+                              </div>
+                              <span
+                                className={`v-chip font-mono text-[10.5px] ${
+                                  isDone ? "text-[#15803d]" : "text-[#28645b]"
+                                }`}
+                              >
+                                <span
+                                  className="w-1.5 h-1.5 rounded-full"
+                                  style={{ backgroundColor: isDone ? "#15803d" : "#28645b" }}
+                                />
+                                <span>
+                                  {doneCount}/{totalCount} ({pct}%)
+                                </span>
+                              </span>
+                            </div>
+
+                            <div className="w-full h-1.5 rounded-full bg-[#edf0e9] overflow-hidden">
+                              <div
+                                className="h-full rounded-full transition-all duration-300"
+                                style={{
+                                  width: `${Math.max(8, pct)}%`,
+                                  backgroundColor: isDone ? "#15803d" : "#28645b",
+                                }}
+                              />
+                            </div>
+
+                            <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5">
+                              {stages.map((st, idx) => {
+                                const isRunning = st.status === "running";
+                                const isCompleted = st.status === "completed";
+                                const stageTitle = pl.stages[st.key] || st.title || st.key;
+                                return (
+                                  <div
+                                    key={st.key || idx}
+                                    className={`flex items-start justify-between gap-2 px-2.5 py-2 rounded-xl border text-[11px] transition ${
+                                      isRunning
+                                        ? "bg-[#edf6d4]/55 border-[#b9d95e] text-[#0d2429]"
+                                        : isCompleted
+                                        ? "bg-[#f7f6f1] border-[#dfe3dc] text-[#0d2429]"
+                                        : "bg-white/60 border-[#dfe3dc]/70 text-[#647478]"
+                                    }`}
+                                  >
+                                    <div className="flex items-start gap-2 min-w-0">
+                                      {isCompleted ? (
+                                        <CheckCircle2 className="w-3.5 h-3.5 text-[#15803d] shrink-0 mt-0.5" />
+                                      ) : isRunning ? (
+                                        <RefreshCw className="w-3.5 h-3.5 text-[#28645b] animate-spin shrink-0 mt-0.5" />
+                                      ) : (
+                                        <Clock className="w-3.5 h-3.5 text-[#647478]/70 shrink-0 mt-0.5" />
+                                      )}
+                                      <div className="min-w-0">
+                                        <div className="font-semibold leading-tight truncate">
+                                          {idx + 1}. {stageTitle}
+                                        </div>
+                                        {st.detail && (
+                                          <div className="font-mono text-[10px] text-[#647478] truncate mt-0.5">
+                                            {st.detail}
+                                          </div>
+                                        )}
+                                      </div>
+                                    </div>
+                                    <span className="font-mono text-[10px] shrink-0 text-[#647478]">
+                                      {isCompleted
+                                        ? st.duration_ms != null && st.duration_ms > 0
+                                          ? `${Math.round(st.duration_ms)}ms`
+                                          : pl.statusDone
+                                        : isRunning
+                                        ? pl.statusRunning
+                                        : pl.statusPending}
+                                    </span>
+                                  </div>
+                                );
+                              })}
+                            </div>
+                          </div>
+                        );
+                      })()}
                     {(ticketChats[activeDisplayedTicket.ticket_id] || []).length > 0 && (
                       <div className="space-y-2.5 pt-1">
                         <div className="flex items-center justify-between px-1">

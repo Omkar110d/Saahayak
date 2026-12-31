@@ -198,6 +198,8 @@ export const api = {
         ticketId ? `?ticket_id=${encodeURIComponent(ticketId)}` : ""
       }`
     ),
+  ticketProgress: (ticketId) =>
+    request(`/api/grievances/${encodeURIComponent(ticketId)}/progress`),
   rebuildMemory: () =>
     request("/api/memory/rebuild", {
       method: "POST",
