@@ -1105,6 +1105,22 @@ def run_all_extension_tests() -> None:
             == 400
         )
 
+        # Unregistered email and wrong portal role return explicit errors instead of false 200
+        assert (
+            client.post(
+                "/api/auth/forgot-password",
+                json={"email": "nobody.missing@example.com", "expected_role": "citizen"},
+            ).status_code
+            == 404
+        )
+        assert (
+            client.post(
+                "/api/auth/forgot-password",
+                json={"email": "meera.reset@example.com", "expected_role": "officer"},
+            ).status_code
+            == 400
+        )
+
         # Officer email requested via citizen role or officer role NEVER leaks preview_code
         off_fp = client.post(
             "/api/auth/forgot-password",

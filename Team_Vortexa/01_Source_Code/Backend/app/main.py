@@ -37,6 +37,7 @@ from app.agents.actions import (  # noqa: E402
     record_in_app_chat_update,
     record_status_transition,
     send_password_reset_email,
+    send_password_reset_sms,
 )
 from app.agents.intake import (  # noqa: E402
     IMAGE_REQUIRED_CATEGORIES,
@@ -970,9 +971,19 @@ def forgot_password(
 
     user = db.query(User).filter(User.email == email).first()
     if user is None:
-        return generic_resp
+        raise HTTPException(
+            status_code=404,
+            detail=f"No registered account found for {email}. Please check the email spelling or Sign Up first.",
+        )
     if expected_role in {"citizen", "officer"} and user.role != expected_role:
-        return generic_resp
+        portal_name = "Officer Command Console" if user.role == "officer" else "Citizen Portal"
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                f"{email} is registered as a {user.role.title()} account. "
+                f"Please switch to the {portal_name} and use Forgot Password there."
+            ),
+        )
 
     code = f"{secrets.randbelow(1_000_000):06d}"
     now_utc = datetime.now(timezone.utc)
@@ -1021,6 +1032,32 @@ def forgot_password(
         and (os.getenv("SMTP_USER") or "").strip()
         and (os.getenv("SMTP_PASS") or "").strip()
     )
+    if smtp_configured and not mail_res.get("ok"):
+        reset_entry.used = True
+        db.commit()
+        raise HTTPException(
+            status_code=502,
+            detail=f"Failed to send reset email ({mail_res.get('error') or 'SMTP delivery failed'}). Please retry.",
+        )
+
+    sms_res = send_password_reset_sms(
+        to_contact=user.contact,
+        code=code,
+        expires_minutes=15,
+    )
+    email_sent = bool(mail_res.get("ok") and not mail_res.get("simulated"))
+    sms_sent = bool(sms_res.get("ok") and not sms_res.get("simulated"))
+
+    if email_sent and sms_sent:
+        msg = f"Reset password link and 6-digit OTP sent to your email ({email}) and registered mobile via SMS."
+    elif email_sent:
+        msg = f"Reset password link and 6-digit OTP sent to {email}. Check Spam/Promotions if not in Primary inbox."
+    else:
+        msg = generic_resp["message"]
+
+    generic_resp["message"] = msg
+    generic_resp["email_sent"] = email_sent
+    generic_resp["sms_sent"] = sms_sent
     if mail_res.get("simulated") and not smtp_configured and user.role == "citizen":
         generic_resp["simulated"] = True
         generic_resp["preview_code"] = code

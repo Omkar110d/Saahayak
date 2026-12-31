@@ -1288,6 +1288,23 @@ def send_password_reset_email(
     return _dispatch_nodemailer(to=to_email, subject=subject, text=text_body, html=html_body)
 
 
+def send_password_reset_sms(
+    *,
+    to_contact: str | None,
+    code: str,
+    expires_minutes: int = 15,
+) -> dict[str, Any]:
+    """Dispatch a backup 6-digit password reset OTP via SMS when a valid phone is on file."""
+    _, resolved_phone = _extract_citizen_contacts(to_contact)
+    if not resolved_phone or ".invalid" in resolved_phone.lower():
+        return {"ok": True, "provider": "mock-sms-gateway", "simulated": True, "reason": "no-phone"}
+    sms_text = (
+        f"Saahayak Password Reset OTP: {code}. Valid for {expires_minutes} minutes. "
+        "Also check your email for the direct reset link."
+    )
+    return _dispatch_sms(resolved_phone, sms_text, fire_and_forget=False)
+
+
 class ActionExecutorAgent(BaseAgent):
     """Agent 06: Autonomous Backend Execution & Channel Notifications."""
 
