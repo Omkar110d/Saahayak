@@ -4,6 +4,8 @@ import {
   ArrowUp,
   Bot,
   CheckCircle2,
+  ChevronDown,
+  ChevronRight,
   Clock,
   FileAudio,
   FileText,
@@ -768,6 +770,7 @@ export default function CitizenPortal({
   ); // { name, type, size, base64, dataUrl, verification, verifying }
   const [lastSubmittedResult, setLastSubmittedResult] = useState(null);
   const [submissionProgress, setSubmissionProgress] = useState(null);
+  const [progressExpanded, setProgressExpanded] = useState(true);
   const [sessionTicketIds, setSessionTicketIds] = useState([]);
   const draftImageInputRef = useRef(null);
 
@@ -2749,6 +2752,7 @@ export default function CitizenPortal({
 
   const finalizeSubmittedTicket = async (res, viaRetry = false) => {
     setLastSubmittedResult(res);
+    setProgressExpanded(true);
     if (res?.ticket?.ticket_id) {
       const tidNew = res.ticket.ticket_id;
       const isBg = Boolean(res?.background_processing);
@@ -4559,22 +4563,26 @@ export default function CitizenPortal({
                       {submitting && (() => {
                         const pl = getPipelineLocale(draft.language);
                         return (
-                          <div className="rounded-2xl border border-[#28645b]/35 bg-[#f7f6f1] p-3 space-y-2">
-                            <div className="flex items-center gap-2 text-xs font-bold text-[#0d2429]">
-                              <RefreshCw className="w-3.5 h-3.5 text-[#28645b] animate-spin shrink-0" />
+                          <div className="pt-1.5 pl-2.5 ml-1 border-l border-[#dfe3dc] space-y-1 text-[11px] text-[#647478]">
+                            <div className="flex items-center gap-2 font-medium text-[#0d2429]">
+                              <RefreshCw className="w-3 h-3 text-[#28645b] animate-spin shrink-0" />
                               <span>{pl.submittingTitle}</span>
                             </div>
-                            <div className="grid grid-cols-1 sm:grid-cols-3 gap-1.5 font-mono text-[11px]">
-                              <div className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl bg-white border border-[#28645b]/30 text-[#0d2429]">
-                                <RefreshCw className="w-3 h-3 text-[#28645b] animate-spin shrink-0" />
+                            <div className="pl-5 space-y-0.5 text-[10.5px]">
+                              <div className="flex items-center gap-1.5 text-[#0d2429]">
+                                <RefreshCw className="w-2.5 h-2.5 text-[#28645b] animate-spin shrink-0" />
                                 <span className="truncate">{pl.submittingStep1}</span>
                               </div>
-                              <div className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl bg-white/70 border border-[#dfe3dc] text-[#647478]">
-                                <Clock className="w-3 h-3 shrink-0" />
+                              <div className="flex items-center gap-1.5 text-[#647478]/80">
+                                <span className="w-2.5 h-2.5 grid place-items-center shrink-0">
+                                  <span className="w-1.5 h-1.5 rounded-full bg-[#b9c6db]" />
+                                </span>
                                 <span className="truncate">{pl.submittingStep2}</span>
                               </div>
-                              <div className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl bg-white/70 border border-[#dfe3dc] text-[#647478]">
-                                <Clock className="w-3 h-3 shrink-0" />
+                              <div className="flex items-center gap-1.5 text-[#647478]/80">
+                                <span className="w-2.5 h-2.5 grid place-items-center shrink-0">
+                                  <span className="w-1.5 h-1.5 rounded-full bg-[#b9c6db]" />
+                                </span>
                                 <span className="truncate">{pl.submittingStep3}</span>
                               </div>
                             </div>
@@ -4614,94 +4622,78 @@ export default function CitizenPortal({
                         const stages = submissionProgress.stages;
                         const totalCount = submissionProgress.total_count || stages.length || 7;
                         const doneCount = stages.filter((s) => s.status === "completed").length;
-                        const pct = Math.round((doneCount / Math.max(1, totalCount)) * 100);
                         const isDone = Boolean(submissionProgress.done);
                         return (
-                          <div className="card-paper border-[#28645b]/35 p-4 space-y-2.5">
-                            <div className="flex flex-wrap items-center justify-between gap-2">
-                              <div className="flex items-center gap-2 min-w-0">
-                                {isDone ? (
-                                  <CheckCircle2 className="w-4 h-4 text-[#15803d] shrink-0" />
-                                ) : (
-                                  <RefreshCw className="w-4 h-4 text-[#28645b] animate-spin shrink-0" />
-                                )}
-                                <span className="text-xs font-extrabold text-[#0d2429] truncate">
-                                  {isDone ? pl.doneHeader : pl.runningHeader}
-                                </span>
-                              </div>
-                              <span
-                                className={`v-chip font-mono text-[10.5px] ${
-                                  isDone ? "text-[#15803d]" : "text-[#28645b]"
-                                }`}
-                              >
-                                <span
-                                  className="w-1.5 h-1.5 rounded-full"
-                                  style={{ backgroundColor: isDone ? "#15803d" : "#28645b" }}
-                                />
-                                <span>
-                                  {doneCount}/{totalCount} ({pct}%)
-                                </span>
+                          <div className="px-2 pt-0.5 space-y-1">
+                            <button
+                              type="button"
+                              onClick={() => setProgressExpanded((v) => !v)}
+                              className="inline-flex items-center gap-1.5 text-[11.5px] text-[#647478] hover:text-[#0d2429] transition"
+                            >
+                              {isDone ? (
+                                <CheckCircle2 className="w-3.5 h-3.5 text-[#15803d] shrink-0" />
+                              ) : (
+                                <RefreshCw className="w-3.5 h-3.5 text-[#28645b] animate-spin shrink-0" />
+                              )}
+                              <span className={isDone ? "font-medium text-[#647478]" : "font-medium text-[#0d2429]"}>
+                                {isDone ? pl.doneHeader : pl.runningHeader}
                               </span>
-                            </div>
+                              <span className="font-mono text-[10.5px] text-[#647478]/80">
+                                ({doneCount}/{totalCount})
+                              </span>
+                              {progressExpanded ? (
+                                <ChevronDown className="w-3 h-3 text-[#647478]/70 shrink-0" />
+                              ) : (
+                                <ChevronRight className="w-3 h-3 text-[#647478]/70 shrink-0" />
+                              )}
+                            </button>
 
-                            <div className="w-full h-1.5 rounded-full bg-[#edf0e9] overflow-hidden">
-                              <div
-                                className="h-full rounded-full transition-all duration-300"
-                                style={{
-                                  width: `${Math.max(8, pct)}%`,
-                                  backgroundColor: isDone ? "#15803d" : "#28645b",
-                                }}
-                              />
-                            </div>
-
-                            <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5">
-                              {stages.map((st, idx) => {
-                                const isRunning = st.status === "running";
-                                const isCompleted = st.status === "completed";
-                                const stageTitle = pl.stages[st.key] || st.title || st.key;
-                                return (
-                                  <div
-                                    key={st.key || idx}
-                                    className={`flex items-start justify-between gap-2 px-2.5 py-2 rounded-xl border text-[11px] transition ${
-                                      isRunning
-                                        ? "bg-[#edf6d4]/55 border-[#b9d95e] text-[#0d2429]"
-                                        : isCompleted
-                                        ? "bg-[#f7f6f1] border-[#dfe3dc] text-[#0d2429]"
-                                        : "bg-white/60 border-[#dfe3dc]/70 text-[#647478]"
-                                    }`}
-                                  >
-                                    <div className="flex items-start gap-2 min-w-0">
+                            {progressExpanded && (
+                              <div className="ml-1.5 pl-3 border-l border-[#dfe3dc] space-y-0.5 py-0.5">
+                                {stages.map((st, idx) => {
+                                  const isRunning = st.status === "running";
+                                  const isCompleted = st.status === "completed";
+                                  const stageTitle = pl.stages[st.key] || st.title || st.key;
+                                  const cleanDetail =
+                                    st.detail && !String(st.detail).endsWith("...")
+                                      ? String(st.detail)
+                                      : "";
+                                  return (
+                                    <div
+                                      key={st.key || idx}
+                                      className={`flex items-center gap-2 text-[11px] leading-snug py-0.5 ${
+                                        isRunning
+                                          ? "text-[#0d2429] font-medium"
+                                          : isCompleted
+                                          ? "text-[#647478]"
+                                          : "text-[#647478]/55"
+                                      }`}
+                                    >
                                       {isCompleted ? (
-                                        <CheckCircle2 className="w-3.5 h-3.5 text-[#15803d] shrink-0 mt-0.5" />
+                                        <CheckCircle2 className="w-3 h-3 text-[#15803d] shrink-0" />
                                       ) : isRunning ? (
-                                        <RefreshCw className="w-3.5 h-3.5 text-[#28645b] animate-spin shrink-0 mt-0.5" />
+                                        <RefreshCw className="w-3 h-3 text-[#28645b] animate-spin shrink-0" />
                                       ) : (
-                                        <Clock className="w-3.5 h-3.5 text-[#647478]/70 shrink-0 mt-0.5" />
+                                        <span className="w-3 h-3 grid place-items-center shrink-0">
+                                          <span className="w-1.5 h-1.5 rounded-full bg-[#b9c6db]" />
+                                        </span>
                                       )}
-                                      <div className="min-w-0">
-                                        <div className="font-semibold leading-tight truncate">
-                                          {idx + 1}. {stageTitle}
-                                        </div>
-                                        {st.detail && (
-                                          <div className="font-mono text-[10px] text-[#647478] truncate mt-0.5">
-                                            {st.detail}
-                                          </div>
-                                        )}
-                                      </div>
+                                      <span className="truncate">{stageTitle}</span>
+                                      {cleanDetail && (
+                                        <span className="font-mono text-[10px] text-[#647478]/75 truncate shrink min-w-0">
+                                          · {cleanDetail}
+                                        </span>
+                                      )}
+                                      {isCompleted && st.duration_ms != null && st.duration_ms > 0 && (
+                                        <span className="font-mono text-[10px] text-[#647478]/65 shrink-0 ml-auto">
+                                          {Math.round(st.duration_ms)}ms
+                                        </span>
+                                      )}
                                     </div>
-                                    <span className="font-mono text-[10px] shrink-0 text-[#647478]">
-                                      {isCompleted
-                                        ? st.duration_ms != null && st.duration_ms > 0
-                                          ? `${Math.round(st.duration_ms)}ms`
-                                          : pl.statusDone
-                                        : isRunning
-                                        ? pl.statusRunning
-                                        : pl.statusPending}
-                                    </span>
-                                  </div>
-                                );
-                              })}
-                            </div>
+                                  );
+                                })}
+                              </div>
+                            )}
                           </div>
                         );
                       })()}

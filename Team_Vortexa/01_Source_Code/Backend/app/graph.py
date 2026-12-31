@@ -172,6 +172,10 @@ def mark_pipeline_stage(
                 for st_obj in entry["stages"]:
                     if st_obj["status"] in {"pending", "running"}:
                         st_obj["status"] = "completed"
+                        if str(st_obj.get("detail") or "").endswith("..."):
+                            st_obj["detail"] = ""
+                    elif st_obj["status"] == "completed" and str(st_obj.get("detail") or "").endswith("..."):
+                        st_obj["detail"] = ""
                 entry["current_step"] = None
         if error:
             entry["error"] = error
