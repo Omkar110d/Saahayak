@@ -2026,10 +2026,12 @@ def run_all_extension_tests() -> None:
             assert tr_mod == "gemini-3.5-flash-lite-stt" and tr_lang == "mr", (tr_txt, tr_mod, tr_lang)
             assert "फूड पॉयझनिंग" in (tr_txt or ""), tr_txt
 
-            # If Gemini fails and Whisper emits Minglish, _repair_minglish_to_devanagari fixes it to Devanagari
+            # If Gemini fails and Whisper emits Minglish/Hinglish, _repair_minglish_to_devanagari fixes both mr & hi to Devanagari
             intake_mod._transcribe_with_gemini_lightweight = lambda *_a, **_kw: (None, None)
             intake_mod._repair_minglish_to_devanagari = lambda txt, lang: (
-                "एसजीजीएस कॉलेजच्या कॅन्टीनमध्ये फूड पॉयझनिंगची तक्रार करायची आहे"
+                "एसजीजीएस कॉलेज के कैंटीन में फूड पॉइजनिंग हो गई है, शिकायत दर्ज करनी है"
+                if lang == "hi"
+                else "एसजीजीएस कॉलेजच्या कॅन्टीनमध्ये फूड पॉयझनिंगची तक्रार करायची आहे"
             )
             tr_rep, tr_rep_mod, tr_rep_lang = intake_mod.transcribe_audio_with_lang(
                 base64.b64encode(b"RIFF....WAVEfmt ").decode("ascii"),
@@ -2037,6 +2039,18 @@ def run_all_extension_tests() -> None:
                 language_hint="auto",
             )
             assert tr_rep_lang == "mr" and "एसजीजीएस" in (tr_rep or ""), (tr_rep, tr_rep_mod, tr_rep_lang)
+
+            intake_mod._transcribe_with_groq_whisper = lambda *_a, **_kw: (
+                "SGGS college ke canteen me food poisoning ho gayi hai, shikayat darj karni hai",
+                "groq-whisper-large-v3-turbo",
+                "hi",
+            )
+            tr_rep_hi, _, tr_rep_hi_lang = intake_mod.transcribe_audio_with_lang(
+                base64.b64encode(b"RIFF....WAVEfmt ").decode("ascii"),
+                "audio/webm",
+                language_hint="auto",
+            )
+            assert tr_rep_hi_lang == "hi" and "फूड पॉइजनिंग" in (tr_rep_hi or ""), (tr_rep_hi, tr_rep_hi_lang)
 
             # Offline classification: Food poisoning (EN / MR / HI) -> C012 Public Health Department (D004), NEVER Water Supply (D002)
             intake_mod.get_groq_api_keys = lambda: []

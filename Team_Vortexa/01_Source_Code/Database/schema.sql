@@ -227,10 +227,10 @@ CREATE TABLE incident_clusters (
 	PRIMARY KEY (incident_id), 
 	FOREIGN KEY(category_id) REFERENCES category_master (category_id)
 );
+CREATE INDEX ix_incident_clusters_taluka ON incident_clusters (taluka);
 CREATE INDEX ix_incident_clusters_status ON incident_clusters (status);
 CREATE INDEX ix_incident_clusters_category_id ON incident_clusters (category_id);
 CREATE INDEX ix_incident_clusters_incident_id ON incident_clusters (incident_id);
-CREATE INDEX ix_incident_clusters_taluka ON incident_clusters (taluka);
 
 CREATE TABLE grievances (
 	ticket_id VARCHAR NOT NULL, 

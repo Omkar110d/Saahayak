@@ -375,10 +375,16 @@ def _repair_minglish_to_devanagari(
         return clean
 
     lang_name = "Marathi (मराठी)" if target_lang == "mr" else "Hindi (हिंदी)"
+    example_clause = (
+        "(e.g. 'S.J.S. College cha canteen madhe phoor poisoning' -> 'SGGS कॉलेजच्या कॅन्टीनमध्ये फूड पॉयझनिंग', "
+        "'takrar karachi ahe' -> 'तक्रार करायची आहे', 'dislibe/dislay ahe' -> 'दिसले आहेत')"
+        if target_lang == "mr"
+        else "(e.g. 'S.J.S. college ke canteen me food poisoning ho gayi hai' -> 'SGGS कॉलेज के कैंटीन में फूड पॉइजनिंग हो गई है', "
+        "'shikayat darj karni hai' -> 'शिकायत दर्ज करनी है', 'paani nahi aa raha' -> 'पानी नहीं आ रहा है')"
+    )
     sys_msg = (
         f"Convert this noisy Romanized speech transcript of a spoken {lang_name} civic complaint into clean natural {lang_name} Devanagari script. "
-        "Fix obvious phonetic STT errors (e.g. 'S.J.S. College cha canteen madhe phoor poisoning' -> 'SGGS कॉलेजच्या कॅन्टीनमध्ये फूड पॉयझनिंग', "
-        "'takrar karachi ahe' -> 'तक्रार करायची आहे', 'dislibe/dislay ahe' -> 'दिसले आहेत'). "
+        f"Fix obvious phonetic STT errors {example_clause}. "
         "Output ONLY the clean Devanagari sentence with no quotes or explanation."
     )
     for api_key in keys:
@@ -1642,7 +1648,10 @@ def _has_language_drift(text: str | None, target_lang: str) -> bool:
         if not has_dev:
             return True
         padded = f" {val} "
-        strong_mr = ("आहे", "आहेत", "माझ्या", "आमच्या", "तुमच्या", "तालुक्यात", "दिवसांपासून", "सबमिट करा", "तपासून", "येथे", "असून", "येत आहे")
+        strong_mr = (
+            "आहे", "आहेत", "माझ्या", "आमच्या", "तुमच्या", "तालुक्यात", "दिवसांपासून",
+            "सबमिट करा", "तपासून", "येथे", "असून", "येत आहे", "घडली", "हवा आहे", "येथील",
+        )
         return any(tok in padded for tok in strong_mr)
     if target_lang == "mr":
         if not has_dev:
