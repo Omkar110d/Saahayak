@@ -1,0 +1,72 @@
+{
+  "extension_01_activate_policy_pack": {
+    "endpoint": "POST /api/policies/activate",
+    "valid_payload": { "pack_name": "V2" },
+    "invalid_atomic_rejection_payload": { "pack_name": "invalid_V3/unsafe_closure.csv" },
+    "expected_invalid_response": {
+      "status_code": 400,
+      "active_version_remains": "V2",
+      "error_row": 18
+    }
+  },
+  "extension_01_followup_dynamic_answers": {
+    "endpoint": "POST /api/grievances/{ticket_id}/answers",
+    "payload": {
+      "answers_json": {
+        "landmark": "Shivaji Chowk",
+        "access_blocked": true,
+        "days_seen": 10
+      }
+    }
+  },
+  "extension_03_multi_department_task_dag": {
+    "create_tasks": {
+      "endpoint": "POST /api/grievances/{ticket_id}/tasks",
+      "payload": { "preset": "burst_pipe_multi_team" }
+    },
+    "loop_transfer_test": {
+      "endpoint": "POST /api/tasks/{task_id}/transfer",
+      "hop_1": { "to_department_id": "D002", "reason": "Not our scope", "progress_made": false },
+      "hop_2": { "to_department_id": "D001", "reason": "Back to PWD", "progress_made": false },
+      "expected_outcome": "loop_stopped=true, transfer_locked=true, escalated to Senior District Grievance Officer"
+    }
+  },
+  "extension_04_repair_verification": {
+    "endpoint": "POST /api/grievances/{ticket_id}/submit-repair",
+    "note": "Compares SHA-256, 64-bit dHash, 5 crop dHashes, EXIF timestamp/GPS Haversine, pixel forensics, and optional Gemini Vision. Cropped/uncertain images route to Human Review Required.",
+    "officer_signoff_endpoint": "POST /api/grievances/{ticket_id}/officer-action",
+    "officer_signoff_payload": {
+      "status": "Resolved",
+      "resolution_text": "Field engineer verified newly laid asphalt on site.",
+      "human_verified_override": true
+    }
+  },
+  "extension_05_draft_save_and_clock_tick": {
+    "save_draft_endpoint": "POST /api/drafts",
+    "draft_payload": {
+      "user_email": "meera@citizen.local",
+      "messages": [{ "role": "user", "text": "Water tap dry in Degloor" }],
+      "draft": { "category_id": "C042", "taluka": "Degloor", "description": "Broken public tap" },
+      "answers": {}
+    },
+    "advance_clock_endpoint": "POST /api/clock",
+    "clock_payload": { "action": "advance", "hours": 30 },
+    "invariant": "silence_never_counts_as_agreement=true"
+  },
+  "extension_06_preventive_root_cause_approval": {
+    "endpoint": "POST /api/hotspots/approve-inspection",
+    "payload": {
+      "taluka": "Mudkhed",
+      "locality": "Gandhi Nagar Colony",
+      "domain_label": "Water Supply & Leakage",
+      "cited_case_ids": ["GRV-001", "GRV-002", "GRV-003"],
+      "officer_name": "District Officer Patil",
+      "notes": "Approve subsurface pipeline integrity audit."
+    }
+  },
+  "extension_07_citizen_dispute_escalation": {
+    "endpoint": "POST /api/grievances/{ticket_id}/dispute",
+    "payload": { "reason": "Patch washed off after light rain; road still damaged." },
+    "expected_behavior": "Reopens SAME ticket_id with status=DISPUTED_REOPENED, preserves original created_at, escalates Level 1 -> Level 2."
+  }
+}
