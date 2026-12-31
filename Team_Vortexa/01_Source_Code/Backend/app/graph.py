@@ -489,6 +489,7 @@ def _step_execute_actions(
     effective_policy: dict[str, Any] | None = None,
     evidence_rationale: str | None = None,
     fallback_cases: list[dict[str, Any]] | None = None,
+    async_notifications: bool = True,
 ) -> dict[str, Any]:
     action_res = action_executor_agent.run(
         db=db,
@@ -504,6 +505,7 @@ def _step_execute_actions(
         effective_policy=effective_policy,
         evidence_rationale=evidence_rationale,
         fallback_cases=fallback_cases,
+        async_notifications=async_notifications,
     )
     notif = action_res.get("notifications") or {}
     email_meta = notif.get("email") if isinstance(notif.get("email"), dict) else {}
@@ -795,6 +797,7 @@ def run_grievance_pipeline(
     image_base64: str | None = None,
     draft_advisory_note: str | None = None,
     existing_grievance: Grievance | None = None,
+    async_notifications: bool = True,
 ) -> dict[str, Any]:
     """
     Orchestrate the full pipeline with structured Chain-of-Thought Langfuse spans:
@@ -1114,6 +1117,7 @@ def run_grievance_pipeline(
             effective_policy=eff_policy,
             evidence_rationale=evidence_rationale,
             fallback_cases=fallback_cases,
+            async_notifications=async_notifications,
         )
     _record_span(
         db,

@@ -12,6 +12,7 @@ from sqlalchemy.orm import Session
 from app.clock import get_effective_now
 from app.database import (
     AuditLog,
+    CategoryMaster,
     Department,
     Grievance,
     GrievanceTask,
@@ -20,6 +21,38 @@ from app.database import (
     WebhookReceipt,
 )
 from app.policy_manager import CLOSED_STATUSES, DEFAULT_ESCALATION_HOURS
+
+
+def _emit_chat_update_if_hidden(
+    db: Session,
+    grievance: Grievance,
+    *,
+    message: str,
+    timestamp: datetime,
+    channel_tag: str,
+    identity_hidden_ids: set[str] | None = None,
+) -> None:
+    is_hidden = False
+    cid = grievance.category_id or ""
+    if identity_hidden_ids is not None:
+        is_hidden = cid in identity_hidden_ids
+    elif cid:
+        cat = db.query(CategoryMaster).filter(CategoryMaster.category_id == cid).first()
+        is_hidden = bool(cat and cat.identity_hiding)
+    if not is_hidden:
+        return
+    from app.agents.actions import record_in_app_chat_update
+
+    record_in_app_chat_update(
+        db,
+        ticket_id=grievance.ticket_id,
+        actor="AI_SYSTEM",
+        language=grievance.language,
+        channel_tag=channel_tag,
+        confidence=1.0,
+        timestamp=timestamp,
+        message=message,
+    )
 
 
 def _to_utc(dt: datetime | None) -> datetime:
@@ -493,6 +526,10 @@ def evaluate_deadlines_and_silence(db: Session, *, reminder_after_hours: float =
     """
     now_eff = get_effective_now(db)
     dept_map = {d.department_id: d.department_name for d in db.query(Department).all()}
+    hidden_cat_ids = {
+        c.category_id
+        for c in db.query(CategoryMaster).filter(CategoryMaster.identity_hiding.is_(True)).all()
+    }
     open_tickets = (
         db.query(Grievance)
         .filter(~Grievance.status.in_(list(CLOSED_STATUSES)))
@@ -547,6 +584,14 @@ def evaluate_deadlines_and_silence(db: Session, *, reminder_after_hours: float =
                         timestamp=now_eff,
                     )
                 )
+                _emit_chat_update_if_hidden(
+                    db,
+                    g,
+                    timestamp=now_eff,
+                    channel_tag="identity-protected-escalation",
+                    identity_hidden_ids=hidden_cat_ids,
+                    message=f"SLA Escalation Update ({g.ticket_id}): Escalated to Supervisor review ({new_owner}); updated status: {g.status}.",
+                )
                 escalations_fired.append({"ticket_id": g.ticket_id, "trigger": "SLA_MISS_L1_TO_L2", "owner": new_owner})
 
             elif lvl == 2 and "SLA_MISS_L2_TO_L3" not in triggers:
@@ -583,6 +628,14 @@ def evaluate_deadlines_and_silence(db: Session, *, reminder_after_hours: float =
                         timestamp=now_eff,
                     )
                 )
+                _emit_chat_update_if_hidden(
+                    db,
+                    g,
+                    timestamp=now_eff,
+                    channel_tag="identity-protected-escalation",
+                    identity_hidden_ids=hidden_cat_ids,
+                    message=f"SLA Escalation Update ({g.ticket_id}): Escalated to Senior Officer review ({new_owner}).",
+                )
                 escalations_fired.append({"ticket_id": g.ticket_id, "trigger": "SLA_MISS_L2_TO_L3", "owner": new_owner})
 
             elif lvl >= 3 and "TOP_LEVEL_OVERDUE_L3" not in triggers:
@@ -603,6 +656,14 @@ def evaluate_deadlines_and_silence(db: Session, *, reminder_after_hours: float =
                         ),
                         action_type="TOP_LEVEL_HUMAN_INTERVENTION_REQUIRED",
                     )
+                )
+                _emit_chat_update_if_hidden(
+                    db,
+                    g,
+                    timestamp=now_eff,
+                    channel_tag="identity-protected-escalation",
+                    identity_hidden_ids=hidden_cat_ids,
+                    message=f"Priority Review Alert ({g.ticket_id}): Flagged for immediate senior human officer attention.",
                 )
                 escalations_fired.append({"ticket_id": g.ticket_id, "trigger": "TOP_LEVEL_OVERDUE_L3", "owner": g.escalation_owner})
 
@@ -645,6 +706,14 @@ def evaluate_deadlines_and_silence(db: Session, *, reminder_after_hours: float =
                         ),
                         action_type="CITIZEN_REMINDER_SENT",
                     )
+                )
+                _emit_chat_update_if_hidden(
+                    db,
+                    g,
+                    timestamp=now_eff,
+                    channel_tag="identity-protected-reminder",
+                    identity_hidden_ids=hidden_cat_ids,
+                    message=f"Follow-up Reminder ({g.ticket_id}): Please submit the requested additional details above or reply here whenever ready.",
                 )
                 if (g.urgency or "").upper() in {"CRITICAL", "HIGH"}:
                     g.human_intervention_required = True

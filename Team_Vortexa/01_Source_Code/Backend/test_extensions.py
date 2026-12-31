@@ -1675,6 +1675,66 @@ def run_all_extension_tests() -> None:
             for s in captured_lf_spans
         ), captured_lf_spans
 
+        # Verify Identity-Protected (identity_hiding=True) tickets notify ONLY in Complaint Chat (never Email/SMS)
+        id_hide_res = client.post(
+            "/api/grievances/confirm",
+            json={
+                "citizen_name": "Meera Hidden",
+                "citizen_email": "meera.hidden@example.com",
+                "citizen_phone": "+91-9876512345",
+                "raw_input": "Exposed live wire sparking near school gate in Nanded",
+                "language": "en",
+                "category_id": "C010",
+                "description": "Exposed electrical wire sparking near school gate",
+                "location": "School Gate Lane (Landmark: Near ZP School)",
+                "taluka": "Nanded",
+                "urgency": "CRITICAL",
+                "sentiment": "URGENT",
+                "confidence": 0.90,
+            },
+        )
+        assert id_hide_res.status_code == 200, id_hide_res.text
+        id_hide_body = id_hide_res.json()
+        id_hide_tid = id_hide_body["ticket"]["ticket_id"]
+        assert id_hide_body["ticket"]["identity_hiding"] is True
+        notif_meta = id_hide_body["action_result"]["notifications"]
+        assert notif_meta["in_app_chat_only"] is True
+        assert notif_meta["email"]["channel"] == "MOCK_EMAIL" and notif_meta["email"]["simulated"] is True
+        assert notif_meta["sms"]["channel"] == "MOCK_SMS" and notif_meta["sms"]["simulated"] is True
+
+        chat_after_submit = client.get(f"/api/grievances/{id_hide_tid}/chat").json()["messages"]
+        assert len(chat_after_submit) == 1, chat_after_submit
+        assert chat_after_submit[0]["action_type"] == "OFFICER_CHAT_UPDATE"
+        assert chat_after_submit[0]["actor"] == "AI_SYSTEM"
+        assert "Email and SMS are turned off" in chat_after_submit[0]["text"]
+
+        act_id_hide = client.post(
+            f"/api/grievances/{id_hide_tid}/officer-action",
+            json={
+                "status": "Approved",
+                "notes": "Electricity safety team dispatched privately.",
+                "officer_name": "Electricity Duty Officer",
+            },
+            headers=main_headers,
+        )
+        assert act_id_hide.status_code == 200, act_id_hide.text
+        act_notif = act_id_hide.json()["notifications"]
+        assert act_notif["in_app_chat_only"] is True
+        assert act_notif["email"]["simulated"] is True and act_notif["sms"]["simulated"] is True
+
+        chat_after_officer = client.get(f"/api/grievances/{id_hide_tid}/chat").json()["messages"]
+        assert len(chat_after_officer) == 2, chat_after_officer
+        assert chat_after_officer[1]["action_type"] == "OFFICER_CHAT_UPDATE"
+        assert chat_after_officer[1]["actor"] == "HUMAN_OFFICER"
+        assert "Electricity safety team dispatched privately" in chat_after_officer[1]["text"]
+
+        cit_own_list = client.get(
+            "/api/grievances",
+            params={"viewer_role": "citizen", "viewer_email": "meera.hidden@example.com"},
+        ).json()["grievances"]
+        own_hidden = next((g for g in cit_own_list if g["ticket_id"] == id_hide_tid), None)
+        assert own_hidden is not None and own_hidden.get("chat_update_count", 0) >= 2, own_hidden
+
         print("[PASS] Department Officer Scoping + Address/Landmark Intake + AI vs Real Photo Forensics + Per-Ticket Chat")
         print("\nALL 7 HACKFUSION EXTENSIONS + DEPARTMENT SCOPING VERIFIED SUCCESSFULLY!")
 

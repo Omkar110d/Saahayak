@@ -106,6 +106,9 @@ def _dispatch_nodemailer(
     smtp_from = (os.getenv("SMTP_FROM") or "").strip() or smtp_user or "saahayak-noreply@example.invalid"
     has_live_smtp = bool(smtp_host and smtp_user and smtp_pass and clean_to and "@" in clean_to and ".invalid" not in clean_to.lower())
 
+    if not has_live_smtp:
+        return _dispatch_smtp_python(to=to, subject=subject, text=text, html=html)
+
     if fire_and_forget and has_live_smtp:
         threading.Thread(
             target=_dispatch_nodemailer,
@@ -135,7 +138,7 @@ def _dispatch_nodemailer(
             cwd=str(BASE_DIR.parent),
             capture_output=True,
             text=True,
-            timeout=12,
+            timeout=20,
         )
         if proc.returncode == 0 and proc.stdout.strip():
             return json.loads(proc.stdout.strip().splitlines()[-1])
@@ -420,6 +423,102 @@ def _build_citizen_confirmation_html(
     )
 
 
+def _norm_chat_lang(raw_lang: str | None) -> str:
+    low = str(raw_lang or "en").strip().lower()
+    if low.startswith("mr"):
+        return "mr"
+    if low.startswith("hi") or low == "hinglish":
+        return "hi"
+    return "en"
+
+
+def record_in_app_chat_update(
+    db: Session,
+    *,
+    ticket_id: str,
+    message: str,
+    actor: str = "AI_SYSTEM",
+    language: str | None = "en",
+    channel_tag: str = "in-app-chat",
+    confidence: float = 1.0,
+    timestamp: datetime | None = None,
+) -> AuditLog:
+    """Append an in-app notification into the ticket's pinned complaint chat thread."""
+    lang = _norm_chat_lang(language)
+    entry = AuditLog(
+        ticket_id=ticket_id,
+        actor=actor,
+        model=f"{channel_tag}|{lang}",
+        confidence=round(max(0.0, min(1.0, float(confidence))), 4),
+        timestamp=timestamp or get_effective_now(db),
+        reasoning=message,
+        action_type="OFFICER_CHAT_UPDATE",
+    )
+    db.add(entry)
+    return entry
+
+
+def _format_identity_protected_intake_chat(
+    *,
+    lang: str,
+    ticket_id: str,
+    dept_label: str,
+    status: str,
+    sla_str: str,
+) -> str:
+    if lang == "mr":
+        return (
+            f"गोपनीय तक्रार नोंदवली ({ticket_id}): तुमची तक्रार {dept_label} कडे सोपवली आहे "
+            f"(स्थिती: {status}, लक्ष्य मुदत: {sla_str}). तुमची ओळख सुरक्षित ठेवण्यासाठी Email व SMS बंद ठेवले आहेत — "
+            "सर्व अपडेट्स व अधिकाऱ्यांचे संदेश थेट याच तक्रार चॅटमध्ये दिसतील."
+        )
+    if lang == "hi":
+        return (
+            f"गोपनीय शिकायत दर्ज ({ticket_id}): आपकी शिकायत {dept_label} को सौंपी गई है "
+            f"(स्थिति: {status}, लक्ष्य तिथि: {sla_str})। आपकी पहचान सुरक्षित रखने के लिए Email और SMS बंद रखे गए हैं — "
+            "सभी अपडेट और अधिकारी उत्तर सीधे इसी शिकायत चैट में दिखाई देंगे।"
+        )
+    return (
+        f"Confidential Complaint Registered ({ticket_id}): Assigned to {dept_label} "
+        f"(Status: {status}, Target Date: {sla_str}). To protect your identity, Email and SMS are turned off — "
+        "all updates and officer actions will appear directly in this complaint chat."
+    )
+
+
+def _format_identity_protected_status_chat(
+    *,
+    lang: str,
+    ticket_id: str,
+    dept_label: str,
+    officer_name: str,
+    status: str,
+    notes: str,
+    resolution_text: str | None,
+) -> str:
+    clean_notes = (notes or "").strip()
+    clean_res = (resolution_text or "").strip()
+    if lang == "mr":
+        msg = f"तक्रार अद्यतन ({ticket_id}) — {dept_label} ({officer_name}): स्थिती '{status}'."
+        if clean_notes:
+            msg += f" टीप: {clean_notes}."
+        if clean_res and clean_res != clean_notes:
+            msg += f" निवारण: {clean_res}"
+        return msg
+    if lang == "hi":
+        msg = f"शिकायत अपडेट ({ticket_id}) — {dept_label} ({officer_name}): स्थिति '{status}'।"
+        if clean_notes:
+            msg += f" नोट: {clean_notes}।"
+        if clean_res and clean_res != clean_notes:
+            msg += f" समाधान: {clean_res}"
+        return msg
+    msg = f"Complaint Update ({ticket_id}) — {dept_label} ({officer_name}): Status changed to '{status}'."
+    if clean_notes:
+        msg += f" Note: {clean_notes}."
+    if clean_res and clean_res != clean_notes:
+        msg += f" Resolution: {clean_res}"
+    return msg
+
+
 def _dispatch_citizen_notifications(
     *,
     db: Session,
@@ -433,6 +532,7 @@ def _dispatch_citizen_notifications(
     citizen_sms_body: str,
     status: str,
     now: datetime,
+    fire_and_forget: bool = True,
 ) -> tuple[str, str, dict[str, Any]]:
     """Send Email + SMS to citizen unless protected/invalid, and record WebhookReceipts."""
     email_target_masked = (
@@ -458,7 +558,7 @@ def _dispatch_citizen_notifications(
             subject=citizen_subject,
             text=citizen_email_body,
             html=citizen_email_html,
-            fire_and_forget=True,
+            fire_and_forget=fire_and_forget,
         )
     else:
         citizen_mail_res = {
@@ -500,7 +600,7 @@ def _dispatch_citizen_notifications(
         and ".invalid" not in resolved_phone.lower()
     )
     sms_res = (
-        _dispatch_sms(resolved_phone, citizen_sms_body, fire_and_forget=True)
+        _dispatch_sms(resolved_phone, citizen_sms_body, fire_and_forget=fire_and_forget)
         if can_sms
         else {
             "ok": True,
@@ -534,6 +634,7 @@ def _dispatch_citizen_notifications(
     )
 
     return email_channel, sms_channel, {
+        "in_app_chat_only": bool(identity_hiding),
         "email": {
             "channel": email_channel,
             "to": email_target_masked,
@@ -573,6 +674,7 @@ def execute_grievance_actions(
     effective_policy: dict[str, Any] | None = None,
     evidence_rationale: str | None = None,
     fallback_cases: list[dict[str, Any]] | None = None,
+    async_notifications: bool = True,
 ) -> dict[str, Any]:
     """
     Assign department & assignee, mutate Grievance status, write mandatory AI_SYSTEM
@@ -709,7 +811,7 @@ def execute_grievance_actions(
         "sla_deadline": grievance.sla_deadline,
         "escalation_alert_sent": grievance.escalation_alert_sent,
     }
-    webhook_dispatch = _dispatch_webhook(webhook_payload, fire_and_forget=True)
+    webhook_dispatch = _dispatch_webhook(webhook_payload, fire_and_forget=async_notifications)
     webhook_payload["simulated"] = webhook_dispatch.get("simulated", True)
     webhook_payload["dispatch"] = webhook_dispatch
     email_subject = f"[{grievance.urgency or 'MEDIUM'}] Grievance {grievance.ticket_id} - {status}"
@@ -724,7 +826,7 @@ def execute_grievance_actions(
         f"Policy Note: {policy_decision.reason}\n"
     )
     nodemailer_dept_res = _dispatch_nodemailer(
-        to=dept_email, subject=email_subject, text=email_text, fire_and_forget=True
+        to=dept_email, subject=email_subject, text=email_text, fire_and_forget=async_notifications
     )
 
     email_payload = {
@@ -845,7 +947,27 @@ def execute_grievance_actions(
         citizen_sms_body=citizen_sms_body,
         status=status,
         now=now,
+        fire_and_forget=async_notifications,
     )
+
+    if policy_decision.identity_hiding:
+        chat_lang = _norm_chat_lang(grievance.language)
+        record_in_app_chat_update(
+            db,
+            ticket_id=grievance.ticket_id,
+            actor="AI_SYSTEM",
+            language=chat_lang,
+            channel_tag="identity-protected-intake",
+            confidence=policy_decision.confidence,
+            timestamp=now,
+            message=_format_identity_protected_intake_chat(
+                lang=chat_lang,
+                ticket_id=grievance.ticket_id,
+                dept_label=dept_label,
+                status=status,
+                sla_str=sla_str,
+            ),
+        )
 
     db.commit()
     db.refresh(grievance)
@@ -873,6 +995,7 @@ def notify_citizen_status_update(
     custom_intro_text: str | None = None,
     custom_footer_banner: str | None = None,
     custom_sms_body: str | None = None,
+    emit_chat_update: bool = True,
 ) -> dict[str, Any]:
     """Notify the citizen via Email and SMS when an officer updates or resolves a grievance."""
     cat = (
@@ -969,7 +1092,28 @@ def notify_citizen_status_update(
         citizen_sms_body=sms_body,
         status=status,
         now=now,
+        fire_and_forget=False,
     )
+    if identity_hiding and emit_chat_update:
+        chat_lang = _norm_chat_lang(grievance.language)
+        record_in_app_chat_update(
+            db,
+            ticket_id=grievance.ticket_id,
+            actor="HUMAN_OFFICER",
+            language=chat_lang,
+            channel_tag="identity-protected-update",
+            confidence=1.0,
+            timestamp=now,
+            message=_format_identity_protected_status_chat(
+                lang=chat_lang,
+                ticket_id=grievance.ticket_id,
+                dept_label=dept_label,
+                officer_name=officer_name,
+                status=status,
+                notes=notes,
+                resolution_text=grievance.resolution_text,
+            ),
+        )
     db.commit()
     return notifications
 
@@ -1175,6 +1319,7 @@ class ActionExecutorAgent(BaseAgent):
         effective_policy: dict[str, Any] | None = None,
         evidence_rationale: str | None = None,
         fallback_cases: list[dict[str, Any]] | None = None,
+        async_notifications: bool = True,
     ) -> dict[str, Any]:
         return execute_grievance_actions(
             db=db,
@@ -1190,6 +1335,7 @@ class ActionExecutorAgent(BaseAgent):
             effective_policy=effective_policy,
             evidence_rationale=evidence_rationale,
             fallback_cases=fallback_cases,
+            async_notifications=async_notifications,
         )
 
 

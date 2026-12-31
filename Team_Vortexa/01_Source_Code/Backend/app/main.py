@@ -34,6 +34,7 @@ from app.agents.actions import (  # noqa: E402
     _dispatch_webhook,
     notify_citizen_status_update,
     notify_department_supervisor_prebreach,
+    record_in_app_chat_update,
     record_status_transition,
     send_password_reset_email,
 )
@@ -1660,6 +1661,7 @@ def _run_background_submission_pipeline(
             image_base64=payload.image_base64,
             draft_advisory_note=draft_advisory_note,
             existing_grievance=grievance,
+            async_notifications=False,
         )
         _attach_submission_artifacts(
             db=db,
@@ -1891,12 +1893,27 @@ def _enrich_serialized_tasks(db: Session, items: list[dict[str, Any]]) -> list[d
     ticket_ids = [i["ticket_id"] for i in items]
     all_tasks = db.query(GrievanceTask).filter(GrievanceTask.ticket_id.in_(ticket_ids)).all()
     dept_map = {d.department_id: d for d in db.query(Department).all()}
+    chat_counts: dict[str, int] = {}
+    owner_tids = [i["ticket_id"] for i in items if i.get("is_owner")]
+    if owner_tids:
+        chat_rows = (
+            db.query(AuditLog.ticket_id, func.count(AuditLog.id))
+            .filter(
+                AuditLog.ticket_id.in_(owner_tids),
+                AuditLog.action_type == "OFFICER_CHAT_UPDATE",
+            )
+            .group_by(AuditLog.ticket_id)
+            .all()
+        )
+        chat_counts = {tid: int(cnt) for tid, cnt in chat_rows}
     grouped: dict[str, list[dict[str, Any]]] = {}
     for t in all_tasks:
         grouped.setdefault(t.ticket_id, []).append(serialize_task(t, dept_map))
     for i in items:
         tlist = grouped.get(i["ticket_id"], [])
         i["tasks"] = tlist
+        if i.get("is_owner"):
+            i["chat_update_count"] = chat_counts.get(i["ticket_id"], 0)
         ordered_depts: list[str] = []
         if i.get("department_id"):
             ordered_depts.append(i["department_id"])
@@ -2057,6 +2074,23 @@ def dispute_grievance(
         event_name="DISPUTED_REOPENED",
         extra_payload={"routed_to": "HUMAN_REVIEW", "reason": payload.reason, **esc_info},
     )
+    cat_row = (
+        db.query(CategoryMaster).filter(CategoryMaster.category_id == grievance.category_id).first()
+        if grievance.category_id
+        else None
+    )
+    if cat_row and cat_row.identity_hiding:
+        record_in_app_chat_update(
+            db,
+            ticket_id=grievance.ticket_id,
+            actor="AI_SYSTEM",
+            language=grievance.language,
+            channel_tag="identity-protected-dispute",
+            message=(
+                f"Dispute Reopened ({grievance.ticket_id}): Escalated to Level {esc_info['to_level']} "
+                f"({esc_info['new_owner']}). Reason recorded: {payload.reason}"
+            ),
+        )
     db.commit()
     db.refresh(grievance)
 
@@ -2303,6 +2337,30 @@ def reassign_grievance(
             action_type="HUMAN_OFFICER_REASSIGN",
         )
     )
+    cat_row = (
+        db.query(CategoryMaster).filter(CategoryMaster.category_id == grievance.category_id).first()
+        if grievance.category_id
+        else None
+    )
+    if cat_row and cat_row.identity_hiding:
+        new_dept = (
+            db.query(Department).filter(Department.department_id == grievance.department_id).first()
+            if grievance.department_id
+            else None
+        )
+        dept_label = new_dept.department_name if new_dept else (grievance.department_id or "Assigned Department")
+        record_in_app_chat_update(
+            db,
+            ticket_id=grievance.ticket_id,
+            actor="HUMAN_OFFICER",
+            language=grievance.language,
+            channel_tag="identity-protected-reassign",
+            message=(
+                f"Department Update ({grievance.ticket_id}): Assigned to {dept_label} "
+                f"by {payload.officer_name}."
+                + (f" Note: {payload.notes}" if payload.notes else "")
+            ),
+        )
     db.commit()
     db.refresh(grievance)
     return {"ticket": _serialize_single_grievance(db, grievance, include_pii=True)}
@@ -2445,7 +2503,7 @@ def update_grievance_sla_days(
     db.add(
         AuditLog(
             ticket_id=grievance.ticket_id,
-            actor=f"OFFICER ({dept_name})",
+            actor="HUMAN_OFFICER",
             model=f"officer-sla-update|{lang}",
             confidence=1.0,
             timestamp=now_eff,
@@ -2470,6 +2528,7 @@ def update_grievance_sla_days(
             f"Saahayak SLA Update ({grievance.ticket_id}): {dept_name} updated resolution window "
             f"from {prev_sla_days}d to {new_sla_days}d (Due {deadline_date})."
         ),
+        emit_chat_update=False,
     )
     webhook_res = _record_department_webhook_event(
         db=db,
@@ -3855,6 +3914,24 @@ def submit_repair_verification(
             action_type="REPAIR_EVIDENCE_VERIFIED" if not report["requires_human_review"] else "REPAIR_EVIDENCE_FLAGGED_HUMAN_REVIEW",
         )
     )
+    cat_row = (
+        db.query(CategoryMaster).filter(CategoryMaster.category_id == grievance.category_id).first()
+        if grievance.category_id
+        else None
+    )
+    if cat_row and cat_row.identity_hiding:
+        record_in_app_chat_update(
+            db,
+            ticket_id=grievance.ticket_id,
+            actor="HUMAN_OFFICER" if not report["requires_human_review"] else "AI_SYSTEM",
+            language=grievance.language,
+            channel_tag="identity-protected-repair",
+            timestamp=now_eff,
+            message=(
+                f"Complaint Update ({grievance.ticket_id}): Status is now '{grievance.status}'. "
+                f"{payload.officer_note.strip() or report['what_changed']}"
+            ),
+        )
     db.commit()
     db.refresh(grievance)
     return {

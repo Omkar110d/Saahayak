@@ -1255,6 +1255,7 @@ export default function CitizenPortal({
   useEffect(() => {
     const tid = lastSubmittedResult?.ticket?.ticket_id;
     if (!tid) return;
+    loadTicketChat(tid);
     const fresh = grievances.find((g) => g.ticket_id === tid);
     if (!fresh) return;
     setLastSubmittedResult((prev) => {
@@ -1265,6 +1266,7 @@ export default function CitizenPortal({
         fresh.status !== cur.status ||
         fresh.policy_gate_reason !== cur.policy_gate_reason ||
         fresh.sla_deadline !== cur.sla_deadline ||
+        fresh.chat_update_count !== cur.chat_update_count ||
         (fresh.tasks?.length || 0) !== (cur.tasks?.length || 0);
       if (!changed) return prev;
       return {
@@ -1279,10 +1281,10 @@ export default function CitizenPortal({
         },
       };
     });
-  }, [grievances, lastSubmittedResult?.ticket?.ticket_id]);
+  }, [grievances, lastSubmittedResult?.ticket?.ticket_id, loadTicketChat]);
 
   useEffect(() => {
-    const tid = selectedTicket?.ticket_id;
+    const tid = selectedTicket?.ticket_id || lastSubmittedResult?.ticket?.ticket_id;
     if (!tid) return undefined;
     const syncSelected = () => {
       loadTicketChat(tid);
@@ -1295,7 +1297,7 @@ export default function CitizenPortal({
       window.removeEventListener("focus", onFocus);
       clearInterval(poll);
     };
-  }, [selectedTicket?.ticket_id, loadTicketChat, onDataChanged]);
+  }, [selectedTicket?.ticket_id, lastSubmittedResult?.ticket?.ticket_id, loadTicketChat, onDataChanged]);
 
   useEffect(() => {
     persistPendingQueue(pendingQueue);
@@ -2583,19 +2585,26 @@ export default function CitizenPortal({
       voiceReplyEnabled,
     });
     const confirmLang = res.ticket?.language || "en";
+    const isIdentityProtected = Boolean(res.ticket?.identity_hiding);
     const confirmMsg = viaRetry
       ? `Queued submission synced cleanly as ${res.ticket.ticket_id} (replayed=${Boolean(res.replayed)}; zero duplicates created).`
-      : res?.background_processing
+      : isIdentityProtected
         ? confirmLang === "mr"
-          ? `तुमची तक्रार ${res.ticket.ticket_id} त्वरित नोंदवली आहे! पार्श्वभूमीत AI पडताळणी, संबंधित गट तपासणी, SLA अंदाज आणि Email/SMS पुष्टी सुरू आहे.`
+          ? `तुमची गोपनीय तक्रार ${res.ticket.ticket_id} नोंदवली आहे! ओळख सुरक्षित ठेवण्यासाठी Email व SMS पाठवले जाणार नाहीत — सर्व अपडेट्स थेट याच तक्रार चॅटमध्ये दिसतील.`
           : confirmLang === "hi"
-            ? `आपकी शिकायत ${res.ticket.ticket_id} तुरंत दर्ज हो गई है! बैकग्राउंड में AI सत्यापन, डुप्लिकेट क्लस्टरिंग, SLA आकलन और Email/SMS पुष्टि चल रही है।`
-            : `Ticket ${res.ticket.ticket_id} submitted! AI verification, duplicate clustering, SLA forecasting & Email/SMS confirmations are running in the background.`
-        : confirmLang === "mr"
-          ? `तुमची तक्रार ${res.ticket.ticket_id} यशस्वीरित्या नोंदवली गेली आहे. तुम्हाला Email आणि SMS द्वारे पुष्टी पाठवली आहे आणि लवकरच पुढील अपडेट्स मिळतील.`
-          : confirmLang === "hi"
-            ? `आपकी शिकायत ${res.ticket.ticket_id} सफलतापूर्वक दर्ज हो गई है। आपको Email और SMS के माध्यम से पुष्टि भेज दी गई है और जल्द ही आगे के अपडेट मिलेंगे।`
-            : `Ticket ${res.ticket.ticket_id} has been submitted! Email & SMS confirmations have been sent, and you will receive updates as soon as possible.`;
+            ? `आपकी गोपनीय शिकायत ${res.ticket.ticket_id} दर्ज हो गई है! आपकी पहचान सुरक्षित रखने के लिए Email और SMS बंद रखे गए हैं — सभी अपडेट सीधे यहीं शिकायत चैट में मिलेंगे।`
+            : `Confidential Ticket ${res.ticket.ticket_id} submitted! To protect your identity, Email & SMS are disabled — all status updates will appear directly in your complaint chat here.`
+        : res?.background_processing
+          ? confirmLang === "mr"
+            ? `तुमची तक्रार ${res.ticket.ticket_id} त्वरित नोंदवली आहे! पार्श्वभूमीत AI पडताळणी, संबंधित गट तपासणी, SLA अंदाज आणि Email/SMS पुष्टी सुरू आहे.`
+            : confirmLang === "hi"
+              ? `आपकी शिकायत ${res.ticket.ticket_id} तुरंत दर्ज हो गई है! बैकग्राउंड में AI सत्यापन, डुप्लिकेट क्लस्टरिंग, SLA आकलन और Email/SMS पुष्टि चल रही है।`
+              : `Ticket ${res.ticket.ticket_id} submitted! AI verification, duplicate clustering, SLA forecasting & Email/SMS confirmations are running in the background.`
+          : confirmLang === "mr"
+            ? `तुमची तक्रार ${res.ticket.ticket_id} यशस्वीरित्या नोंदवली गेली आहे. तुम्हाला Email आणि SMS द्वारे पुष्टी पाठवली आहे आणि लवकरच पुढील अपडेट्स मिळतील.`
+            : confirmLang === "hi"
+              ? `आपकी शिकायत ${res.ticket.ticket_id} सफलतापूर्वक दर्ज हो गई है। आपको Email और SMS के माध्यम से पुष्टि भेज दी गई है और जल्द ही आगे के अपडेट मिलेंगे।`
+              : `Ticket ${res.ticket.ticket_id} has been submitted! Email & SMS confirmations have been sent, and you will receive updates as soon as possible.`;
     const msgIdx = messages.length;
     setMessages((prev) => [
       ...prev,
@@ -2608,14 +2617,19 @@ export default function CitizenPortal({
     if (voiceReplyEnabled && !viaRetry) {
       speakAssistantText(confirmMsg, confirmLang, null, "audio/mpeg", msgIdx);
     }
+    if (res?.ticket?.ticket_id) {
+      loadTicketChat(res.ticket.ticket_id).catch(() => {});
+    }
     // Refresh background lists without blocking the submit button / confirmation completion
     Promise.all([onDataChanged(), loadSavedDrafts()]).catch(() => {});
     if (res?.background_processing) {
       setTimeout(() => {
         onDataChanged().catch(() => {});
+        if (res?.ticket?.ticket_id) loadTicketChat(res.ticket.ticket_id).catch(() => {});
       }, 3500);
       setTimeout(() => {
         onDataChanged().catch(() => {});
+        if (res?.ticket?.ticket_id) loadTicketChat(res.ticket.ticket_id).catch(() => {});
       }, 8500);
     }
   };
@@ -3302,7 +3316,13 @@ export default function CitizenPortal({
           {msg.action_type === "OFFICER_CHAT_UPDATE" && (
             <div className="inline-flex items-center gap-1.5 font-mono text-[10.5px] font-bold text-[#28645b] bg-white border border-[#28645b]/30 px-2 py-0.5 rounded-full">
               <Clock className="w-3 h-3" />
-              <span>{msg.actor || "DEPARTMENT OFFICER UPDATE"}</span>
+              <span>
+                {msg.actor === "HUMAN_OFFICER"
+                  ? "OFFICER UPDATE"
+                  : msg.actor === "AI_SYSTEM"
+                    ? "IN-APP NOTIFICATION"
+                    : msg.actor || "COMPLAINT UPDATE"}
+              </span>
             </div>
           )}
           <p className="whitespace-pre-line">{msg.text}</p>
@@ -3598,6 +3618,11 @@ export default function CitizenPortal({
                       </span>
                       <span className="font-mono text-[10.5px] text-[#647478] truncate">
                         {t.ticket_id} • {t.status}
+                        {Number(t.chat_update_count || 0) > 0 && (
+                          <span className="text-[#28645b] font-semibold">
+                            {" "}• {t.chat_update_count} update{t.chat_update_count === 1 ? "" : "s"}
+                          </span>
+                        )}
                       </span>
                     </button>
                   );
@@ -4311,23 +4336,45 @@ export default function CitizenPortal({
 
                 {/* Inline Submitted Ticket Result Card */}
                 {activeDisplayedTicket && !draft && (
-                  <TicketSummaryCard
-                    ticket={activeDisplayedTicket}
-                    metadata={metadata}
-                    extraResult={lastSubmittedResult}
-                    disputeTicketId={disputeTicketId}
-                    disputeReason={disputeReason}
-                    disputing={disputing}
-                    confirmingResolution={confirmingResolution}
-                    onStartDispute={(tid) => {
-                      setDisputeTicketId(disputeTicketId === tid ? null : tid);
-                      setDisputeReason("");
-                    }}
-                    onDisputeReasonChange={setDisputeReason}
-                    onSubmitDispute={handleDisputeSubmit}
-                    onConfirmResolution={handleConfirmResolution}
-                    onSubmitFollowup={handleSubmitFollowupAnswers}
-                  />
+                  <div className="space-y-3">
+                    <TicketSummaryCard
+                      ticket={activeDisplayedTicket}
+                      metadata={metadata}
+                      extraResult={lastSubmittedResult}
+                      disputeTicketId={disputeTicketId}
+                      disputeReason={disputeReason}
+                      disputing={disputing}
+                      confirmingResolution={confirmingResolution}
+                      onStartDispute={(tid) => {
+                        setDisputeTicketId(disputeTicketId === tid ? null : tid);
+                        setDisputeReason("");
+                      }}
+                      onDisputeReasonChange={setDisputeReason}
+                      onSubmitDispute={handleDisputeSubmit}
+                      onConfirmResolution={handleConfirmResolution}
+                      onSubmitFollowup={handleSubmitFollowupAnswers}
+                      onOpenChat={() => selectComplaintFromHistory(activeDisplayedTicket)}
+                    />
+                    {(ticketChats[activeDisplayedTicket.ticket_id] || []).length > 0 && (
+                      <div className="space-y-2.5 pt-1">
+                        <div className="flex items-center justify-between px-1">
+                          <span className="v-chip">
+                            <span className="w-1.5 h-1.5 rounded-full bg-[#28645b]" />
+                            <span>
+                              In-App Notifications &amp; Updates • {activeDisplayedTicket.ticket_id}
+                            </span>
+                          </span>
+                        </div>
+                        {(ticketChats[activeDisplayedTicket.ticket_id] || []).map((msg, i) =>
+                          renderChatBubble(
+                            msg,
+                            msg.id || msg.clientTurnId || `inline-${activeDisplayedTicket.ticket_id}-${i}`,
+                            `inline-${activeDisplayedTicket.ticket_id}-${i}`
+                          )
+                        )}
+                      </div>
+                    )}
+                  </div>
                 )}
               </>
                 )}
@@ -4392,6 +4439,7 @@ function TicketSummaryCard({
   onSubmitDispute,
   onConfirmResolution,
   onSubmitFollowup,
+  onOpenChat,
 }) {
   const [followupValues, setFollowupValues] = useState({});
   const [savingFollowup, setSavingFollowup] = useState(false);
@@ -4511,10 +4559,10 @@ function TicketSummaryCard({
       </p>
 
       {ticket.identity_hiding && (
-        <div className="flex flex-wrap gap-1.5 text-[11px]">
-          <span className="v-chip">
-            <Lock className="w-3 h-3 text-[#0d2429]" />
-            <span className="text-[#0d2429]">Identity Protected</span>
+        <div className="p-2.5 rounded-xl bg-[#edf0e9] border border-[#28645b]/35 font-mono text-xs text-[#0d2429] flex items-start gap-2">
+          <Lock className="w-4 h-4 text-[#28645b] shrink-0 mt-0.5" />
+          <span>
+            <strong>Identity Protected (Chat-Only Alerts):</strong> Email &amp; SMS alerts are turned off to protect your privacy. All updates and officer replies appear directly in your complaint chat.
           </span>
         </div>
       )}
@@ -4674,6 +4722,16 @@ function TicketSummaryCard({
           <History className="w-3.5 h-3.5 text-[#28645b]" />
           <span>{showTimeline ? "Hide History" : "Status History"}</span>
         </button>
+        {onOpenChat && (
+          <button
+            type="button"
+            onClick={onOpenChat}
+            className="btn-pill btn-dark px-3 py-1.5 font-mono text-xs"
+          >
+            <Bot className="w-3.5 h-3.5 text-[#d8f27b]" />
+            <span>Open Complaint Chat</span>
+          </button>
+        )}
       </div>
 
       {showTimeline && (
