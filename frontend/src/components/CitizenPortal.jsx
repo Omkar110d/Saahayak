@@ -1,6 +1,5 @@
 import React, { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
 import {
-  AlertCircle,
   AlertTriangle,
   ArrowUp,
   Bot,
@@ -10,28 +9,23 @@ import {
   FileText,
   History,
   Image as ImageIcon,
-  Layers,
   LocateFixed,
   Lock,
-  Mail,
   Mic,
   PanelLeftClose,
   PanelLeftOpen,
   Paperclip,
-  Phone,
   Plus,
   RefreshCw,
   RotateCcw,
   Save,
   Search,
-  ShieldAlert,
   ShieldCheck,
   SquarePen,
   Undo2,
   User,
   Volume2,
   VolumeX,
-  Wifi,
   WifiOff,
   X,
 } from "lucide-react";
@@ -293,9 +287,6 @@ function DynamicFieldInput({ field, value, onChange, missingNote }) {
       <label htmlFor={inputId} className="block font-mono text-[10.5px] leading-snug text-[#647478]">
         {labelText}
         {field.required && <span className="text-[#0d2429] ml-0.5">*</span>}
-        <span className="ml-1.5 text-[10px] text-[#28645b]">
-          ({field.field_id})
-        </span>
       </label>
       {ftype === "boolean" ? (
         <select
@@ -421,7 +412,7 @@ function getConfirmationLocale(langCode) {
         "AI Recommendation: Uncertain / Mismatch (Human Review) / AI मत: अनिश्चित (मानवी पुनरावलोकन)",
       cancel: "Cancel / रद्द करा",
       submit: "Confirm & Submit Grievance / तक्रार निश्चित करून सबमिट करा",
-      submitting: "Running Agent Pipeline... / तक्रार पाठवली जात आहे...",
+      submitting: "Submitting grievance... / तक्रार पाठवली जात आहे...",
     };
   }
 
@@ -485,7 +476,7 @@ function getConfirmationLocale(langCode) {
         "AI Recommendation: Uncertain / Mismatch (Human Review) / AI सुझाव: अनिश्चित (अधिकारी समीक्षा)",
       cancel: "Cancel / रद्द करें",
       submit: "Confirm & Submit Grievance / शिकायत पुष्टि कर सबमिट करें",
-      submitting: "Running Agent Pipeline... / शिकायत भेजी जा रही है...",
+      submitting: "Submitting grievance... / शिकायत भेजी जा रही है...",
     };
   }
 
@@ -499,7 +490,7 @@ function getConfirmationLocale(langCode) {
     confTag: "Confidence",
     sensitiveTitle: "Sensitive / Identity-Protected Category Detected:",
     sensitiveBody:
-      "Your name and contact will be masked in the officer queue, and auto-closure is blocked by the Policy Gate.",
+      "Your name and contact will be masked in the officer queue, and this complaint requires human officer review.",
     missingTitle: "Details Still Missing (Speak via Mic or Enter Manually Below):",
     missingTaluka:
       "Which taluka in Nanded district is affected (select below or speak it in chat)?",
@@ -691,10 +682,8 @@ export default function CitizenPortal({
       : ""
   );
 
-  // Offline resilience & idempotency queue (Extension 05)
-  const [offlineSimulated, setOfflineSimulated] = useState(() =>
-    Boolean(initialSaved?.offlineSimulated)
-  );
+  // Offline resilience & real network drop recovery
+  const offlineSimulated = false;
   const [pendingIntakeTurn, setPendingIntakeTurn] = useState(() =>
     !initialSaved?.explicitNewChat && initialSaved?.pendingIntakeTurn
       ? initialSaved.pendingIntakeTurn
@@ -944,7 +933,6 @@ export default function CitizenPortal({
         saved.ticketChats && typeof saved.ticketChats === "object" ? saved.ticketChats : {}
       );
       setPendingTicketChatTurn(saved.pendingTicketChatTurn || null);
-      setOfflineSimulated(Boolean(saved.offlineSimulated));
       setCitizenName(saved.citizenName || user?.name || "");
       setCitizenContact(saved.citizenContact || user?.contact || "");
       setCitizenEmail(saved.citizenEmail || user?.email || "");
@@ -984,7 +972,6 @@ export default function CitizenPortal({
         saved?.ticketChats && typeof saved.ticketChats === "object" ? saved.ticketChats : {}
       );
       setPendingTicketChatTurn(saved?.pendingTicketChatTurn || null);
-      setOfflineSimulated(Boolean(saved?.offlineSimulated));
     }
   }, [sessionStorageKey, user?.name, user?.contact, user?.email]);
 
@@ -2845,27 +2832,6 @@ export default function CitizenPortal({
     return res;
   };
 
-  const handleVerifyIdempotentRetry = async (ticket) => {
-    if (!ticket?.idempotency_key) return;
-    setError("");
-    const res = await api.confirmGrievance({
-      citizen_name: ticket.citizen_name || citizenName || "Citizen",
-      raw_input: ticket.raw_input || ticket.description || "Idempotency verification check",
-      category_id: ticket.category_id || "C001",
-      description: ticket.description || "Idempotency verification check",
-      idempotency_key: ticket.idempotency_key,
-    });
-    setOfflineNotice(
-      `Idempotent Retry Verified: Server returned same Ticket ${res.ticket?.ticket_id} (replayed=${Boolean(res.replayed)}, 0 duplicates created).`
-    );
-  };
-
-  const handleSimulateDuplicateReport = async (ticket) => {
-    const duplicateRaw = `Repeated citizen report: ${ticket.description || ticket.raw_input} (urgent follow-up)`;
-    setSelectedTicket(null);
-    await runDraftExtraction(duplicateRaw, []);
-  };
-
   const handleDisputeSubmit = async (ticketId) => {
     if (!disputeReason.trim() || disputing) return;
     setError("");
@@ -3188,7 +3154,7 @@ export default function CitizenPortal({
           <div className="flex items-center gap-2">
             <button
               type="button"
-              disabled={offlineSimulated || loadingTicketChat}
+              disabled={loadingTicketChat}
               onClick={() => {
                 resumingTicketTurnIdRef.current = null;
                 executePendingTicketChatTurn(pendingTicketChatTurn);
@@ -3196,7 +3162,7 @@ export default function CitizenPortal({
               className="btn-pill btn-dark px-3 py-1.5 font-mono text-[11px] disabled:opacity-40"
             >
               <RefreshCw className="w-3.5 h-3.5" />
-              {offlineSimulated ? "SWITCH TO ONLINE TO SEND" : "RETRY MESSAGE"}
+              RETRY MESSAGE
             </button>
             <button
               type="button"
@@ -3412,12 +3378,12 @@ export default function CitizenPortal({
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="font-mono text-[#b45309] flex items-center gap-1.5 uppercase">
             <WifiOff className="w-4 h-4 text-[#b45309]" />
-            Pending Offline Message ({pendingIntakeTurn.id})
+            Pending Offline Message
           </div>
           <div className="flex items-center gap-2">
             <button
               type="button"
-              disabled={offlineSimulated || loadingDraft}
+              disabled={loadingDraft}
               onClick={() => {
                 resumingTurnIdRef.current = null;
                 executePendingIntakeTurn(pendingIntakeTurn);
@@ -3425,7 +3391,7 @@ export default function CitizenPortal({
               className="btn-pill btn-dark px-3 py-1.5 font-mono text-[11px] disabled:opacity-40"
             >
               <RefreshCw className="w-3.5 h-3.5" />
-              {offlineSimulated ? "SWITCH TO ONLINE TO SEND" : "RETRY MESSAGE"}
+              RETRY MESSAGE
             </button>
             <button
               type="button"
@@ -3455,16 +3421,12 @@ export default function CitizenPortal({
           </div>
           <button
             type="button"
-            disabled={offlineSimulated || retryingQueue}
+            disabled={retryingQueue}
             onClick={() => handleRetryPendingItem(null)}
             className="btn-pill btn-dark px-3 py-1.5 font-mono text-[11px] disabled:opacity-40"
           >
             <RefreshCw className={`w-3.5 h-3.5 ${retryingQueue ? "animate-spin" : ""}`} />
-            {retryingQueue
-              ? "SYNCING..."
-              : offlineSimulated
-                ? "SWITCH TO ONLINE TO RETRY"
-                : "RETRY ALL PENDING"}
+            {retryingQueue ? "SYNCING..." : "RETRY ALL PENDING"}
           </button>
         </div>
         <div className="space-y-2">
@@ -3636,12 +3598,6 @@ export default function CitizenPortal({
                       </span>
                       <span className="font-mono text-[10.5px] text-[#647478] truncate">
                         {t.ticket_id} • {t.status}
-                        {t.escalation_alert_sent &&
-                        !["resolved", "closed", "not approved", "rejected", "declined", "auto_resolved"].includes(
-                          String(t.status || "").trim().toLowerCase()
-                        )
-                          ? " • SLA ALERT"
-                          : ""}
                       </span>
                     </button>
                   );
@@ -3698,31 +3654,6 @@ export default function CitizenPortal({
                 </span>
               </span>
             )}
-            <button
-              type="button"
-              onClick={() => {
-                resumingTurnIdRef.current = null;
-                resumingTicketTurnIdRef.current = null;
-                setOfflineSimulated((v) => !v);
-              }}
-              title="Toggle simulated offline disconnect mode to test idempotent retry queue"
-              className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full border font-mono text-[11px] uppercase transition ${offlineSimulated
-                ? "bg-[#fdeaea] border-[#b91c1c]/60 text-[#991b1b]"
-                : "bg-[#edf0e9] border-[#15803d]/45 text-[#15803d] hover:border-[#15803d]"
-                }`}
-            >
-              {offlineSimulated ? (
-                <>
-                  <WifiOff className="w-3.5 h-3.5" />
-                  <span>Offline (Sim)</span>
-                </>
-              ) : (
-                <>
-                  <Wifi className="w-3.5 h-3.5" />
-                  <span>Online</span>
-                </>
-              )}
-            </button>
 
             {selectedTicket && (
               <button
@@ -3806,9 +3737,7 @@ export default function CitizenPortal({
                       onDisputeReasonChange={setDisputeReason}
                       onSubmitDispute={handleDisputeSubmit}
                       onConfirmResolution={handleConfirmResolution}
-                      onSimulateDuplicate={handleSimulateDuplicateReport}
                       onSubmitFollowup={handleSubmitFollowupAnswers}
-                      onVerifyIdempotent={handleVerifyIdempotentRetry}
                     />
 
                     <div className="flex items-center justify-between px-1 pt-1">
@@ -3893,23 +3822,13 @@ export default function CitizenPortal({
                             {t.title}
                           </h3>
                         </div>
-                        <div className="flex items-center gap-1.5 shrink-0">
-                          <span className="v-chip py-0.5 text-[10px]">
-                            <span className="w-1.5 h-1.5 rounded-full bg-[#b9c6db]" />
-                            <span>{t.langTag}: {draft.language}</span>
-                          </span>
-                          <span className="v-chip py-0.5 text-[10px]">
-                            <span className="w-1.5 h-1.5 rounded-full bg-[#15803d]" />
-                            <span>{t.confTag}: {(draft.confidence * 100).toFixed(0)}%</span>
-                          </span>
-                        </div>
                       </div>
 
                       {Array.isArray(draft.security_flags) && draft.security_flags.length > 0 && (
                         <div className="flex items-center gap-2 px-3 py-1.5 rounded-xl bg-[#fceee6] border border-[#f2b59b] font-mono text-[11px] text-[#6e3116]">
                           <ShieldCheck className="w-3.5 h-3.5 shrink-0 text-[#c25e31]" />
                           <span className="truncate">
-                            <strong>SECURITY GUARDRAIL:</strong> Untrusted instruction phrasing stripped ({draft.security_flags.map((f) => (typeof f === "string" ? f : f.code || f.reason || "BLOCKED")).join(", ")}).
+                            <strong>Input Notice:</strong> Non-complaint instruction text was filtered so your grievance stays valid.
                           </span>
                         </div>
                       )}
@@ -4016,10 +3935,10 @@ export default function CitizenPortal({
                                 </label>
                                 <span
                                   className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-full bg-[#edf0e9] border border-[#dfe3dc] font-mono text-[9.5px] text-[#28645b] shrink-0"
-                                  title="Assigned automatically from dataset; read-only"
+                                  title="Assigned automatically for your complaint"
                                 >
                                   <Lock className="w-2.5 h-2.5" />
-                                  <span>Dataset Auto</span>
+                                  <span>Locked</span>
                                 </span>
                               </div>
                               <div
@@ -4050,15 +3969,15 @@ export default function CitizenPortal({
                                 </label>
                                 <span
                                   className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-full bg-[#edf0e9] border border-[#dfe3dc] font-mono text-[9.5px] text-[#28645b] shrink-0"
-                                  title="Calculated purely from CategoryMaster & history datasets; read-only"
+                                  title="Set automatically based on grievance severity"
                                 >
                                   <Lock className="w-2.5 h-2.5" />
-                                  <span>From Dataset</span>
+                                  <span>Locked</span>
                                 </span>
                               </div>
                               <div
                                 aria-readonly="true"
-                                title="Urgency is computed purely from the dataset and cannot be edited by citizens"
+                                title="Urgency is set automatically based on grievance severity"
                                 className="w-full bg-[#edf0e9]/65 rounded-xl border border-[#dfe3dc] px-3 py-1.5 font-mono text-xs text-[#0d2429] flex items-center gap-2 cursor-not-allowed select-none"
                               >
                                 <span
@@ -4229,10 +4148,10 @@ export default function CitizenPortal({
                                 <div className="p-2.5 rounded-xl bg-[#f7f6f1] border border-[#dfe3dc] space-y-1.5">
                                   <div className="flex flex-wrap items-center justify-between gap-2">
                                     <span className="font-mono text-[10px] font-semibold uppercase tracking-wider text-[#28645b]">
-                                      Policy Fields ({metadata?.active_policy_version || "V1"})
+                                      Additional Details
                                     </span>
                                     <span className="font-mono text-[10px] text-[#647478]">
-                                      Fill now or follow up later
+                                      Fill now or update later on your complaint
                                     </span>
                                   </div>
                                   <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 items-end">
@@ -4407,9 +4326,7 @@ export default function CitizenPortal({
                     onDisputeReasonChange={setDisputeReason}
                     onSubmitDispute={handleDisputeSubmit}
                     onConfirmResolution={handleConfirmResolution}
-                    onSimulateDuplicate={handleSimulateDuplicateReport}
                     onSubmitFollowup={handleSubmitFollowupAnswers}
-                    onVerifyIdempotent={handleVerifyIdempotentRetry}
                   />
                 )}
               </>
@@ -4447,10 +4364,25 @@ export default function CitizenPortal({
   );
 }
 
+function formatCitizenDate(rawIso) {
+  if (!rawIso) return "";
+  const s = String(rawIso).trim();
+  const parsed = new Date(s);
+  if (!Number.isNaN(parsed.getTime())) {
+    return parsed.toLocaleString(undefined, {
+      day: "2-digit",
+      month: "short",
+      year: "numeric",
+      hour: "2-digit",
+      minute: "2-digit",
+    });
+  }
+  return s.slice(0, 16).replace("T", " ");
+}
+
 function TicketSummaryCard({
   ticket,
   metadata,
-  extraResult,
   disputeTicketId,
   disputeReason,
   disputing,
@@ -4459,9 +4391,7 @@ function TicketSummaryCard({
   onDisputeReasonChange,
   onSubmitDispute,
   onConfirmResolution,
-  onSimulateDuplicate,
   onSubmitFollowup,
-  onVerifyIdempotent,
 }) {
   const [followupValues, setFollowupValues] = useState({});
   const [savingFollowup, setSavingFollowup] = useState(false);
@@ -4531,6 +4461,22 @@ function TicketSummaryCard({
   const securityFlags = Array.isArray(ticket.security_flags) ? ticket.security_flags : [];
   const missingFields = Array.isArray(ticket.missing_fields) ? ticket.missing_fields : [];
   const linkedTasks = Array.isArray(ticket.tasks) ? ticket.tasks : [];
+  const rawAttachments = Array.isArray(ticket.attachments) ? ticket.attachments : [];
+  const seenAttachmentNames = new Set();
+  const uniqueAttachments = rawAttachments.filter((f) => {
+    const nm = String(f?.name || "").trim();
+    if (!nm || nm === "photo_verification") return false;
+    const key = nm.toLowerCase();
+    if (seenAttachmentNames.has(key)) return false;
+    seenAttachmentNames.add(key);
+    return true;
+  });
+  const canDispute =
+    ticket.status !== "DISPUTED_REOPENED" &&
+    (["resolved", "closed", "auto_resolved", "not approved", "rejected", "declined"].includes(
+      String(ticket.status || "").trim().toLowerCase()
+    ) ||
+      Boolean(ticket.resolution_text));
 
   return (
     <div className="card-paper p-5 space-y-3.5">
@@ -4557,58 +4503,27 @@ function TicketSummaryCard({
               <span>{ticket.approval_label}</span>
             </span>
           )}
-          <span className="v-chip">
-            <span>POLICY {ticket.policy_version || "V1"} • L{ticket.escalation_level || 1}</span>
-          </span>
         </div>
-        {extraResult?.trace_id && (
-          <span className="font-mono text-[11px] text-[#647478]">
-            TRACE: {extraResult.trace_id}
-          </span>
-        )}
       </div>
 
       <p className="text-sm font-medium text-[#0d2429]">
         {ticket.description || ticket.raw_input}
       </p>
 
-      <div className="flex flex-wrap gap-1.5 text-[11px]">
-        <span className="v-chip">
-          <Layers className="w-3 h-3 text-[#28645b]" />
-          <span>
-            {ticket.incident_id
-              ? `${ticket.incident_id} (${ticket.incident_ticket_count} ticket${ticket.incident_ticket_count === 1 ? "" : "s"})`
-              : "Syncing AI Cluster & RAG in background..."}
-          </span>
-        </span>
-        {ticket.identity_hiding && (
+      {ticket.identity_hiding && (
+        <div className="flex flex-wrap gap-1.5 text-[11px]">
           <span className="v-chip">
             <Lock className="w-3 h-3 text-[#0d2429]" />
-            <span className="text-[#0d2429]">{ticket.citizen_name}</span>
+            <span className="text-[#0d2429]">Identity Protected</span>
           </span>
-        )}
-        {ticket.escalation_alert_sent &&
-          !["resolved", "closed", "not approved", "rejected", "declined", "auto_resolved"].includes(
-            String(ticket.status || "").trim().toLowerCase()
-          ) && (
-          <span className="v-chip">
-            <Clock className="w-3 h-3 text-[#28645b]" />
-            <span>SLA ALERT ({Math.round((ticket.predicted_breach_risk || 0) * 100)}%)</span>
-          </span>
-        )}
-        {ticket.human_intervention_required && (
-          <span className="v-chip">
-            <AlertCircle className="w-3 h-3 text-[#0d2429]" />
-            <span className="text-[#0d2429]">HUMAN INTERVENTION</span>
-          </span>
-        )}
-      </div>
+        </div>
+      )}
 
       {securityFlags.length > 0 && (
         <div className="p-2.5 rounded-xl bg-[#fceee6] border border-[#f2b59b] font-mono text-xs text-[#6e3116] flex items-start gap-2">
           <ShieldCheck className="w-4 h-4 text-[#28645b] shrink-0 mt-0.5" />
           <span>
-            <strong>SECURITY GUARDRAIL:</strong> Adversarial / privilege-override text was blocked ({securityFlags.map((f) => (typeof f === "string" ? f : f.code || f.reason || "BLOCKED")).join(", ")}) while keeping this grievance active.
+            <strong>Notice:</strong> Non-complaint instruction phrasing was ignored while keeping your grievance active.
           </span>
         </div>
       )}
@@ -4619,9 +4534,9 @@ function TicketSummaryCard({
         </div>
       )}
 
-      {ticket.attachments && ticket.attachments.length > 0 && (
+      {uniqueAttachments.length > 0 && (
         <div className="flex flex-wrap gap-1.5">
-          {ticket.attachments.map((f, idx) => (
+          {uniqueAttachments.map((f, idx) => (
             <span key={idx} className="v-chip">
               <Paperclip className="w-3 h-3 text-[#28645b]" />
               <span>{f.name}</span>
@@ -4632,50 +4547,52 @@ function TicketSummaryCard({
 
       <div className="font-mono text-xs text-[#647478] space-y-1">
         <p>
-          <strong className="text-[#0d2429]">Department:</strong> {ticket.department_name || ticket.department_id} •{" "}
-          <strong className="text-[#0d2429]">Owner (Level {ticket.escalation_level || 1}):</strong>{" "}
-          {ticket.escalation_owner || ticket.assignee}
+          <strong className="text-[#0d2429]">Department:</strong> {ticket.department_name || ticket.department_id}
         </p>
-        {(ticket.level_deadline_at || ticket.sla_deadline) && (
+        {(ticket.level_deadline_at || ticket.sla_deadline || ticket.sla_days || ticket.created_at) && (
           <p className="text-[11px]">
             {ticket.sla_days ? (
               <>
-                <strong className="text-[#0d2429]">SLA Window:</strong> {ticket.sla_days} day(s) •{" "}
+                <strong className="text-[#0d2429]">Expected Resolution:</strong> {ticket.sla_days} day(s) •{" "}
               </>
             ) : null}
-            <strong className="text-[#0d2429]">Created:</strong> {String(ticket.created_at || "").slice(0, 16) || "Now"} •{" "}
-            <strong className="text-[#0d2429]">Deadline:</strong>{" "}
-            {String(ticket.level_deadline_at || ticket.sla_deadline).slice(0, 16)}
-          </p>
-        )}
-        {ticket.policy_gate_reason && (
-          <p>
-            <strong className="text-[#0d2429]">Policy Gate:</strong> {ticket.policy_gate_reason}
+            <strong className="text-[#0d2429]">Submitted:</strong>{" "}
+            {formatCitizenDate(ticket.created_at) || "Just now"}
+            {(ticket.level_deadline_at || ticket.sla_deadline) ? (
+              <>
+                {" • "}
+                <strong className="text-[#0d2429]">Target Date:</strong>{" "}
+                {formatCitizenDate(ticket.level_deadline_at || ticket.sla_deadline)}
+              </>
+            ) : null}
           </p>
         )}
       </div>
 
-      {/* Extension 01: Request ONLY Missing / Invalid Dynamic Fields on Existing Open Ticket */}
+      {/* Follow-up: Request Only Missing / Incomplete Additional Details on Existing Open Ticket */}
       {missingFields.length > 0 && onSubmitFollowup && (
         <form
           onSubmit={handleFollowupSubmit}
           className="p-3.5 bg-[#f7f6f1] border border-[#28645b]/40 space-y-2.5 text-xs"
         >
           <div className="font-mono font-semibold text-[#28645b]">
-            UPDATED POLICY ({ticket.policy_version || "V1"}) REQUIRES ADDITIONAL FIELDS — SAME ID {ticket.ticket_id}
+            ADDITIONAL DETAILS REQUESTED — {ticket.ticket_id}
           </div>
           <p className="font-mono text-[11px] text-[#647478]">
-            Submit only the missing or invalid fields below without re-filing your grievance.
+            Please provide the requested information below to update your complaint.
           </p>
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
             {missingFields.map((mf) => {
               const defObj = fieldDefsMap.get(mf.field_id) || mf;
+              const cleanMissingNote = /^missing required field/i.test(String(mf.reason || ""))
+                ? "This field is required."
+                : mf.reason;
               return (
                 <DynamicFieldInput
                   key={mf.field_id}
                   field={{ ...defObj, required: true }}
                   value={followupValues[mf.field_id] ?? ""}
-                  missingNote={mf.reason}
+                  missingNote={cleanMissingNote}
                   onChange={(val) =>
                     setFollowupValues((prev) => ({ ...prev, [mf.field_id]: val }))
                   }
@@ -4721,45 +4638,9 @@ function TicketSummaryCard({
         </div>
       )}
 
-      {extraResult?.action_result?.notifications && (
-        <div className="border border-[#dfe3dc] bg-[#f7f6f1] p-3.5 space-y-2 text-xs">
-          <div className="font-mono font-semibold flex items-center gap-1.5 text-[#15803d]">
-            <CheckCircle2 className="w-4 h-4" />
-            <span>EMAIL &amp; SMS CONFIRMATION DISPATCHED</span>
-          </div>
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
-            {extraResult.action_result.notifications.email && (
-              <div className="bg-white border border-[#dfe3dc] p-2.5 space-y-1 font-mono">
-                <div className="flex items-center gap-1.5 font-semibold text-[#0d2429]">
-                  <Mail className="w-3.5 h-3.5 text-[#28645b]" />
-                  <span>Email ({extraResult.action_result.notifications.email.to})</span>
-                </div>
-                <div className="text-[11px] text-[#0d2429]">
-                  {extraResult.action_result.notifications.email.subject}
-                </div>
-                <p className="text-[11px] text-[#647478] whitespace-pre-line line-clamp-4">
-                  {extraResult.action_result.notifications.email.message}
-                </p>
-              </div>
-            )}
-            {extraResult.action_result.notifications.sms && (
-              <div className="bg-white border border-[#dfe3dc] p-2.5 space-y-1 font-mono">
-                <div className="flex items-center gap-1.5 font-semibold text-[#0d2429]">
-                  <Phone className="w-3.5 h-3.5 text-[#15803d]" />
-                  <span>SMS ({extraResult.action_result.notifications.sms.to})</span>
-                </div>
-                <p className="text-[11px] text-[#647478] leading-relaxed">
-                  {extraResult.action_result.notifications.sms.message}
-                </p>
-              </div>
-            )}
-          </div>
-        </div>
-      )}
-
       {ticket.resolution_text && (
         <div className="p-3 bg-[#f7f6f1] border border-[#15803d]/40 font-mono text-xs text-[#15803d]">
-          <strong>AI / OFFICER RESOLUTION:</strong> {ticket.resolution_text}
+          <strong>RESOLUTION SUMMARY:</strong> {ticket.resolution_text}
         </div>
       )}
 
@@ -4775,7 +4656,7 @@ function TicketSummaryCard({
             <span>{confirmingResolution ? "Confirming..." : "Confirm Resolution"}</span>
           </button>
         )}
-        {ticket.status !== "DISPUTED_REOPENED" && (
+        {canDispute && (
           <button
             type="button"
             onClick={() => onStartDispute(ticket.ticket_id)}
@@ -4785,43 +4666,23 @@ function TicketSummaryCard({
             <span>Dispute Resolution</span>
           </button>
         )}
-        {ticket.category_id === "C001" && (
-          <button
-            type="button"
-            onClick={() => onSimulateDuplicate(ticket)}
-            className="btn-pill btn-ghost px-3 py-1.5 font-mono text-xs text-[#28645b]"
-          >
-            <ShieldAlert className="w-3.5 h-3.5" />
-            <span>Simulate 2nd Duplicate</span>
-          </button>
-        )}
-        {ticket.idempotency_key && onVerifyIdempotent && (
-          <button
-            type="button"
-            onClick={() => onVerifyIdempotent(ticket)}
-            className="btn-pill btn-ghost px-3 py-1.5 font-mono text-xs text-[#15803d]"
-          >
-            <RefreshCw className="w-3.5 h-3.5" />
-            <span>Verify Safe Retry</span>
-          </button>
-        )}
         <button
           type="button"
           onClick={handleToggleTimeline}
           className="btn-pill btn-ghost px-3 py-1.5 font-mono text-xs"
         >
           <History className="w-3.5 h-3.5 text-[#28645b]" />
-          <span>{showTimeline ? "Hide Timeline" : "Full Timeline"}</span>
+          <span>{showTimeline ? "Hide History" : "Status History"}</span>
         </button>
       </div>
 
       {showTimeline && (
         <div className="p-3 bg-[#f7f6f1] border border-[#dfe3dc] space-y-2 text-xs">
           <div className="font-mono font-semibold text-[#0d2429]">
-            UNIFIED AUDIT &amp; ESCALATION TIMELINE ({ticket.ticket_id})
+            STATUS HISTORY ({ticket.ticket_id})
           </div>
           {loadingTimeline ? (
-            <div className="font-mono text-[#647478]">Loading timeline...</div>
+            <div className="font-mono text-[#647478]">Loading history...</div>
           ) : (
             <div className="space-y-1.5 max-h-56 overflow-y-auto pr-1">
               {(timelineData?.audit_timeline || []).map((ev) => (
@@ -4834,12 +4695,8 @@ function TicketSummaryCard({
                     <span className="text-[#647478]">
                       <strong className="text-[#0d2429]">{ev.actor}</strong>
                       {" • "}
-                      {String(ev.timestamp || "").slice(0, 19).replace("T", " ")}
+                      {formatCitizenDate(ev.timestamp)}
                     </span>
-                  </div>
-                  <div className="text-[10px] text-[#647478]">
-                    Model: {ev.model || "n/a"} • Conf:{" "}
-                    {ev.confidence != null ? `${Math.round(ev.confidence * 100)}%` : "n/a"}
                   </div>
                   <p className="text-[11px] text-[#0d2429]">{ev.reasoning}</p>
                 </div>

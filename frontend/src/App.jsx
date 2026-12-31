@@ -240,13 +240,13 @@ export default function App() {
 
           {/* Status Chips */}
           <div className="flex flex-wrap items-center gap-2">
-            {metadata?.active_policy_version && (
+            {isOfficer && metadata?.active_policy_version && (
               <StatusChip
                 label={`Policy ${metadata.active_policy_version}`}
                 status="PASS"
               />
             )}
-            {metadata?.clock?.is_simulated && (
+            {isOfficer && metadata?.clock?.is_simulated && (
               <StatusChip
                 label={`Sim Clock ${metadata.clock.effective_date}`}
                 status="WARN"
