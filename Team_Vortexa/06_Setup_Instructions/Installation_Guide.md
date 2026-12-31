@@ -1,6 +1,6 @@
 # Installation & Launch Guide (`Saahayak` — Team_Vortexa)
 
-This guide explains how to set up and run **Saahayak** both from the root development workspace and from the organized `Team_Vortexa/01_Source_Code/` submission tree.
+This guide explains how to set up and run **Saahayak** directly from the `Team_Vortexa/01_Source_Code/` submission tree.
 
 ---
 
@@ -12,7 +12,7 @@ This guide explains how to set up and run **Saahayak** both from the root develo
 
 ---
 
-## Option A — Run from `Team_Vortexa/01_Source_Code/` (Evaluation Layout)
+## Step-by-Step Setup (`Team_Vortexa/01_Source_Code/`)
 
 ### 1. Create & Activate Python Virtual Environment
 ```bash
@@ -74,19 +74,6 @@ npm run dev
 
 ---
 
-## Option B — Quick Start from Repository Root
-
-If running from the repository root (which contains `package.json`, `start.mjs`, `start.bat`, `start.ps1`):
-```bash
-npm install
-npm --prefix frontend install
-npm run dev
-```
-- **Windows multi-window launcher**: `npm start` (runs `start.bat`) or `npm run start:ps` (`start.ps1`)
-- **Stop Windows servers**: `npm run stop` (`stop.bat`)
-
----
-
 ## Service URLs
 
 | Service | URL |
@@ -115,4 +102,4 @@ python test_extensions.py
 ## Demo Logins
 
 - **Citizen Portal**: Sign up any citizen account on `/citizen`, or switch between Citizen Sign In / Sign Up.
-- **Officer & Department Portals**: Open `/officer` and use the built-in **Demo Department & Main Officer Quick Login** selector (covers all departments `D001–D028` and the District Coordinator account — configured for synthetic demo evaluation; see `backend/app/main.py` for provisioned demo accounts).
+- **Officer & Department Portals**: Open `/officer` and use the built-in **Demo Department & Main Officer Quick Login** selector (covers all departments `D001–D028` and the District Coordinator account — configured for synthetic demo evaluation; see `Team_Vortexa/01_Source_Code/Backend/app/main.py` for provisioned demo accounts).
