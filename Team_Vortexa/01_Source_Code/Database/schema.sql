@@ -29,8 +29,8 @@ CREATE TABLE field_definitions (
 	sort_order INTEGER, 
 	PRIMARY KEY (id)
 );
-CREATE INDEX ix_field_definitions_field_id ON field_definitions (field_id);
 CREATE INDEX ix_field_definitions_version_id ON field_definitions (version_id);
+CREATE INDEX ix_field_definitions_field_id ON field_definitions (field_id);
 
 CREATE TABLE intake_draft_sessions (
 	draft_id VARCHAR NOT NULL, 
@@ -61,9 +61,9 @@ CREATE TABLE local_rules (
 	require_review BOOLEAN, 
 	PRIMARY KEY (id)
 );
+CREATE INDEX ix_local_rules_version_id ON local_rules (version_id);
 CREATE INDEX ix_local_rules_taluka ON local_rules (taluka);
 CREATE INDEX ix_local_rules_category_id ON local_rules (category_id);
-CREATE INDEX ix_local_rules_version_id ON local_rules (version_id);
 
 CREATE TABLE photo_fingerprints (
 	id SERIAL NOT NULL, 
@@ -79,9 +79,9 @@ CREATE TABLE photo_fingerprints (
 	created_at TIMESTAMP WITHOUT TIME ZONE, 
 	PRIMARY KEY (id)
 );
+CREATE INDEX ix_photo_fingerprints_ticket_id ON photo_fingerprints (ticket_id);
 CREATE INDEX ix_photo_fingerprints_sha256 ON photo_fingerprints (sha256);
 CREATE INDEX ix_photo_fingerprints_dhash ON photo_fingerprints (dhash);
-CREATE INDEX ix_photo_fingerprints_ticket_id ON photo_fingerprints (ticket_id);
 
 CREATE TABLE policy_version_logs (
 	id SERIAL NOT NULL, 
@@ -111,6 +111,18 @@ CREATE TABLE policy_versions (
 );
 CREATE INDEX ix_policy_versions_version_id ON policy_versions (version_id);
 CREATE INDEX ix_policy_versions_is_active ON policy_versions (is_active);
+
+CREATE TABLE signup_otp_codes (
+	id SERIAL NOT NULL, 
+	email VARCHAR NOT NULL, 
+	code_hash VARCHAR NOT NULL, 
+	attempts INTEGER, 
+	used BOOLEAN, 
+	expires_at TIMESTAMP WITHOUT TIME ZONE NOT NULL, 
+	created_at TIMESTAMP WITHOUT TIME ZONE, 
+	PRIMARY KEY (id)
+);
+CREATE INDEX ix_signup_otp_codes_email ON signup_otp_codes (email);
 
 CREATE TABLE system_state (
 	key VARCHAR NOT NULL, 
@@ -271,11 +283,11 @@ CREATE TABLE grievances (
 	FOREIGN KEY(department_id) REFERENCES departments (department_id)
 );
 CREATE INDEX ix_grievances_idempotency_key ON grievances (idempotency_key);
-CREATE INDEX ix_grievances_taluka ON grievances (taluka);
 CREATE INDEX ix_grievances_ticket_id ON grievances (ticket_id);
 CREATE INDEX ix_grievances_department_id ON grievances (department_id);
 CREATE INDEX ix_grievances_incident_id ON grievances (incident_id);
 CREATE INDEX ix_grievances_status ON grievances (status);
+CREATE INDEX ix_grievances_taluka ON grievances (taluka);
 CREATE INDEX ix_grievances_category_id ON grievances (category_id);
 
 CREATE TABLE agent_traces (
@@ -293,8 +305,8 @@ CREATE TABLE agent_traces (
 	PRIMARY KEY (id), 
 	FOREIGN KEY(ticket_id) REFERENCES grievances (ticket_id)
 );
-CREATE INDEX ix_agent_traces_trace_id ON agent_traces (trace_id);
 CREATE INDEX ix_agent_traces_ticket_id ON agent_traces (ticket_id);
+CREATE INDEX ix_agent_traces_trace_id ON agent_traces (trace_id);
 
 CREATE TABLE audit_logs (
 	id SERIAL NOT NULL, 
@@ -328,10 +340,10 @@ CREATE TABLE grievance_tasks (
 	PRIMARY KEY (task_id), 
 	FOREIGN KEY(ticket_id) REFERENCES grievances (ticket_id)
 );
-CREATE INDEX ix_grievance_tasks_task_id ON grievance_tasks (task_id);
-CREATE INDEX ix_grievance_tasks_ticket_id ON grievance_tasks (ticket_id);
 CREATE INDEX ix_grievance_tasks_depends_on_task_id ON grievance_tasks (depends_on_task_id);
 CREATE INDEX ix_grievance_tasks_status ON grievance_tasks (status);
+CREATE INDEX ix_grievance_tasks_task_id ON grievance_tasks (task_id);
+CREATE INDEX ix_grievance_tasks_ticket_id ON grievance_tasks (ticket_id);
 
 CREATE TABLE webhook_receipts (
 	id SERIAL NOT NULL, 
@@ -359,8 +371,8 @@ CREATE TABLE task_transfer_logs (
 	PRIMARY KEY (id), 
 	FOREIGN KEY(task_id) REFERENCES grievance_tasks (task_id)
 );
-CREATE INDEX ix_task_transfer_logs_ticket_id ON task_transfer_logs (ticket_id);
 CREATE INDEX ix_task_transfer_logs_task_id ON task_transfer_logs (task_id);
+CREATE INDEX ix_task_transfer_logs_ticket_id ON task_transfer_logs (ticket_id);
 
 -- ================= SQLITE DIALECT REFERENCE ==================
 -- departments: department_id, department_name, service_scope, jurisdiction_type, jurisdiction_mapping, contact_email_demo, contact_channel, mock_webhook_id, is_real_contact, notes, active_in_version
@@ -370,6 +382,7 @@ CREATE INDEX ix_task_transfer_logs_task_id ON task_transfer_logs (task_id);
 -- photo_fingerprints: id, ticket_id, role, sha256, dhash, crop_hashes_json, exif_datetime, gps_lat, gps_lon, camera_model, created_at
 -- policy_version_logs: id, version_id, source_label, action, status, error_row, error_cause, details_json, timestamp
 -- policy_versions: version_id, is_active, activated_at, source_label, department_count, category_count, field_count, local_rule_count, summary_json
+-- signup_otp_codes: id, email, code_hash, attempts, used, expires_at, created_at
 -- system_state: key, value, updated_at
 -- users: id, name, email, contact, password_hash, role, department_id, taluka, created_at
 -- category_master: category_id, category, subcategory, responsible_department_id, responsible_department, default_assignee, sla_days, sensitive, identity_hiding, default_priority, auto_resolution_allowed, policy_note, required_fields, evidence_mode, escalation_hours, active_in_version

@@ -38,6 +38,8 @@ from app.agents.actions import (  # noqa: E402
     record_status_transition,
     send_password_reset_email,
     send_password_reset_sms,
+    send_signup_otp_email,
+    send_signup_otp_sms,
 )
 from app.agents.intake import (  # noqa: E402
     IMAGE_REQUIRED_CATEGORIES,
@@ -73,6 +75,7 @@ from app.database import (  # noqa: E402
     PolicyVersion,
     PolicyVersionLog,
     SessionLocal,
+    SignupOtpCode,
     TaskTransferLog,
     User,
     WebhookReceipt,
@@ -338,6 +341,15 @@ class HotspotApproveRequest(BaseModel):
     officer_name: str = "Senior District Officer"
 
 
+class SignupOtpRequest(BaseModel):
+    name: str = Field(..., min_length=2)
+    email: str = Field(..., min_length=4)
+    contact: str | None = None
+    password: str = Field(..., min_length=4)
+    role: str = Field(default="citizen")
+    taluka: str | None = None
+
+
 class SignupRequest(BaseModel):
     name: str = Field(..., min_length=2)
     email: str = Field(..., min_length=4)
@@ -345,6 +357,7 @@ class SignupRequest(BaseModel):
     password: str = Field(..., min_length=4)
     role: str = Field(default="citizen")
     taluka: str | None = None
+    otp_code: str | None = None
 
 
 class LoginRequest(BaseModel):
@@ -884,18 +897,149 @@ def _require_officer_claims(
     return claims
 
 
-@app.post("/api/auth/signup")
-def signup_user(payload: SignupRequest, db: Session = Depends(get_db)) -> dict[str, Any]:
-    requested_role = str(payload.role or "citizen").strip().lower()
+def _validate_signup_preconditions(db: Session, role: str, email: str) -> str:
+    """Enforce citizen-only self-registration and reject duplicate/synthetic emails."""
+    requested_role = str(role or "citizen").strip().lower()
     if requested_role == "officer":
         raise HTTPException(
             status_code=403,
             detail="Officer accounts cannot be self-registered. Please sign in with department credentials.",
         )
-    email = payload.email.strip().lower()
-    existing = db.query(User).filter(User.email == email).first()
+    clean_email = email.strip().lower()
+    if "@" not in clean_email or "." not in clean_email.split("@")[-1]:
+        raise HTTPException(status_code=400, detail="Please enter a valid email address.")
+    existing = db.query(User).filter(User.email == clean_email).first()
     if existing:
         raise HTTPException(status_code=409, detail="An account with this email already exists.")
+    return clean_email
+
+
+def _verify_signup_otp_or_raise(db: Session, email: str, otp_code: str | None) -> SignupOtpCode:
+    """Validate a 6-digit Sign-Up OTP against expiry and retry limits."""
+    clean_code = (otp_code or "").strip()
+    if len(clean_code) < 4:
+        raise HTTPException(
+            status_code=400,
+            detail="Please enter the 6-digit OTP verification code sent to your email.",
+        )
+    otp_row = (
+        db.query(SignupOtpCode)
+        .filter(
+            SignupOtpCode.email == email,
+            SignupOtpCode.used.is_(False),
+        )
+        .order_by(SignupOtpCode.id.desc())
+        .first()
+    )
+    if otp_row is None or bool(otp_row.used):
+        raise HTTPException(
+            status_code=400,
+            detail="Sign-up OTP code is invalid, expired, or has already been used. Please request a new code.",
+        )
+    now_utc = datetime.now(timezone.utc)
+    exp_utc = (
+        otp_row.expires_at.replace(tzinfo=timezone.utc)
+        if otp_row.expires_at and otp_row.expires_at.tzinfo is None
+        else otp_row.expires_at
+    )
+    if exp_utc is None or now_utc > exp_utc or int(otp_row.attempts or 0) >= 5:
+        otp_row.used = True
+        db.commit()
+        raise HTTPException(
+            status_code=400,
+            detail="Sign-up OTP code expired. Please request a new verification code.",
+        )
+    if not _verify_password(clean_code, otp_row.code_hash):
+        otp_row.attempts = int(otp_row.attempts or 0) + 1
+        if otp_row.attempts >= 5:
+            otp_row.used = True
+        db.commit()
+        raise HTTPException(status_code=400, detail="Invalid Sign-Up OTP verification code.")
+    return otp_row
+
+
+@app.post("/api/auth/signup/request-otp")
+def request_signup_otp(
+    payload: SignupOtpRequest,
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    """Send a 6-digit OTP verification code via email (and backup SMS) before Citizen Sign Up."""
+    email = _validate_signup_preconditions(db, payload.role, payload.email)
+    code = f"{secrets.randbelow(1_000_000):06d}"
+    now_utc = datetime.now(timezone.utc)
+
+    db.query(SignupOtpCode).filter(
+        SignupOtpCode.email == email,
+        SignupOtpCode.used.is_(False),
+    ).update({"used": True})
+
+    otp_entry = SignupOtpCode(
+        email=email,
+        code_hash=_hash_password(code),
+        attempts=0,
+        used=False,
+        expires_at=now_utc + timedelta(minutes=15),
+        created_at=now_utc,
+    )
+    db.add(otp_entry)
+    db.commit()
+    db.refresh(otp_entry)
+
+    mail_res = send_signup_otp_email(
+        to_email=email,
+        recipient_name=payload.name.strip() or "Citizen",
+        code=code,
+        expires_minutes=15,
+    )
+    smtp_configured = bool(
+        (os.getenv("SMTP_HOST") or "").strip()
+        and (os.getenv("SMTP_USER") or "").strip()
+        and (os.getenv("SMTP_PASS") or "").strip()
+    )
+    if smtp_configured and not mail_res.get("ok"):
+        otp_entry.used = True
+        db.commit()
+        raise HTTPException(
+            status_code=502,
+            detail=f"Failed to send verification email ({mail_res.get('error') or 'SMTP delivery failed'}). Please retry.",
+        )
+
+    sms_res = send_signup_otp_sms(
+        to_contact=payload.contact,
+        code=code,
+        expires_minutes=15,
+    )
+    email_sent = bool(mail_res.get("ok") and not mail_res.get("simulated"))
+    sms_sent = bool(sms_res.get("ok") and not sms_res.get("simulated"))
+
+    if email_sent and sms_sent:
+        msg = f"6-digit Sign-Up OTP sent to {email} and your mobile number via SMS."
+    elif email_sent:
+        msg = f"6-digit Sign-Up OTP sent to {email}. Check Spam/Promotions if not in Primary inbox."
+    else:
+        msg = f"6-digit Sign-Up verification OTP issued for {email}."
+
+    resp: dict[str, Any] = {
+        "ok": True,
+        "email": email,
+        "message": msg,
+        "expires_in_minutes": 15,
+        "email_sent": email_sent,
+        "sms_sent": sms_sent,
+    }
+    if mail_res.get("simulated") and not smtp_configured:
+        resp["simulated"] = True
+        resp["preview_code"] = code
+    return resp
+
+
+@app.post("/api/auth/signup/verify")
+@app.post("/api/auth/signup")
+def signup_user(payload: SignupRequest, db: Session = Depends(get_db)) -> dict[str, Any]:
+    """Verify Sign-Up 6-digit OTP and create the verified Citizen account."""
+    email = _validate_signup_preconditions(db, payload.role, payload.email)
+    otp_row = _verify_signup_otp_or_raise(db, email, payload.otp_code)
+
     user = User(
         name=payload.name.strip(),
         email=email,
@@ -904,6 +1048,7 @@ def signup_user(payload: SignupRequest, db: Session = Depends(get_db)) -> dict[s
         role="citizen",
         taluka=(payload.taluka or "").strip() or None,
     )
+    otp_row.used = True
     db.add(user)
     db.commit()
     db.refresh(user)

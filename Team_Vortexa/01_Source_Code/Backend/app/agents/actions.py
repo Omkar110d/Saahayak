@@ -1288,6 +1288,18 @@ def send_password_reset_email(
     return _dispatch_nodemailer(to=to_email, subject=subject, text=text_body, html=html_body)
 
 
+def _dispatch_otp_sms(
+    *,
+    to_contact: str | None,
+    sms_text: str,
+) -> dict[str, Any]:
+    """Dispatch a synchronous OTP SMS when a valid non-synthetic phone number is provided."""
+    _, resolved_phone = _extract_citizen_contacts(to_contact)
+    if not resolved_phone or ".invalid" in resolved_phone.lower():
+        return {"ok": True, "provider": "mock-sms-gateway", "simulated": True, "reason": "no-phone"}
+    return _dispatch_sms(resolved_phone, sms_text, fire_and_forget=False)
+
+
 def send_password_reset_sms(
     *,
     to_contact: str | None,
@@ -1295,14 +1307,74 @@ def send_password_reset_sms(
     expires_minutes: int = 15,
 ) -> dict[str, Any]:
     """Dispatch a backup 6-digit password reset OTP via SMS when a valid phone is on file."""
-    _, resolved_phone = _extract_citizen_contacts(to_contact)
-    if not resolved_phone or ".invalid" in resolved_phone.lower():
-        return {"ok": True, "provider": "mock-sms-gateway", "simulated": True, "reason": "no-phone"}
-    sms_text = (
-        f"Saahayak Password Reset OTP: {code}. Valid for {expires_minutes} minutes. "
-        "Also check your email for the direct reset link."
+    return _dispatch_otp_sms(
+        to_contact=to_contact,
+        sms_text=(
+            f"Saahayak Password Reset OTP: {code}. Valid for {expires_minutes} minutes. "
+            "Also check your email for the direct reset link."
+        ),
     )
-    return _dispatch_sms(resolved_phone, sms_text, fire_and_forget=False)
+
+
+def send_signup_otp_email(
+    *,
+    to_email: str,
+    recipient_name: str,
+    code: str,
+    expires_minutes: int = 15,
+) -> dict[str, Any]:
+    """Send 6-digit Citizen Sign-Up email verification OTP."""
+    esc = html_lib.escape
+    clean_name = (recipient_name or "").strip() or "Citizen"
+    subject = f"Saahayak Sign-Up Verification OTP ({code})"
+    text_body = (
+        f"Hello {clean_name},\n\n"
+        "Thank you for registering on the Saahayak Citizen Grievance Portal.\n\n"
+        f"Your 6-digit Sign-Up OTP verification code is: {code}\n"
+        f"This OTP expires in {expires_minutes} minutes.\n\n"
+        "If you did not try to create a Saahayak account, you can safely ignore this email.\n\n"
+        "Saahayak Citizen Grievance Redressal Team"
+    )
+    html_body = (
+        '<!DOCTYPE html><html><body style="margin:0;padding:24px;background:#f4f5f7;'
+        'font-family:Segoe UI,Roboto,Helvetica,Arial,sans-serif;color:#0d2429;">'
+        '<div style="max-width:520px;margin:0 auto;background:#ffffff;border:1px solid #dfe3dc;'
+        'border-radius:16px;padding:28px;">'
+        '<div style="font-size:12px;font-weight:700;letter-spacing:0.1em;text-transform:uppercase;color:#28645b;">'
+        "Saahayak Account Verification</div>"
+        '<h2 style="margin:8px 0 12px;font-size:20px;color:#0d2429;">Verify Your Email to Sign Up</h2>'
+        f'<p style="margin:0 0 14px;font-size:14px;line-height:1.5;color:#334155;">'
+        f"Hello {esc(clean_name)}, enter the 6-digit OTP verification code below in the "
+        "<strong>Citizen Portal</strong> to complete your account registration:</p>"
+        '<div style="margin:18px 0;padding:16px;background:#f7f6f1;border:1px solid #dfe3dc;'
+        'border-radius:12px;text-align:center;">'
+        '<div style="font-size:11px;font-weight:700;letter-spacing:0.08em;text-transform:uppercase;color:#647478;margin-bottom:6px;">'
+        "6-Digit Sign-Up OTP Code</div>"
+        f'<span style="font-family:Consolas,Menlo,monospace;font-size:28px;font-weight:800;'
+        f'letter-spacing:6px;color:#0d2429;">{esc(code)}</span></div>'
+        f'<p style="margin:0 0 12px;font-size:13px;color:#475569;">'
+        f"This OTP expires in <strong>{expires_minutes} minutes</strong>. Never share it with anyone.</p>"
+        '<p style="margin:0;font-size:12px;color:#647478;">'
+        "If you did not initiate this sign-up, please ignore this email.</p>"
+        "</div></body></html>"
+    )
+    return _dispatch_nodemailer(to=to_email, subject=subject, text=text_body, html=html_body)
+
+
+def send_signup_otp_sms(
+    *,
+    to_contact: str | None,
+    code: str,
+    expires_minutes: int = 15,
+) -> dict[str, Any]:
+    """Dispatch a backup 6-digit Sign-Up OTP via SMS when a valid phone number is provided."""
+    return _dispatch_otp_sms(
+        to_contact=to_contact,
+        sms_text=(
+            f"Saahayak Sign-Up Verification OTP: {code}. Valid for {expires_minutes} minutes. "
+            "Enter this code to create your citizen account."
+        ),
+    )
 
 
 class ActionExecutorAgent(BaseAgent):

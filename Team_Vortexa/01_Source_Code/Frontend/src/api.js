@@ -63,6 +63,16 @@ async function request(path, options = {}) {
 
 export const api = {
   metadata: () => request("/api/metadata"),
+  requestSignupOtp: (payload) =>
+    request("/api/auth/signup/request-otp", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  verifySignupOtp: (payload) =>
+    request("/api/auth/signup/verify", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
   signup: (payload) =>
     request("/api/auth/signup", {
       method: "POST",

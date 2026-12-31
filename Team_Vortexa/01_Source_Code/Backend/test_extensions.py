@@ -80,10 +80,47 @@ def _crop_center_b64(img_b64: str) -> str:
     return base64.b64encode(buf.getvalue()).decode("ascii")
 
 
+def _signup_citizen_with_otp(
+    client: TestClient,
+    *,
+    name: str,
+    email: str,
+    password: str,
+    contact: str | None = None,
+    taluka: str | None = None,
+) -> dict:
+    otp_req = client.post(
+        "/api/auth/signup/request-otp",
+        json={
+            "name": name,
+            "email": email,
+            "contact": contact,
+            "password": password,
+            "role": "citizen",
+            "taluka": taluka,
+        },
+    )
+    assert otp_req.status_code == 200, otp_req.text
+    code = otp_req.json().get("preview_code")
+    assert code and len(code) == 6, otp_req.json()
+    return client.post(
+        "/api/auth/signup/verify",
+        json={
+            "name": name,
+            "email": email,
+            "contact": contact,
+            "password": password,
+            "role": "citizen",
+            "taluka": taluka,
+            "otp_code": code,
+        },
+    )
+
+
 def run_all_extension_tests() -> None:
     with TestClient(app) as client:
-        # Register Citizen & Officer users with real server-signed tokens
-        r_cit = client.post(
+        # Unverified direct /api/auth/signup must fail cleanly without valid OTP
+        r_no_otp = client.post(
             "/api/auth/signup",
             json={
                 "name": "Meera Kulkarni",
@@ -94,13 +131,75 @@ def run_all_extension_tests() -> None:
                 "taluka": "Ardhapur",
             },
         )
+        assert r_no_otp.status_code == 400, r_no_otp.text
+
+        # Request OTP -> wrong OTP fails -> right OTP verifies and issues token
+        otp_req = client.post(
+            "/api/auth/signup/request-otp",
+            json={
+                "name": "Meera Kulkarni",
+                "email": "meera@citizen.local",
+                "contact": "+91-9876500001",
+                "password": "pass1234",
+                "role": "citizen",
+                "taluka": "Ardhapur",
+            },
+        )
+        assert otp_req.status_code == 200, otp_req.text
+        signup_otp = otp_req.json().get("preview_code")
+        assert signup_otp and len(signup_otp) == 6, otp_req.json()
+
+        bad_otp = "000000" if signup_otp != "000000" else "999999"
+        assert (
+            client.post(
+                "/api/auth/signup/verify",
+                json={
+                    "name": "Meera Kulkarni",
+                    "email": "meera@citizen.local",
+                    "contact": "+91-9876500001",
+                    "password": "pass1234",
+                    "role": "citizen",
+                    "taluka": "Ardhapur",
+                    "otp_code": bad_otp,
+                },
+            ).status_code
+            == 400
+        )
+
+        # Register Citizen via verified OTP
+        r_cit = client.post(
+            "/api/auth/signup/verify",
+            json={
+                "name": "Meera Kulkarni",
+                "email": "meera@citizen.local",
+                "contact": "+91-9876500001",
+                "password": "pass1234",
+                "role": "citizen",
+                "taluka": "Ardhapur",
+                "otp_code": signup_otp,
+            },
+        )
         assert r_cit.status_code == 200, r_cit.text
         cit_token = r_cit.json()["token"]
         cit_headers = {"Authorization": f"Bearer {cit_token}"}
 
+        # Duplicate email OTP request blocked (409)
+        assert (
+            client.post(
+                "/api/auth/signup/request-otp",
+                json={
+                    "name": "Duplicate",
+                    "email": "meera@citizen.local",
+                    "password": "pass1234",
+                    "role": "citizen",
+                },
+            ).status_code
+            == 409
+        )
+
         # Verify public signup blocks officer self-registration
         r_off_blocked = client.post(
-            "/api/auth/signup",
+            "/api/auth/signup/request-otp",
             json={
                 "name": "Unauthorized Attacker",
                 "email": "attacker@officer.local",
@@ -1075,16 +1174,13 @@ def run_all_extension_tests() -> None:
         assert "Expedited road inspection timeline" in v4_msgs[0]["text"], v4_msgs[0]
 
         # Verify Forgot Password + Reset Password OTP lifecycle
-        fp_signup = client.post(
-            "/api/auth/signup",
-            json={
-                "name": "Meera Deshmukh",
-                "email": "meera.reset@example.com",
-                "contact": "+91-9877711223",
-                "password": "oldpass123",
-                "role": "citizen",
-                "taluka": "Nanded",
-            },
+        fp_signup = _signup_citizen_with_otp(
+            client,
+            name="Meera Deshmukh",
+            email="meera.reset@example.com",
+            contact="+91-9877711223",
+            password="oldpass123",
+            taluka="Nanded",
         )
         assert fp_signup.status_code == 200, fp_signup.text
 

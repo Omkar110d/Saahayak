@@ -22,6 +22,8 @@ export default function AuthPage({
   const [contact, setContact] = useState("");
   const [taluka, setTaluka] = useState("Ardhapur");
   const [password, setPassword] = useState("");
+  const [signupStep, setSignupStep] = useState("details"); // "details" | "verify"
+  const [signupOtp, setSignupOtp] = useState("");
   const [resetStep, setResetStep] = useState(() =>
     initialResetToken ? "verify" : "request"
   ); // "request" | "verify"
@@ -44,6 +46,8 @@ export default function AuthPage({
       return;
     }
     setMode(role === "officer" && initialMode === "signup" ? "login" : initialMode);
+    setSignupStep("details");
+    setSignupOtp("");
   }, [initialMode, role, initialResetToken]);
 
   useEffect(() => {
@@ -52,6 +56,8 @@ export default function AuthPage({
     if (initialRole === "officer") {
       setMode("login");
     }
+    setSignupStep("details");
+    setSignupOtp("");
     setError("");
     setStatusMessage("");
     setPreviewCode("");
@@ -115,24 +121,75 @@ export default function AuthPage({
     };
   }, [isOfficer]);
 
+  const handleRequestSignupOtp = async () => {
+    setError("");
+    setStatusMessage("");
+    setPreviewCode("");
+    setLoading(true);
+    try {
+      const cleanEmail = email.trim();
+      const res = await api.requestSignupOtp({
+        name: name.trim(),
+        email: cleanEmail,
+        contact,
+        password,
+        role: "citizen",
+        taluka,
+      });
+      setStatusMessage(
+        res.message ||
+          `6-digit verification OTP sent to ${cleanEmail}. Enter it below to finish creating your account.`
+      );
+      setPreviewCode(res.preview_code || "");
+      setSignupStep("verify");
+    } catch (err) {
+      setError(err.message || "Could not send sign-up verification OTP.");
+    } finally {
+      setLoading(false);
+    }
+  };
+
   const handleSubmit = async (e) => {
     e.preventDefault();
+    if (activeMode === "signup") {
+      if (signupStep === "details") {
+        await handleRequestSignupOtp();
+        return;
+      }
+      setError("");
+      setStatusMessage("");
+      setLoading(true);
+      try {
+        const res = await api.verifySignupOtp({
+          name: name.trim(),
+          email: email.trim(),
+          contact,
+          password,
+          role: "citizen",
+          taluka,
+          otp_code: signupOtp.trim(),
+        });
+        setSignupStep("details");
+        setSignupOtp("");
+        setPreviewCode("");
+        onAuthenticated(res.user, res.token);
+      } catch (err) {
+        setError(err.message || "Invalid or expired Sign-Up OTP.");
+      } finally {
+        setLoading(false);
+      }
+      return;
+    }
+
     setError("");
     setStatusMessage("");
     setLoading(true);
     try {
-      const cleanEmail = email.trim();
-      const res =
-        activeMode === "signup"
-          ? await api.signup({
-              name: name.trim(),
-              email: cleanEmail,
-              contact,
-              password,
-              role: "citizen",
-              taluka,
-            })
-          : await api.login({ email: cleanEmail, password, expected_role: role });
+      const res = await api.login({
+        email: email.trim(),
+        password,
+        expected_role: role,
+      });
       onAuthenticated(res.user, res.token);
     } catch (err) {
       setError(err.message);
@@ -313,8 +370,11 @@ export default function AuthPage({
                 type="button"
                 onClick={() => {
                   setMode("login");
+                  setSignupStep("details");
+                  setSignupOtp("");
                   setError("");
                   setStatusMessage("");
+                  setPreviewCode("");
                 }}
                 className={`py-2 rounded-full text-xs font-extrabold transition ${
                   activeMode === "login"
@@ -328,8 +388,11 @@ export default function AuthPage({
                 type="button"
                 onClick={() => {
                   setMode("signup");
+                  setSignupStep("details");
+                  setSignupOtp("");
                   setError("");
                   setStatusMessage("");
+                  setPreviewCode("");
                 }}
                 className={`py-2 rounded-full text-xs font-extrabold transition ${
                   activeMode === "signup"
@@ -527,6 +590,70 @@ export default function AuthPage({
                 </button>
               </form>
             )
+          ) : activeMode === "signup" && signupStep === "verify" ? (
+          <form onSubmit={handleSubmit} className="space-y-3.5">
+            <div className="flex items-center justify-between gap-2 px-3.5 py-2.5 rounded-2xl bg-[#f7f6f1] border border-[#dfe3dc]">
+              <div className="min-w-0">
+                <div className="text-xs font-extrabold text-[#0d2429]">
+                  Verify Email to Complete Sign Up
+                </div>
+                <div className="text-[11px] text-[#647478] truncate">
+                  OTP sent to <strong>{email.trim()}</strong>
+                  {contact.trim() ? ` & SMS (${contact.trim()})` : ""}
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => {
+                  setSignupStep("details");
+                  setSignupOtp("");
+                  setError("");
+                  setStatusMessage("");
+                  setPreviewCode("");
+                }}
+                className="text-[11px] font-bold text-[#28645b] hover:text-[#0d2429] hover:underline shrink-0"
+              >
+                Edit details
+              </button>
+            </div>
+
+            <div>
+              <div className="flex items-center justify-between mb-1.5">
+                <label className="block text-[10px] font-extrabold tracking-wider uppercase text-[#0d2429]">
+                  6-Digit Sign-Up OTP Code
+                </label>
+                <button
+                  type="button"
+                  disabled={loading}
+                  onClick={handleRequestSignupOtp}
+                  className="text-[11px] font-bold text-[#28645b] hover:text-[#0d2429] hover:underline disabled:opacity-40"
+                >
+                  Resend OTP
+                </button>
+              </div>
+              <input
+                type="text"
+                required
+                minLength={4}
+                maxLength={12}
+                value={signupOtp}
+                onChange={(e) => setSignupOtp(e.target.value)}
+                placeholder="Enter 6-digit OTP code"
+                className="w-full rounded-xl border border-[#d6dcd3] bg-white px-3.5 py-2.5 text-sm font-mono tracking-[0.2em] text-center text-[#0d2429] placeholder:text-[#647478]/60 placeholder:tracking-normal focus:outline-none focus:border-[#28645b]"
+              />
+            </div>
+
+            <button
+              type="submit"
+              disabled={loading}
+              className="btn-pill btn-dark w-full py-3 text-sm disabled:opacity-50 mt-2"
+            >
+              <span>
+                {loading ? "Verifying OTP & Creating Account..." : "Verify OTP & Create Citizen Account"}
+              </span>
+              <ArrowUpRight className="w-4 h-4 text-[#d8f27b]" />
+            </button>
+          </form>
           ) : (
           <form onSubmit={handleSubmit} className="space-y-3.5">
             {activeMode === "signup" && (
@@ -646,12 +773,14 @@ export default function AuthPage({
             >
               <span>
                 {loading
-                  ? "Authenticating..."
+                  ? activeMode === "signup"
+                    ? "Sending Verification OTP..."
+                    : "Authenticating..."
                   : activeMode === "login"
                   ? isOfficer
                     ? "Sign In to Officer Command Centre"
                     : "Sign In to Citizen Portal"
-                  : "Create Citizen Account"}
+                  : "Send Verification OTP"}
               </span>
               <ArrowUpRight className="w-4 h-4 text-[#d8f27b]" />
             </button>

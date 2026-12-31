@@ -275,6 +275,20 @@ class PasswordResetCode(Base):
     created_at = Column(DateTime, default=_utcnow)
 
 
+class SignupOtpCode(Base):
+    """Short-lived 6-digit OTP codes for verifying new Citizen Sign Up emails."""
+
+    __tablename__ = "signup_otp_codes"
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    email = Column(String, nullable=False, index=True)
+    code_hash = Column(String, nullable=False)
+    attempts = Column(Integer, default=0)
+    used = Column(Boolean, default=False)
+    expires_at = Column(DateTime, nullable=False)
+    created_at = Column(DateTime, default=_utcnow)
+
+
 class AuditLog(Base):
     """Immutable audit trail for AI and human grievance decisions."""
 
