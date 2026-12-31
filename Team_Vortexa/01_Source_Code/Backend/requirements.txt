@@ -1,0 +1,14 @@
+fastapi
+uvicorn
+sqlalchemy
+psycopg2-binary
+pydantic
+pandas
+pillow
+faiss-cpu
+sentence-transformers
+google-genai
+langfuse
+python-dotenv
+python-multipart
+edge-tts

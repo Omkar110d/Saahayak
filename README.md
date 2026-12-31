@@ -1,5 +1,7 @@
 # Saahayak — Agentic AI Civic Grievance Redressal System (HackFusion 4.0)
 
+> **HackFusion 4.0 Submission Package (`Team_Vortexa/`):** All organized evaluation deliverables (`01_Source_Code/`, `02_Documentation/`, `03_Demo/Screenshots/`, `04_Test_Cases/`, `05_Presentation/Project_Presentation.pptx`, and `06_Setup_Instructions/`) are available in [`Team_Vortexa/`](Team_Vortexa/02_Documentation/README.md).
+
 Saahayak is a multilingual (Marathi, Hindi, English) voice-and-text Agentic AI Civic Grievance Redressal prototype built for **HackFusion 4.0** using FastAPI, PostgreSQL (Neon) / SQLite, FAISS (`paraphrase-multilingual-MiniLM-L12-v2`), Gemini Multimodal, `edge-tts`, Langfuse observability, Nodemailer, Traccar SMS Gateway, and React + Vite + Tailwind CSS.
 
 > **Synthetic Data Notice:** All seed datasets in `backend/data/` (`grievance_category_master.csv`, `mock_grievance_history.csv`, `department_directory.csv`) are synthetic hackathon demonstration records. Demo department `.invalid` emails, `MOCK-WEBHOOK-*` IDs, and SLA values are never routed to real government systems.
