@@ -332,7 +332,11 @@ function DynamicFieldInput({ field, value, onChange, missingNote }) {
           onChange={(e) => handleTypedChange(e.target.value)}
           placeholder={
             field.help_text ||
-            (field.constraint ? `Range/format: ${field.constraint}` : `Enter ${labelText}...`)
+            (field.constraint
+              ? ftype === "integer"
+                ? `Enter a number (${field.constraint.replace("..", " to ")})`
+                : `Format: ${field.constraint}`
+              : `Enter ${labelText}...`)
           }
           className={controlClass}
         />
